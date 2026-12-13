@@ -1,0 +1,15 @@
+[package]
+name = "gt-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+postcard.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

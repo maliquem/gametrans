@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>{{TITULO_PAGINA}}</title>
+<style>
+  :root { --bg:#0e1015; --card:#161a23; --border:#2a3142; --fg:#e8ecf4; --muted:#98a4bc; --accent:#d8ad58; --ok:#2e8b57; --bad:#c0392b; --info:#3b82f6; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:"Segoe UI",system-ui,sans-serif; }
+  .topbar { position:sticky; top:0; z-index:20; background:rgba(14,16,21,.96); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:12px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+  .topbar h1 { margin:0; font-size:17px; color:var(--accent); }
+  .stats, .controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; font-size:13px; }
+  .pill { padding:4px 10px; border-radius:999px; background:#1e2433; border:1px solid var(--border); }
+  .pill.ok { border-color:var(--ok); color:#7ce0a7; }
+  .pill.bad { border-color:var(--bad); color:#f59b92; }
+  .btn { cursor:pointer; border:1px solid var(--border); background:#202736; color:var(--fg); padding:6px 12px; border-radius:6px; font-size:13px; font-weight:600; }
+  .btn:hover { filter:brightness(1.15); }
+  .btn.active { border-color:var(--accent); color:var(--accent); }
+  .btn.export { background:var(--accent); color:#111; border-color:var(--accent); }
+  .btn.approve.selected { background:var(--ok); border-color:var(--ok); color:#fff; }
+  .btn.reject.selected { background:var(--bad); border-color:var(--bad); color:#fff; }
+  main { max-width:1520px; margin:20px auto 60px; padding:0 20px; display:flex; flex-direction:column; gap:18px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .card[data-status="aprovado"] { border-color:var(--ok); }
+  .card[data-status="recusado"] { border-color:var(--bad); }
+  .card.hidden { display:none; }
+  .card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .card-head h2 { margin:0; font-size:15px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .badge { font-size:11px; font-weight:600; padding:2px 8px; border-radius:999px; background:#232b3d; color:#c7d2e8; border:1px solid var(--border); }
+  .badge.key { color:var(--accent); border-color:#5b4a26; background:#241e12; }
+  .badge.tone { color:#7ce0d8; border-color:#255b57; background:#102424; }
+  .p1-box { background:#111520; border:1px solid var(--border); border-radius:6px; padding:10px 12px; font-size:12.5px; color:var(--muted); margin-bottom:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  th, td { border:1px solid var(--border); padding:8px 10px; vertical-align:top; text-align:left; }
+  th { background:#1c2231; color:var(--accent); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .sp { font-size:11px; color:var(--muted); display:block; margin-bottom:2px; }
+  .cjk { font-family:"Yu Gothic UI","Meiryo","Malgun Gothic",sans-serif; color:#d8e1f0; }
+  .reason { margin-top:10px; }
+  textarea { width:100%; background:#0f1219; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:inherit; font-size:13px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <h1>{{TITULO_CABECALHO}}</h1>
+  <div class="stats">
+    <span class="pill ok" id="st-ok">Aprovadas: 0</span>
+    <span class="pill bad" id="st-bad">Ajustar: 0</span>
+    <span class="pill" id="st-pend">Pendentes: {{TOTAL_CENAS}}</span>
+  </div>
+  <div class="controls">
+    <button class="btn active" onclick="setFilter('all',this)">Todas</button>
+    <button class="btn" onclick="setFilter('pending',this)">Pendentes</button>
+    <button class="btn" onclick="setFilter('aprovado',this)">Aprovadas</button>
+    <button class="btn" onclick="setFilter('recusado',this)">Ajustar</button>
+    <button class="btn export" onclick="exportTSV()">Exportar TSV</button>
+  </div>
+</header>
+<main>{{CARDS_HTML}}</main>
+<script>
+const STORAGE_KEY = "{{STORAGE_KEY}}";
+const EXPORT_FILENAME = "{{EXPORT_FILENAME}}";
+let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+let curFilter = "all";
+function persist(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function applyCard(c){
+  const id = c.dataset.id;
+  const e = state[id] || {status:"pending", reason:""};
+  c.dataset.status = e.status;
+  c.querySelector(".approve").classList.toggle("selected", e.status==="aprovado");
+  c.querySelector(".reject").classList.toggle("selected", e.status==="recusado");
+  const ta = c.querySelector("textarea");
+  if(ta.value !== e.reason) ta.value = e.reason;
+  c.classList.toggle("hidden", curFilter!=="all" && e.status!==curFilter);
+}
+function refresh(){
+  let ok=0,bad=0,pend=0;
+  document.querySelectorAll(".card").forEach(c=>{
+    applyCard(c);
+    const s = c.dataset.status;
+    if(s==="aprovado") ok++; else if(s==="recusado") bad++; else pend++;
+  });
+  document.getElementById("st-ok").textContent = "Aprovadas: "+ok;
+  document.getElementById("st-bad").textContent = "Ajustar: "+bad;
+  document.getElementById("st-pend").textContent = "Pendentes: "+pend;
+}
+function setStatus(id, st){
+  state[id] = state[id] || {status:"pending", reason:""};
+  state[id].status = st; persist(); refresh();
+}
+function setReason(id, val){
+  state[id] = state[id] || {status:"pending", reason:""};
+  state[id].reason = val; persist();
+}
+function setFilter(f, btn){
+  curFilter = f;
+  document.querySelectorAll(".controls .btn").forEach(b=>b.classList.remove("active"));
+  btn.classList.add("active");
+  refresh();
+}
+function exportTSV(){
+  const rows = [["scene_id","status","justificativa"].join("\t")];
+  document.querySelectorAll(".card").forEach(c=>{
+    const id = c.dataset.id;
+    const e = state[id] || {status:"pending", reason:""};
+    rows.push([id, e.status, (e.reason||"").replace(/[\t\r\n]+/g," ")].join("\t"));
+  });
+  const blob = new Blob([rows.join("\n")], {type:"text/tab-separated-values;charset=utf-8"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = EXPORT_FILENAME; a.click();
+}
+refresh();
+</script>
+</body>
+</html>

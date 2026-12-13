@@ -1,0 +1,1028 @@
+use crate::error::{CoreError, CoreResult};
+use crate::types::*;
+use chrono::Utc;
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+// ---- Project DB tables ----
+const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const T_BIBLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bible");
+const T_SCENES: TableDefinition<&str, &[u8]> = TableDefinition::new("scenes");
+const T_GLOSSARY: TableDefinition<&str, &[u8]> = TableDefinition::new("glossary");
+const T_VOICES: TableDefinition<&str, &[u8]> = TableDefinition::new("voices");
+const T_RELATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("relations");
+const T_GOLD: TableDefinition<&str, &[u8]> = TableDefinition::new("gold_samples");
+const T_CALLBACKS: TableDefinition<&str, &[u8]> = TableDefinition::new("callbacks");
+const T_STEP1: TableDefinition<&str, &[u8]> = TableDefinition::new("step1_fidelity");
+const T_STEP2: TableDefinition<&str, &[u8]> = TableDefinition::new("step2_localization");
+const T_LINT: TableDefinition<&str, &[u8]> = TableDefinition::new("lint_reports");
+const T_STEP3: TableDefinition<&str, &[u8]> = TableDefinition::new("step3_audit");
+const T_STEP4: TableDefinition<&str, &[u8]> = TableDefinition::new("step4_tiebreak");
+const T_GRAPHICS: TableDefinition<&str, &[u8]> = TableDefinition::new("graphic_assets");
+const T_CRUTCHES: TableDefinition<&str, &[u8]> = TableDefinition::new("crutch_hits");
+const T_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_receipts");
+
+// ---- Series DB tables ----
+const S_META: TableDefinition<&str, &[u8]> = TableDefinition::new("series_meta");
+const S_BIBLE: TableDefinition<&str, &[u8]> = TableDefinition::new("series_bible");
+const S_GLOSSARY: TableDefinition<&str, &[u8]> = TableDefinition::new("series_glossary");
+const S_VOICES: TableDefinition<&str, &[u8]> = TableDefinition::new("series_voices");
+const S_RELATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("series_relations");
+const S_CALLBACKS: TableDefinition<&str, &[u8]> = TableDefinition::new("series_callbacks");
+const S_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("series_backups");
+
+fn enc<T: Serialize>(value: &T) -> CoreResult<Vec<u8>> {
+    Ok(postcard::to_allocvec(value)?)
+}
+
+fn dec<T: DeserializeOwned>(bytes: &[u8]) -> CoreResult<T> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+fn lang_key(scene_id: &str, lang: TargetLang) -> String {
+    format!("{scene_id}|{}", lang.as_str())
+}
+
+fn relation_key(edge: &RelationEdge) -> String {
+    format!("{}|{}|{}", edge.from_speaker, edge.to_speaker, edge.arc_id)
+}
+
+fn read_one<T: DeserializeOwned>(
+    db: &Database,
+    table_def: TableDefinition<&str, &[u8]>,
+    key: &str,
+) -> CoreResult<Option<T>> {
+    let rtx = db.begin_read()?;
+    let table = rtx.open_table(table_def)?;
+    match table.get(key)? {
+        Some(v) => Ok(Some(dec(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+fn read_all<T: DeserializeOwned>(
+    db: &Database,
+    table_def: TableDefinition<&str, &[u8]>,
+) -> CoreResult<Vec<T>> {
+    let rtx = db.begin_read()?;
+    let table = rtx.open_table(table_def)?;
+    let mut out = Vec::new();
+    for item in table.iter()? {
+        let (_, v) = item?;
+        out.push(dec(v.value())?);
+    }
+    Ok(out)
+}
+
+/// Shared franchise/universe knowledge store (`series.redb`).
+pub struct SeriesDb {
+    path: PathBuf,
+    db: Database,
+}
+
+impl SeriesDb {
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", parent.display())))?;
+        }
+        let db = Database::create(&path)?;
+        let this = Self { path, db };
+        this.ensure_tables()?;
+        Ok(this)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn ensure_tables(&self) -> CoreResult<()> {
+        let wtx = self.db.begin_write()?;
+        {
+            let _ = wtx.open_table(S_META)?;
+            let _ = wtx.open_table(S_BIBLE)?;
+            let _ = wtx.open_table(S_GLOSSARY)?;
+            let _ = wtx.open_table(S_VOICES)?;
+            let _ = wtx.open_table(S_RELATIONS)?;
+            let _ = wtx.open_table(S_CALLBACKS)?;
+            let _ = wtx.open_table(S_BACKUPS)?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn init_meta(&self, meta: &SeriesMeta) -> CoreResult<()> {
+        let bytes = enc(meta)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_META)?;
+            t.insert("meta", bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self) -> CoreResult<Option<SeriesMeta>> {
+        read_one(&self.db, S_META, "meta")
+    }
+
+    pub fn register_game(&self, game_slug: &str) -> CoreResult<()> {
+        let Some(mut meta) = self.get_meta()? else {
+            return Err(CoreError::NotInitialized);
+        };
+        if !meta.games.iter().any(|g| g == game_slug) {
+            meta.games.push(game_slug.to_string());
+            meta.updated_at = Utc::now();
+            self.init_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_bible(&self, bible: &BibleData) -> CoreResult<()> {
+        let bytes = enc(bible)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_BIBLE)?;
+            t.insert("bible", bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_bible(&self) -> CoreResult<BibleData> {
+        Ok(read_one(&self.db, S_BIBLE, "bible")?.unwrap_or_default())
+    }
+
+    pub fn upsert_glossary(&self, mut entry: GlossaryEntry) -> CoreResult<()> {
+        entry.scope = KnowledgeScope::Series;
+        let bytes = enc(&entry)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_GLOSSARY)?;
+            t.insert(entry.source.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_glossary(&self) -> CoreResult<Vec<GlossaryEntry>> {
+        read_all(&self.db, S_GLOSSARY)
+    }
+
+    pub fn upsert_voice(&self, mut voice: VoiceProfile) -> CoreResult<()> {
+        voice.scope = KnowledgeScope::Series;
+        let bytes = enc(&voice)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_VOICES)?;
+            t.insert(voice.speaker_id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_voices(&self) -> CoreResult<Vec<VoiceProfile>> {
+        read_all(&self.db, S_VOICES)
+    }
+
+    pub fn upsert_relation(&self, edge: RelationEdge) -> CoreResult<()> {
+        let key = relation_key(&edge);
+        let bytes = enc(&edge)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_RELATIONS)?;
+            t.insert(key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_relations(&self) -> CoreResult<Vec<RelationEdge>> {
+        read_all(&self.db, S_RELATIONS)
+    }
+
+    pub fn upsert_callback(&self, mut cb: CallbackEntry) -> CoreResult<()> {
+        cb.scope = KnowledgeScope::Series;
+        let bytes = enc(&cb)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_CALLBACKS)?;
+            t.insert(cb.id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_callbacks(&self) -> CoreResult<Vec<CallbackEntry>> {
+        read_all(&self.db, S_CALLBACKS)
+    }
+
+    pub fn record_backup(&self, receipt: &BackupReceipt) -> CoreResult<()> {
+        let key = format!("{}|{}", receipt.created_at.timestamp_millis(), receipt.id);
+        let bytes = enc(receipt)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(S_BACKUPS)?;
+            t.insert(key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+}
+
+/// Game-level pure-Rust ACID database (`project.redb`).
+pub struct ProjectDb {
+    path: PathBuf,
+    db: Database,
+}
+
+impl ProjectDb {
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", parent.display())))?;
+        }
+        let db = Database::create(&path)?;
+        let this = Self { path, db };
+        this.ensure_tables()?;
+        Ok(this)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn ensure_tables(&self) -> CoreResult<()> {
+        let wtx = self.db.begin_write()?;
+        {
+            let _ = wtx.open_table(T_META)?;
+            let _ = wtx.open_table(T_BIBLE)?;
+            let _ = wtx.open_table(T_SCENES)?;
+            let _ = wtx.open_table(T_GLOSSARY)?;
+            let _ = wtx.open_table(T_VOICES)?;
+            let _ = wtx.open_table(T_RELATIONS)?;
+            let _ = wtx.open_table(T_GOLD)?;
+            let _ = wtx.open_table(T_CALLBACKS)?;
+            let _ = wtx.open_table(T_STEP1)?;
+            let _ = wtx.open_table(T_STEP2)?;
+            let _ = wtx.open_table(T_LINT)?;
+            let _ = wtx.open_table(T_STEP3)?;
+            let _ = wtx.open_table(T_STEP4)?;
+            let _ = wtx.open_table(T_GRAPHICS)?;
+            let _ = wtx.open_table(T_CRUTCHES)?;
+            let _ = wtx.open_table(T_BACKUPS)?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_meta(&self, meta: &ProjectMeta) -> CoreResult<()> {
+        let bytes = enc(meta)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_META)?;
+            t.insert("meta", bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self) -> CoreResult<ProjectMeta> {
+        read_one(&self.db, T_META, "meta")?.ok_or(CoreError::NotInitialized)
+    }
+
+    pub fn open_linked_series(&self) -> CoreResult<Option<SeriesDb>> {
+        let meta = self.get_meta()?;
+        match meta.series_db_path {
+            Some(ref p) if !p.is_empty() => Ok(Some(SeriesDb::open(p)?)),
+            _ => Ok(None),
+        }
+    }
+
+    // ---- Knowledge (Bible, Glossary, Voices, Relations, Gold Samples, Callbacks) ----
+
+    pub fn save_bible(&self, bible: &BibleData) -> CoreResult<()> {
+        let bytes = enc(bible)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_BIBLE)?;
+            t.insert("bible", bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_bible(&self) -> CoreResult<BibleData> {
+        Ok(read_one(&self.db, T_BIBLE, "bible")?.unwrap_or_default())
+    }
+
+    pub fn upsert_glossary(&self, entry: GlossaryEntry, allow_override_locked: bool) -> CoreResult<()> {
+        if !allow_override_locked
+            && let Some(existing) = read_one::<GlossaryEntry>(&self.db, T_GLOSSARY, &entry.source)?
+            && existing.locked_by_user
+            && (existing.en != entry.en || existing.pt_br != entry.pt_br)
+        {
+            return Err(CoreError::LockedConflict(format!(
+                "glossary term '{}' is locked by user (EN='{}', PT-BR='{}')",
+                existing.source, existing.en, existing.pt_br
+            )));
+        }
+        // Also guard against overriding a series-locked term silently.
+        if !allow_override_locked
+            && let Some(series) = self.open_linked_series()?
+            && let Some(st) = series.list_glossary()?.into_iter().find(|g| g.source == entry.source)
+            && st.locked_by_user
+            && (st.en != entry.en || st.pt_br != entry.pt_br)
+        {
+            return Err(CoreError::LockedConflict(format!(
+                "glossary term '{}' is locked in shared series (EN='{}', PT-BR='{}')",
+                st.source, st.en, st.pt_br
+            )));
+        }
+        let bytes = enc(&entry)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_GLOSSARY)?;
+            t.insert(entry.source.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_glossary(&self) -> CoreResult<Vec<GlossaryEntry>> {
+        read_all(&self.db, T_GLOSSARY)
+    }
+
+    pub fn promote_glossary_to_series(&self, source_term: &str, lock: bool) -> CoreResult<GlossaryEntry> {
+        let series = self.open_linked_series()?.ok_or_else(|| {
+            CoreError::InvalidArgument("project is not linked to a shared series".into())
+        })?;
+        let mut entry = read_one::<GlossaryEntry>(&self.db, T_GLOSSARY, source_term)?
+            .ok_or_else(|| CoreError::InvalidArgument(format!("term not found: {source_term}")))?;
+        entry.scope = KnowledgeScope::Series;
+        if lock {
+            entry.locked_by_user = true;
+        }
+        series.upsert_glossary(entry.clone())?;
+        Ok(entry)
+    }
+
+    pub fn upsert_voice(&self, voice: VoiceProfile, allow_override_locked: bool) -> CoreResult<()> {
+        if !allow_override_locked
+            && let Some(existing) = read_one::<VoiceProfile>(&self.db, T_VOICES, &voice.speaker_id)?
+            && existing.locked_by_user
+            && (existing.display_name_en != voice.display_name_en
+                || existing.display_name_pt != voice.display_name_pt)
+        {
+            return Err(CoreError::LockedConflict(format!(
+                "voice '{}' display names are locked by user",
+                existing.speaker_id
+            )));
+        }
+        let bytes = enc(&voice)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_VOICES)?;
+            t.insert(voice.speaker_id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_voices(&self) -> CoreResult<Vec<VoiceProfile>> {
+        read_all(&self.db, T_VOICES)
+    }
+
+    pub fn promote_voice_to_series(&self, speaker_id: &str, lock: bool) -> CoreResult<VoiceProfile> {
+        let series = self.open_linked_series()?.ok_or_else(|| {
+            CoreError::InvalidArgument("project is not linked to a shared series".into())
+        })?;
+        let mut voice = read_one::<VoiceProfile>(&self.db, T_VOICES, speaker_id)?
+            .ok_or_else(|| CoreError::InvalidArgument(format!("voice not found: {speaker_id}")))?;
+        voice.scope = KnowledgeScope::Series;
+        if lock {
+            voice.locked_by_user = true;
+        }
+        series.upsert_voice(voice.clone())?;
+        Ok(voice)
+    }
+
+    pub fn upsert_relation(&self, edge: RelationEdge) -> CoreResult<()> {
+        let key = relation_key(&edge);
+        let bytes = enc(&edge)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_RELATIONS)?;
+            t.insert(key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_relations(&self) -> CoreResult<Vec<RelationEdge>> {
+        read_all(&self.db, T_RELATIONS)
+    }
+
+    pub fn upsert_gold_sample(&self, sample: GoldSample) -> CoreResult<()> {
+        let bytes = enc(&sample)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_GOLD)?;
+            t.insert(sample.id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_gold_samples(&self) -> CoreResult<Vec<GoldSample>> {
+        read_all(&self.db, T_GOLD)
+    }
+
+    pub fn upsert_callback(&self, cb: CallbackEntry) -> CoreResult<()> {
+        let bytes = enc(&cb)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_CALLBACKS)?;
+            t.insert(cb.id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_callbacks(&self) -> CoreResult<Vec<CallbackEntry>> {
+        read_all(&self.db, T_CALLBACKS)
+    }
+
+    /// Merge shared Series knowledge (base) with Game knowledge (extension/specialization).
+    /// Locked Series terms are always respected.
+    pub fn merged_knowledge(&self) -> CoreResult<MergedKnowledge> {
+        let mut merged = MergedKnowledge::default();
+        let game_bible = self.get_bible()?;
+
+        let mut glossary_map: BTreeMap<String, GlossaryEntry> = BTreeMap::new();
+        let mut voices_map: BTreeMap<String, VoiceProfile> = BTreeMap::new();
+        let mut rel_map: BTreeMap<String, RelationEdge> = BTreeMap::new();
+        let mut cb_map: BTreeMap<String, CallbackEntry> = BTreeMap::new();
+
+        if let Some(series) = self.open_linked_series()? {
+            if let Some(sm) = series.get_meta()? {
+                merged.series_name = Some(sm.name);
+            }
+            let sb = series.get_bible()?;
+            merged.bible = merge_bibles(&sb, &game_bible);
+
+            for g in series.list_glossary()? {
+                glossary_map.insert(g.source.clone(), g);
+            }
+            for v in series.list_voices()? {
+                voices_map.insert(v.speaker_id.clone(), v);
+            }
+            for r in series.list_relations()? {
+                rel_map.insert(relation_key(&r), r);
+            }
+            for c in series.list_callbacks()? {
+                cb_map.insert(c.id.clone(), c);
+            }
+        } else {
+            merged.bible = game_bible;
+        }
+
+        for g in self.list_glossary()? {
+            match glossary_map.get(&g.source) {
+                Some(series_entry) if series_entry.locked_by_user => {
+                    // Preserve series-locked translation, optionally merge aliases/notes.
+                }
+                _ => {
+                    glossary_map.insert(g.source.clone(), g);
+                }
+            }
+        }
+        for v in self.list_voices()? {
+            voices_map.insert(v.speaker_id.clone(), v);
+        }
+        for r in self.list_relations()? {
+            rel_map.insert(relation_key(&r), r);
+        }
+        for c in self.list_callbacks()? {
+            cb_map.insert(c.id.clone(), c);
+        }
+
+        merged.glossary = glossary_map.into_values().collect();
+        merged.voices = voices_map;
+        merged.relations = rel_map.into_values().collect();
+        merged.gold_samples = self.list_gold_samples()?;
+        merged.callbacks = cb_map.into_values().collect();
+        Ok(merged)
+    }
+
+    // ---- Scenes & Graphic Assets ----
+
+    pub fn upsert_scenes(&self, scenes: &[Scene]) -> CoreResult<usize> {
+        let wtx = self.db.begin_write()?;
+        let mut count = 0usize;
+        {
+            let mut t = wtx.open_table(T_SCENES)?;
+            for s in scenes {
+                // Preserve existing state_by_lang if source hash is unchanged.
+                let mut to_store = s.clone();
+                if let Some(existing_bytes) = t.get(s.id.as_str())? {
+                    let existing: Scene = dec(existing_bytes.value())?;
+                    if existing.source_blake3 == s.source_blake3 {
+                        to_store.state_by_lang = existing.state_by_lang;
+                        to_store.is_key_scene = existing.is_key_scene || s.is_key_scene;
+                        if to_store.arc_id.is_none() {
+                            to_store.arc_id = existing.arc_id;
+                        }
+                    }
+                }
+                let bytes = enc(&to_store)?;
+                t.insert(to_store.id.as_str(), bytes.as_slice())?;
+                count += 1;
+            }
+        }
+        wtx.commit()?;
+        Ok(count)
+    }
+
+    pub fn get_scene(&self, scene_id: &str) -> CoreResult<Scene> {
+        read_one(&self.db, T_SCENES, scene_id)?
+            .ok_or_else(|| CoreError::SceneNotFound(scene_id.to_string()))
+    }
+
+    pub fn list_scenes(&self) -> CoreResult<Vec<Scene>> {
+        let mut scenes: Vec<Scene> = read_all(&self.db, T_SCENES)?;
+        scenes.sort_by(|a, b| a.order_index.cmp(&b.order_index).then(a.id.cmp(&b.id)));
+        Ok(scenes)
+    }
+
+    pub fn upsert_graphic_assets(&self, assets: &[GraphicAsset]) -> CoreResult<usize> {
+        let wtx = self.db.begin_write()?;
+        let mut count = 0usize;
+        {
+            let mut t = wtx.open_table(T_GRAPHICS)?;
+            for a in assets {
+                let bytes = enc(a)?;
+                t.insert(a.path.as_str(), bytes.as_slice())?;
+                count += 1;
+            }
+        }
+        wtx.commit()?;
+        Ok(count)
+    }
+
+    pub fn list_graphic_assets(&self) -> CoreResult<Vec<GraphicAsset>> {
+        read_all(&self.db, T_GRAPHICS)
+    }
+
+    // ---- Strict Anti-Shortcut Pipeline State Machine ----
+
+    pub fn get_step1(&self, scene_id: &str) -> CoreResult<Option<Step1Fidelity>> {
+        read_one(&self.db, T_STEP1, scene_id)
+    }
+
+    pub fn get_step2(&self, scene_id: &str, lang: TargetLang) -> CoreResult<Option<Step2Localization>> {
+        read_one(&self.db, T_STEP2, &lang_key(scene_id, lang))
+    }
+
+    pub fn get_lint(&self, scene_id: &str, lang: TargetLang) -> CoreResult<Option<LintReport>> {
+        read_one(&self.db, T_LINT, &lang_key(scene_id, lang))
+    }
+
+    pub fn get_step3(&self, scene_id: &str, lang: TargetLang) -> CoreResult<Option<Step3Audit>> {
+        read_one(&self.db, T_STEP3, &lang_key(scene_id, lang))
+    }
+
+    pub fn get_step4(&self, scene_id: &str, lang: TargetLang) -> CoreResult<Option<Step4Tiebreak>> {
+        read_one(&self.db, T_STEP4, &lang_key(scene_id, lang))
+    }
+
+    /// Persist Step 1 (Fidelity & CJK analysis) once for all target languages of the scene.
+    pub fn submit_step1(&self, step1: Step1Fidelity) -> CoreResult<Scene> {
+        let meta = self.get_meta()?;
+        let mut scene = self.get_scene(&step1.scene_id)?;
+        if step1.summary.trim().is_empty() || step1.tone_profile.trim().is_empty() {
+            return Err(CoreError::GateViolation(
+                "Step 1 requires non-empty summary and tone_profile".into(),
+            ));
+        }
+
+        for lang in &meta.target_langs {
+            let entry = scene.state_by_lang.entry(*lang).or_insert(SceneState::Pending);
+            if *entry == SceneState::Pending {
+                *entry = SceneState::Step1Done;
+            }
+        }
+
+        let s1_bytes = enc(&step1)?;
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t1 = wtx.open_table(T_STEP1)?;
+            t1.insert(step1.scene_id.as_str(), s1_bytes.as_slice())?;
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Persist Step 2 (Literary Localization). Hard-blocks if Step 1 is missing.
+    pub fn submit_step2(&self, step2: Step2Localization) -> CoreResult<Scene> {
+        if self.get_step1(&step2.scene_id)?.is_none() {
+            return Err(CoreError::GateViolation(format!(
+                "cannot submit Step 2 for '{}' before Step 1 (Fidelity) is persisted",
+                step2.scene_id
+            )));
+        }
+        let mut scene = self.get_scene(&step2.scene_id)?;
+        // Ensure every line_id in scene is translated (no silent omissions).
+        for line in &scene.lines {
+            if !step2.lines.contains_key(&line.line_id) {
+                return Err(CoreError::GateViolation(format!(
+                    "Step 2 for '{}' missing line_id '{}'",
+                    step2.scene_id, line.line_id
+                )));
+            }
+        }
+
+        scene.state_by_lang.insert(step2.target_lang, SceneState::Step2Done);
+        let key = lang_key(&step2.scene_id, step2.target_lang);
+        let s2_bytes = enc(&step2)?;
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t2 = wtx.open_table(T_STEP2)?;
+            t2.insert(key.as_str(), s2_bytes.as_slice())?;
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Record deterministic 0-token Rust lint result. Hard-blocks if Step 2 is missing.
+    pub fn record_lint(&self, report: LintReport) -> CoreResult<Scene> {
+        if self.get_step2(&report.scene_id, report.target_lang)?.is_none() {
+            return Err(CoreError::GateViolation(format!(
+                "cannot record Lint for '{}' ({}) before Step 2 is persisted",
+                report.scene_id,
+                report.target_lang.as_str()
+            )));
+        }
+        let mut scene = self.get_scene(&report.scene_id)?;
+        let next_state = if report.passed {
+            SceneState::LintPassed
+        } else {
+            SceneState::LintFailed
+        };
+        scene.state_by_lang.insert(report.target_lang, next_state);
+
+        let key = lang_key(&report.scene_id, report.target_lang);
+        let r_bytes = enc(&report)?;
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut tl = wtx.open_table(T_LINT)?;
+            tl.insert(key.as_str(), r_bytes.as_slice())?;
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Persist Step 3 (Auditor). Hard-blocks unless Step 1, Step 2 AND passing Rust Lint exist!
+    pub fn submit_step3(&self, audit: Step3Audit) -> CoreResult<Scene> {
+        if self.get_step1(&audit.scene_id)?.is_none() {
+            return Err(CoreError::GateViolation(format!(
+                "cannot submit Step 3 for '{}' without Step 1",
+                audit.scene_id
+            )));
+        }
+        if self.get_step2(&audit.scene_id, audit.target_lang)?.is_none() {
+            return Err(CoreError::GateViolation(format!(
+                "cannot submit Step 3 for '{}' ({}) without Step 2",
+                audit.scene_id,
+                audit.target_lang.as_str()
+            )));
+        }
+        match self.get_lint(&audit.scene_id, audit.target_lang)? {
+            Some(ref lint) if lint.passed => {}
+            Some(_) => {
+                return Err(CoreError::GateViolation(format!(
+                    "cannot submit Step 3 for '{}' ({}): deterministic Rust Lint failed; fix in Step 2 first",
+                    audit.scene_id,
+                    audit.target_lang.as_str()
+                )));
+            }
+            None => {
+                return Err(CoreError::GateViolation(format!(
+                    "cannot submit Step 3 for '{}' ({}): deterministic Rust Lint has not been run yet",
+                    audit.scene_id,
+                    audit.target_lang.as_str()
+                )));
+            }
+        }
+
+        let mut scene = self.get_scene(&audit.scene_id)?;
+        let next_state = if audit.has_real_conflict {
+            SceneState::Step4Conflict
+        } else if audit.approved {
+            SceneState::Reviewed
+        } else {
+            // Reproved by Auditor: return to Step1Done so Step 2 must revise and re-lint.
+            SceneState::Step1Done
+        };
+        scene.state_by_lang.insert(audit.target_lang, next_state);
+
+        let key = lang_key(&audit.scene_id, audit.target_lang);
+        let s3_bytes = enc(&audit)?;
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t3 = wtx.open_table(T_STEP3)?;
+            t3.insert(key.as_str(), s3_bytes.as_slice())?;
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Persist Step 4 (Blind 3-vote tie-breaker). Only valid when Step 3 flagged a real conflict.
+    pub fn submit_step4(&self, tiebreak: Step4Tiebreak) -> CoreResult<Scene> {
+        let mut scene = self.get_scene(&tiebreak.scene_id)?;
+        let current = scene
+            .state_by_lang
+            .get(&tiebreak.target_lang)
+            .copied()
+            .unwrap_or(SceneState::Pending);
+        if current != SceneState::Step4Conflict {
+            return Err(CoreError::GateViolation(format!(
+                "Step 4 is demand-only on real conflict; '{}' ({}) is in state '{}'",
+                tiebreak.scene_id,
+                tiebreak.target_lang.as_str(),
+                current.as_str()
+            )));
+        }
+        if tiebreak.votes.len() != 3 {
+            return Err(CoreError::GateViolation(format!(
+                "Step 4 requires exactly 3 blind votes (2x writer + 1x master), got {}",
+                tiebreak.votes.len()
+            )));
+        }
+
+        // Update Step 2 winning lines if resolved so exports always read the canonical winning lines.
+        let mut updated_s2 = self
+            .get_step2(&tiebreak.scene_id, tiebreak.target_lang)?
+            .ok_or_else(|| CoreError::GateViolation("missing Step 2 for Step 4 update".into()))?;
+        for (line_id, text) in &tiebreak.winning_lines {
+            updated_s2.lines.insert(line_id.clone(), text.clone());
+        }
+
+        let next_state = if tiebreak.needs_user_decision {
+            SceneState::Step4Conflict
+        } else {
+            SceneState::Reviewed
+        };
+        scene.state_by_lang.insert(tiebreak.target_lang, next_state);
+
+        let key = lang_key(&tiebreak.scene_id, tiebreak.target_lang);
+        let s4_bytes = enc(&tiebreak)?;
+        let s2_bytes = enc(&updated_s2)?;
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t4 = wtx.open_table(T_STEP4)?;
+            t4.insert(key.as_str(), s4_bytes.as_slice())?;
+            let mut t2 = wtx.open_table(T_STEP2)?;
+            t2.insert(key.as_str(), s2_bytes.as_slice())?;
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Mark a scene as globally audited after mandatory Global Pass confirms all gates.
+    pub fn mark_audited(&self, scene_id: &str, lang: TargetLang) -> CoreResult<Scene> {
+        let mut scene = self.get_scene(scene_id)?;
+        let current = scene
+            .state_by_lang
+            .get(&lang)
+            .copied()
+            .unwrap_or(SceneState::Pending);
+        if current != SceneState::Reviewed && current != SceneState::Audited {
+            return Err(CoreError::GateViolation(format!(
+                "cannot mark '{}' ({}) as audited from state '{}'; must be 'revisado'",
+                scene_id,
+                lang.as_str(),
+                current.as_str()
+            )));
+        }
+        if self.get_step1(scene_id)?.is_none()
+            || self.get_step2(scene_id, lang)?.is_none()
+            || self.get_step3(scene_id, lang)?.is_none()
+        {
+            return Err(CoreError::GateViolation(format!(
+                "cannot mark '{}' ({}) audited: incomplete checkpoint history",
+                scene_id,
+                lang.as_str()
+            )));
+        }
+        scene.state_by_lang.insert(lang, SceneState::Audited);
+        let sc_bytes = enc(&scene)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut ts = wtx.open_table(T_SCENES)?;
+            ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    // ---- Sliding-window Crutch Log & Backup Receipts ----
+
+    pub fn record_crutch_hits(&self, log: &CrutchHitLog) -> CoreResult<()> {
+        let key = format!(
+            "{:08}|{}|{}",
+            log.scene_order,
+            log.scene_id,
+            log.target_lang.as_str()
+        );
+        let bytes = enc(log)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_CRUTCHES)?;
+            t.insert(key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    /// Aggregate crutch phrase frequencies in the last `window_scenes` prior to `current_order`.
+    pub fn recent_crutch_counts(
+        &self,
+        lang: TargetLang,
+        current_order: u32,
+        window_scenes: u32,
+    ) -> CoreResult<BTreeMap<String, u32>> {
+        let all: Vec<CrutchHitLog> = read_all(&self.db, T_CRUTCHES)?;
+        let min_order = current_order.saturating_sub(window_scenes);
+        let mut totals: BTreeMap<String, u32> = BTreeMap::new();
+        for item in all {
+            if item.target_lang == lang
+                && item.scene_order < current_order
+                && item.scene_order >= min_order
+            {
+                for (phrase, count) in item.hits {
+                    *totals.entry(phrase).or_insert(0) += count;
+                }
+            }
+        }
+        Ok(totals)
+    }
+
+    pub fn record_backup(&self, receipt: &BackupReceipt) -> CoreResult<()> {
+        let key = format!("{}|{}", receipt.created_at.timestamp_millis(), receipt.id);
+        let bytes = enc(receipt)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_BACKUPS)?;
+            t.insert(key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_backups(&self) -> CoreResult<Vec<BackupReceipt>> {
+        read_all(&self.db, T_BACKUPS)
+    }
+
+    pub fn last_backup(&self) -> CoreResult<Option<BackupReceipt>> {
+        Ok(self.list_backups()?.into_iter().last())
+    }
+
+    pub fn status_summary(&self) -> CoreResult<ProjectStatusSummary> {
+        let meta = self.get_meta()?;
+        let scenes = self.list_scenes()?;
+        let graphics = self.list_graphic_assets()?;
+        let game_gloss = self.list_glossary()?;
+        let series_gloss = match self.open_linked_series()? {
+            Some(s) => s.list_glossary()?.len(),
+            None => 0,
+        };
+        let merged = self.merged_knowledge()?;
+
+        let mut total_lines = 0usize;
+        let mut total_chars = 0usize;
+        let mut states_by_lang: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+
+        for lang in &meta.target_langs {
+            states_by_lang.insert(lang.as_str().to_string(), BTreeMap::new());
+        }
+
+        for sc in &scenes {
+            total_lines += sc.lines.len();
+            total_chars += sc.char_count();
+            for lang in &meta.target_langs {
+                let st = sc
+                    .state_by_lang
+                    .get(lang)
+                    .copied()
+                    .unwrap_or(SceneState::Pending);
+                let bucket = states_by_lang
+                    .entry(lang.as_str().to_string())
+                    .or_default();
+                *bucket.entry(st.as_str().to_string()).or_insert(0) += 1;
+            }
+        }
+
+        Ok(ProjectStatusSummary {
+            project_slug: meta.slug,
+            project_name: meta.name,
+            series_slug: meta.series_slug,
+            source_lang: meta.source_lang,
+            target_langs: meta.target_langs,
+            total_scenes: scenes.len(),
+            total_lines,
+            total_chars,
+            graphic_assets: graphics.len(),
+            glossary_terms_game: game_gloss.len(),
+            glossary_terms_series: series_gloss,
+            voice_profiles: merged.voices.len(),
+            gold_samples: merged.gold_samples.len(),
+            callbacks: merged.callbacks.len(),
+            states_by_lang,
+            creative_direction_approved: meta.creative_direction_approved,
+            cost_approved: meta.cost_approved,
+            last_backup: self.last_backup()?,
+        })
+    }
+}
+
+fn merge_bibles(series: &BibleData, game: &BibleData) -> BibleData {
+    let pick = |g: &str, s: &str| {
+        if g.trim().is_empty() {
+            s.to_string()
+        } else if s.trim().is_empty() {
+            g.to_string()
+        } else {
+            format!("[Series] {s}\n[Game] {g}")
+        }
+    };
+    let merge_vec = |a: &[String], b: &[String]| {
+        let mut out = a.to_vec();
+        for item in b {
+            if !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        out
+    };
+    let mut arc_tones = series.arc_tones.clone();
+    for (k, v) in &game.arc_tones {
+        arc_tones.insert(k.clone(), v.clone());
+    }
+    BibleData {
+        tone_overview: pick(&game.tone_overview, &series.tone_overview),
+        era_setting: pick(&game.era_setting, &series.era_setting),
+        core_themes: merge_vec(&series.core_themes, &game.core_themes),
+        leitmotifs: merge_vec(&series.leitmotifs, &game.leitmotifs),
+        arc_tones,
+        prose_guidelines: pick(&game.prose_guidelines, &series.prose_guidelines),
+        style_anchors: merge_vec(&series.style_anchors, &game.style_anchors),
+        forbidden_anachronisms_en: merge_vec(
+            &series.forbidden_anachronisms_en,
+            &game.forbidden_anachronisms_en,
+        ),
+        forbidden_anachronisms_pt: merge_vec(
+            &series.forbidden_anachronisms_pt,
+            &game.forbidden_anachronisms_pt,
+        ),
+        custom_slop_blacklist_en: merge_vec(
+            &series.custom_slop_blacklist_en,
+            &game.custom_slop_blacklist_en,
+        ),
+        custom_slop_blacklist_pt: merge_vec(
+            &series.custom_slop_blacklist_pt,
+            &game.custom_slop_blacklist_pt,
+        ),
+        en_contractions_policy: if game.en_contractions_policy.is_empty() {
+            series.en_contractions_policy.clone()
+        } else {
+            game.en_contractions_policy.clone()
+        },
+        cjk_honorifics_policy: if game.cjk_honorifics_policy.is_empty() {
+            series.cjk_honorifics_policy.clone()
+        } else {
+            game.cjk_honorifics_policy.clone()
+        },
+        technical_rules: pick(&game.technical_rules, &series.technical_rules),
+    }
+}

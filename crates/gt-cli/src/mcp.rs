@@ -1,0 +1,542 @@
+use crate::ops;
+use anyhow::{Result, anyhow};
+use gt_core::{
+    BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, RelationEdge, SourceLang,
+    TargetLang, VoiceProfile,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// Lightweight MCP stdio JSON-RPC 2.0 server (compatible with Antigravity, Claude Code, Codex, Gemini CLI).
+pub async fn serve_stdio() -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut reader = BufReader::new(stdin).lines();
+
+    while let Some(line) = reader.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                write_line(&mut stdout, &err).await?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id and require no reply.
+        if id.is_none() {
+            continue;
+        }
+        let id = id.unwrap();
+
+        let reply = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "gametrans",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_tool(name, args).await {
+                    Ok(val) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val)? }]
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("ERROR: {e}") }]
+                        }
+                    }),
+                }
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {other}") }
+            }),
+        };
+
+        write_line(&mut stdout, &reply).await?;
+    }
+    Ok(())
+}
+
+async fn write_line(stdout: &mut tokio::io::Stdout, val: &Value) -> Result<()> {
+    let mut s = serde_json::to_string(val)?;
+    s.push('\n');
+    stdout.write_all(s.as_bytes()).await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing required string parameter '{key}'"))
+}
+
+fn parse_langs(args: &Value) -> Vec<TargetLang> {
+    args.get("target_langs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().and_then(TargetLang::parse))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![TargetLang::En, TargetLang::PtBr])
+}
+
+async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
+    match name {
+        "series_init" => {
+            let dir = Path::new(req_str(&args, "series_dir")?);
+            let slug = req_str(&args, "slug")?;
+            let title = req_str(&args, "name")?;
+            let src = SourceLang::parse(args.get("source_lang").and_then(|v| v.as_str()).unwrap_or("ja"))
+                .ok_or_else(|| anyhow!("invalid source_lang (use ja|zh|ko)"))?;
+            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            ops::op_series_init(dir, slug, title, src, parse_langs(&args), desc)
+        }
+        "project_init" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let slug = req_str(&args, "slug")?;
+            let title = req_str(&args, "name")?;
+            let src = SourceLang::parse(args.get("source_lang").and_then(|v| v.as_str()).unwrap_or("ja"))
+                .ok_or_else(|| anyhow!("invalid source_lang (use ja|zh|ko)"))?;
+            let sdir = Path::new(req_str(&args, "source_dir")?);
+            let series_db = args.get("series_db_path").and_then(|v| v.as_str()).map(Path::new);
+            let backup_dir = args.get("backup_dir").and_then(|v| v.as_str()).map(Path::new);
+            ops::op_project_init(pdir, slug, title, src, parse_langs(&args), sdir, series_db, backup_dir)
+        }
+        "project_scan" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let src = args.get("source_dir").and_then(|v| v.as_str()).map(Path::new);
+            ops::op_project_scan(pdir, src)
+        }
+        "project_sample" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let max = args.get("max_excerpts").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            Ok(serde_json::to_value(ops::op_project_sample(pdir, max)?)?)
+        }
+        "project_status" => ops::op_project_status(Path::new(req_str(&args, "project_dir")?)),
+        "cost_estimate" => ops::op_cost_estimate(Path::new(req_str(&args, "project_dir")?)),
+        "providers_config" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let patch = args.get("patch").cloned();
+            ops::op_providers_config(pdir, patch)
+        }
+        "bible_sync" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let bible: Option<BibleData> = args
+                .get("bible")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?;
+            let voices: Vec<VoiceProfile> = args
+                .get("voices")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let relations: Vec<RelationEdge> = args
+                .get("relations")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let callbacks: Vec<CallbackEntry> = args
+                .get("callbacks")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let to_series = args.get("to_series").and_then(|v| v.as_bool()).unwrap_or(false);
+            ops::op_bible_sync(pdir, bible, voices, relations, callbacks, to_series)
+        }
+        "glossary_upsert" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let entries: Vec<GlossaryEntry> = serde_json::from_value(
+                args.get("entries").cloned().unwrap_or_else(|| json!([])),
+            )?;
+            let override_locked = args
+                .get("allow_override_locked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            ops::op_glossary_upsert(pdir, entries, override_locked)
+        }
+        "glossary_promote_to_series" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let terms: Vec<String> = serde_json::from_value(
+                args.get("terms").cloned().unwrap_or_else(|| json!([])),
+            )?;
+            let speakers: Vec<String> = serde_json::from_value(
+                args.get("speakers").cloned().unwrap_or_else(|| json!([])),
+            )?;
+            let lock = args.get("lock").and_then(|v| v.as_bool()).unwrap_or(true);
+            ops::op_promote_to_series(pdir, &terms, &speakers, lock)
+        }
+        "gold_samples_manage" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let upsert: Vec<GoldSample> = serde_json::from_value(
+                args.get("samples").cloned().unwrap_or_else(|| json!([])),
+            )?;
+            ops::op_gold_samples(pdir, upsert)
+        }
+        "scene_context_pack" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let sid = req_str(&args, "scene_id")?;
+            ops::op_scene_context(pdir, sid)
+        }
+        "scene_next" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = args
+                .get("target_lang")
+                .and_then(|v| v.as_str())
+                .and_then(TargetLang::parse);
+            ops::op_scene_next(pdir, lang)
+        }
+        "scene_submit_step" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let step = req_str(&args, "step")?;
+            let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+            ops::op_scene_submit_step(pdir, step, payload)
+        }
+        "text_lint" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let sid = args.get("scene_id").and_then(|v| v.as_str());
+            let lang = TargetLang::parse(args.get("target_lang").and_then(|v| v.as_str()).unwrap_or("en"))
+                .ok_or_else(|| anyhow!("invalid target_lang (en|pt-BR)"))?;
+            let strict = args.get("strict_slop").and_then(|v| v.as_bool()).unwrap_or(false);
+            ops::op_text_lint(pdir, sid, lang, strict)
+        }
+        "vitality_report" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(args.get("target_lang").and_then(|v| v.as_str()).unwrap_or("en"))
+                .ok_or_else(|| anyhow!("invalid target_lang (en|pt-BR)"))?;
+            ops::op_vitality_report(pdir, lang)
+        }
+        "batch_run" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("run");
+            let stage = args.get("stage").and_then(|v| v.as_str());
+            let limit = args.get("limit_scenes").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            ops::op_batch_run(pdir, mode, stage, limit).await
+        }
+        "review_editorial_html" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let only_key = args
+                .get("only_key_or_conflicts")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            ops::op_review_editorial_html(pdir, only_key, limit)
+        }
+        "export_translation_pack" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let out = args.get("out_dir").and_then(|v| v.as_str()).map(Path::new);
+            let auto_bk = args
+                .get("auto_backup_prisma")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            ops::op_export_translation_pack(pdir, out, auto_bk)
+        }
+        "backup_sync" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let kind = match args.get("kind").and_then(|v| v.as_str()).unwrap_or("translation") {
+                "textures" => BackupKind::Textures,
+                "series" => BackupKind::Series,
+                "full" => BackupKind::Full,
+                _ => BackupKind::Translation,
+            };
+            let extra: Vec<PathBuf> = args
+                .get("extra_paths")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+                .unwrap_or_default();
+            let dest = args.get("dest_dir").and_then(|v| v.as_str()).map(Path::new);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            ops::op_backup_sync(pdir, kind, &extra, dest, force)
+        }
+        other => Err(anyhow!("unknown MCP tool '{other}'")),
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "series_init",
+            "description": "Initialize a shared Series/Universe redb database + Bible/Glossary Markdown for sequels/trilogies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "series_dir": {"type":"string"},
+                    "slug": {"type":"string"},
+                    "name": {"type":"string"},
+                    "source_lang": {"type":"string", "enum":["ja","zh","ko"]},
+                    "target_langs": {"type":"array", "items":{"type":"string"}},
+                    "description": {"type":"string"}
+                },
+                "required": ["series_dir","slug","name"]
+            }
+        },
+        {
+            "name": "project_init",
+            "description": "Initialize a game translation project (redb + gametrans.toml), optionally linked to a shared Series DB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "slug": {"type":"string"},
+                    "name": {"type":"string"},
+                    "source_lang": {"type":"string", "enum":["ja","zh","ko"]},
+                    "target_langs": {"type":"array", "items":{"type":"string"}},
+                    "source_dir": {"type":"string"},
+                    "series_db_path": {"type":"string"},
+                    "backup_dir": {"type":"string"}
+                },
+                "required": ["project_dir","slug","name","source_dir"]
+            }
+        },
+        {
+            "name": "project_scan",
+            "description": "Exhaustive parallel scan of game scripts and graphic assets; updates redb and docs/traducao/inventario.md.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "source_dir": {"type":"string"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "project_sample",
+            "description": "Extract a compact (<3K token) editorial sample pack (excerpts, top speakers, recurring CJK terms) for franchise check and creative direction discussion with the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "max_excerpts": {"type":"integer"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "project_status",
+            "description": "Compact project progress summary across all scenes, target languages, series terms and last Prisma backup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "cost_estimate",
+            "description": "Compute exact US$/R$ Standard vs Batch estimate (and US$ 0.00 for CLI/local roles) before running batch translation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "providers_config",
+            "description": "Read or update multi-provider role routing (API credit: Gemini/Anthropic/OpenAI/OpenAI-compat OR direct CLI: claude/codex/gemini/agy/custom).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "patch": {"type":"object"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "bible_sync",
+            "description": "Update Localization Bible, character voices, arc-specific relations, or callbacks (for game or shared series) and sync Markdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "bible": {"type":"object"},
+                    "voices": {"type":"array"},
+                    "relations": {"type":"array"},
+                    "callbacks": {"type":"array"},
+                    "to_series": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "glossary_upsert",
+            "description": "Insert/update aligned CJK -> EN + PT-BR glossary terms (protects user/series-locked terms unless allow_override_locked=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "entries": {"type":"array"},
+                    "allow_override_locked": {"type":"boolean"}
+                },
+                "required": ["project_dir","entries"]
+            }
+        },
+        {
+            "name": "glossary_promote_to_series",
+            "description": "Promote game glossary terms and/or character voices to the shared Series DB so sequels stay 100% consistent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "terms": {"type":"array", "items":{"type":"string"}},
+                    "speakers": {"type":"array", "items":{"type":"string"}},
+                    "lock": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "gold_samples_manage",
+            "description": "Upsert or list user-approved Gold Standard calibration scenes (Cenas-Farol) defining this game's unique literary DNA.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "samples": {"type":"array"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "scene_context_pack",
+            "description": "Compile surgical context for one scene via Aho-Corasick (only hit terms, active voices/relations, matching Gold Samples, callbacks, prev_scene_tail).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "scene_id": {"type":"string"} },
+                "required": ["project_dir","scene_id"]
+            }
+        },
+        {
+            "name": "scene_next",
+            "description": "Return the next pending scene, exact required step (step1|step2|step3|step4), recommended role, and surgical context pack.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "target_lang": {"type":"string"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "scene_submit_step",
+            "description": "Submit Step 1, Step 2 (auto-runs 0-token Rust Lint), Step 3, Step 4, or mark_audited. Strictly enforces anti-shortcut gates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "step": {"type":"string", "enum":["step1","step2","step3","step4","mark_audited"]},
+                    "payload": {"type":"object"}
+                },
+                "required": ["project_dir","step","payload"]
+            }
+        },
+        {
+            "name": "text_lint",
+            "description": "Run 0-token deterministic Rust lint (tags, VWF pixel width, charset, residual CJK, glossary/series lock, AI slop, sliding-window crutches).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "scene_id": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "strict_slop": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "vitality_report",
+            "description": "0-token global anti-monotony report (per-speaker lexical diversity, mood rhythm contrast, repeated trigrams, and blinded Removed-Label Voice Test).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_dir": {"type":"string"}, "target_lang": {"type":"string"} },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "batch_run",
+            "description": "Run locked translation pipeline via configured API/CLI backends (mode='run') or export 50%-off Batch API JSONL (mode='export_jsonl').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "mode": {"type":"string", "enum":["run","export_jsonl"]},
+                    "stage": {"type":"string", "enum":["step1","step2_general","step2_key","step3"]},
+                    "limit_scenes": {"type":"integer"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "review_editorial_html",
+            "description": "Generate standalone dark-theme HTML side-by-side editorial review (CJK | Step 1 | EN | PT-BR) with TSV export.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "only_key_or_conflicts": {"type":"boolean"},
+                    "limit": {"type":"integer"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "export_translation_pack",
+            "description": "Export finalized EN & PT-BR translation packs + Markdown docs and automatically trigger Google Drive backup via Prisma.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "out_dir": {"type":"string"},
+                    "auto_backup_prisma": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "backup_sync",
+            "description": "Package and send translation, texture, series, or full pack to Prisma for automatic Google Drive backup (deduplicated by BLAKE3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "kind": {"type":"string", "enum":["translation","textures","series","full"]},
+                    "extra_paths": {"type":"array", "items":{"type":"string"}},
+                    "dest_dir": {"type":"string"},
+                    "force": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        }
+    ])
+}

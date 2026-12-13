@@ -1,0 +1,531 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Supported CJK source languages (primary specialization).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceLang {
+    Ja,
+    Zh,
+    Ko,
+}
+
+impl SourceLang {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ja => "ja",
+            Self::Zh => "zh",
+            Self::Ko => "ko",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ja => "Japanese",
+            Self::Zh => "Chinese",
+            Self::Ko => "Korean",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ja" | "jp" | "jpn" | "japanese" => Some(Self::Ja),
+            "zh" | "cn" | "chs" | "cht" | "chinese" => Some(Self::Zh),
+            "ko" | "kr" | "kor" | "korean" => Some(Self::Ko),
+            _ => None,
+        }
+    }
+}
+
+/// Exclusive target languages: English (primary) and Brazilian Portuguese.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TargetLang {
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+}
+
+impl TargetLang {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::PtBr => "pt-BR",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::PtBr => "Brazilian Portuguese (PT-BR)",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en-gb" | "english" => Some(Self::En),
+            "pt" | "pt-br" | "pt_br" | "portuguese" => Some(Self::PtBr),
+            _ => None,
+        }
+    }
+}
+
+/// Knowledge inheritance layer: shared across a franchise/series or local to a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KnowledgeScope {
+    Series,
+    #[default]
+    Game,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeriesMeta {
+    pub slug: String,
+    pub name: String,
+    pub source_lang: SourceLang,
+    pub target_langs: Vec<TargetLang>,
+    pub description: String,
+    pub games: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub slug: String,
+    pub name: String,
+    pub series_slug: Option<String>,
+    pub series_db_path: Option<String>,
+    pub source_lang: SourceLang,
+    pub target_langs: Vec<TargetLang>,
+    pub source_dir: String,
+    pub docs_dir: String,
+    pub backup_dir: Option<String>,
+    pub creative_direction_approved: bool,
+    pub cost_approved: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneCategory {
+    Cutscene,
+    Dialogue,
+    Ui,
+    System,
+    Graphic,
+}
+
+impl SceneCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cutscene => "cutscene",
+            Self::Dialogue => "dialogo",
+            Self::Ui => "ui",
+            Self::System => "sistema",
+            Self::Graphic => "grafico",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SceneLine {
+    pub line_id: String,
+    pub speaker_id: Option<String>,
+    pub source: String,
+    /// Text-box index inside the scene; preserves comedic/dramatic click pacing.
+    pub box_index: u32,
+    pub max_px: Option<u32>,
+    pub max_lines: Option<u32>,
+    pub tags: Vec<String>,
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub locked_by_user: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scene {
+    pub id: String,
+    pub file_path: String,
+    pub order_index: u32,
+    pub arc_id: Option<String>,
+    pub category: SceneCategory,
+    /// High-impact scene (opening, climax, major cutscene, poem, tough pun) -> role.master.
+    pub is_key_scene: bool,
+    pub lines: Vec<SceneLine>,
+    pub source_blake3: String,
+    pub state_by_lang: BTreeMap<TargetLang, SceneState>,
+}
+
+impl Scene {
+    pub fn char_count(&self) -> usize {
+        self.lines.iter().map(|l| l.source.chars().count()).sum()
+    }
+
+    pub fn unique_speakers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in &self.lines {
+            if let Some(sp) = &l.speaker_id
+                && !sp.is_empty()
+                && !out.contains(sp)
+            {
+                out.push(sp.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Strict anti-shortcut finite-state machine per scene & target language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneState {
+    Pending,
+    Step1Done,
+    Step2Done,
+    LintFailed,
+    LintPassed,
+    Step3Done,
+    Step4Conflict,
+    Reviewed,
+    Audited,
+}
+
+impl SceneState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pendente",
+            Self::Step1Done => "passo1_ok",
+            Self::Step2Done => "passo2_ok",
+            Self::LintFailed => "lint_falhou",
+            Self::LintPassed => "lint_ok",
+            Self::Step3Done => "passo3_ok",
+            Self::Step4Conflict => "conflito_p4",
+            Self::Reviewed => "revisado",
+            Self::Audited => "auditado",
+        }
+    }
+}
+
+/// Emotional beat shift inside a scene (anti-monotony).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmotionalBeat {
+    pub start_line_id: String,
+    pub end_line_id: String,
+    pub mood: String,
+    pub pacing_hint: String,
+}
+
+/// CJK-specific structural resolution captured once in Step 1.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CjkLineNote {
+    pub line_id: String,
+    pub resolved_subject: Option<String>,
+    pub addressee: Option<String>,
+    pub register_level: Option<String>,
+    /// Explicitly flags sudden politeness/register switches (e.g. jondaetmal -> banmal, keigo drop).
+    pub register_shift: Option<String>,
+    pub idiom_or_pun: Option<String>,
+    pub subtext: Option<String>,
+}
+
+/// Step 1 — Fidelity & CJK structural analysis (shared across EN and PT-BR).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step1Fidelity {
+    pub scene_id: String,
+    pub source_lang: SourceLang,
+    pub summary: String,
+    pub tone_profile: String,
+    pub beats: Vec<EmotionalBeat>,
+    /// Facts, intent, irony direction, foreshadowing that Step 2 MUST NEVER violate.
+    pub invariants: Vec<String>,
+    pub cjk_notes: Vec<CjkLineNote>,
+    pub model_used: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Step 2 — Literary localization for one target language.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step2Localization {
+    pub scene_id: String,
+    pub target_lang: TargetLang,
+    pub lines: BTreeMap<String, String>,
+    pub translator_notes: Option<String>,
+    pub model_used: String,
+    pub attempt: u32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LintIssue {
+    pub line_id: String,
+    pub code: String,
+    pub severity: IssueSeverity,
+    pub message: String,
+    pub suggestion: Option<String>,
+}
+
+/// Deterministic 0-token Rust validation run between Step 2 and Step 3.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LintReport {
+    pub scene_id: String,
+    pub target_lang: TargetLang,
+    pub passed: bool,
+    pub hard_errors: Vec<LintIssue>,
+    pub style_warnings: Vec<LintIssue>,
+    pub failing_line_ids: Vec<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditIssue {
+    pub line_id: String,
+    pub kind: String,
+    pub detail: String,
+    pub blocks_approval: bool,
+}
+
+/// Step 3 — Technical & fidelity audit (role.fast).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step3Audit {
+    pub scene_id: String,
+    pub target_lang: TargetLang,
+    pub approved: bool,
+    pub has_real_conflict: bool,
+    pub issues: Vec<AuditIssue>,
+    pub summary: String,
+    pub model_used: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlindVote {
+    pub voter_role: String,
+    pub model_used: String,
+    pub chosen_lines: BTreeMap<String, String>,
+    pub rationale: String,
+}
+
+/// Step 4 — Blind 3-vote tie-breaker (2x writer + 1x master), triggered only on real conflict.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step4Tiebreak {
+    pub scene_id: String,
+    pub target_lang: TargetLang,
+    pub votes: Vec<BlindVote>,
+    pub winning_lines: BTreeMap<String, String>,
+    pub needs_user_decision: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Localization Bible & unique literary DNA per game (or shared across a series).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BibleData {
+    pub tone_overview: String,
+    pub era_setting: String,
+    pub core_themes: Vec<String>,
+    pub leitmotifs: Vec<String>,
+    pub arc_tones: BTreeMap<String, String>,
+    pub prose_guidelines: String,
+    /// Aesthetic anchors preventing generic AI voice (e.g. "restrained gothic", "dry noir").
+    pub style_anchors: Vec<String>,
+    pub forbidden_anachronisms_en: Vec<String>,
+    pub forbidden_anachronisms_pt: Vec<String>,
+    pub custom_slop_blacklist_en: Vec<String>,
+    pub custom_slop_blacklist_pt: Vec<String>,
+    pub en_contractions_policy: String,
+    pub cjk_honorifics_policy: String,
+    pub technical_rules: String,
+}
+
+/// Aligned multi-language glossary term (EN + PT-BR).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub source: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub en: String,
+    pub pt_br: String,
+    pub category: String,
+    pub notes: String,
+    #[serde(default)]
+    pub locked_by_user: bool,
+    #[serde(default)]
+    pub scope: KnowledgeScope,
+}
+
+/// Character voice profile with verifiable traits and signature lines.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceProfile {
+    pub speaker_id: String,
+    pub display_name_en: String,
+    pub display_name_pt: String,
+    pub formality: String,
+    pub vocabulary: String,
+    pub cadence: String,
+    pub verbal_tics: Vec<String>,
+    /// CJK first/second-person pronouns and speech styles (e.g., ore/boku/watashi, Kansai-ben, banmal).
+    pub pronouns_cjk: String,
+    pub uses_en_contractions: Option<bool>,
+    #[serde(default)]
+    pub signature_lines_en: Vec<String>,
+    #[serde(default)]
+    pub signature_lines_pt: Vec<String>,
+    pub notes: String,
+    #[serde(default)]
+    pub locked_by_user: bool,
+    #[serde(default)]
+    pub scope: KnowledgeScope,
+}
+
+/// Dynamic speaker-to-speaker relationship edge versioned by story arc.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelationEdge {
+    pub from_speaker: String,
+    pub to_speaker: String,
+    /// `"default"` or a specific `arc_id` (e.g. `"arc_03_betrayal"`).
+    pub arc_id: String,
+    pub tone: String,
+    pub address_en: String,
+    pub address_pt: String,
+    pub notes: String,
+}
+
+/// User-approved Gold Standard calibration scene ("Cena-Farol").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoldSample {
+    pub id: String,
+    pub mood_tag: String,
+    pub scene_id: Option<String>,
+    pub source_excerpt: String,
+    pub en_gold: String,
+    pub pt_br_gold: String,
+    pub why_it_works: String,
+    #[serde(default = "default_true")]
+    pub approved_by_user: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallbackKind {
+    Leitmotif,
+    Foreshadowing,
+    RunningGag,
+    CrossGameEcho,
+}
+
+/// Narrative callback / foreshadowing entry ensuring exact echoing across scenes and sequels.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackEntry {
+    pub id: String,
+    pub kind: CallbackKind,
+    pub trigger_phrases: Vec<String>,
+    pub origin_scene_id: String,
+    pub canonical_en: String,
+    pub canonical_pt_br: String,
+    pub notes: String,
+    #[serde(default)]
+    pub scope: KnowledgeScope,
+}
+
+/// Graphic asset entry discovered during exhaustive scan (for Phase 2/3 texture pipeline).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GraphicAsset {
+    pub path: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub blake3: String,
+    pub has_text: Option<bool>,
+    pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    Translation,
+    Textures,
+    Series,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupChannel {
+    PrismaPipe,
+    PrismaWatchedFolder,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupReceipt {
+    pub id: String,
+    pub kind: BackupKind,
+    pub pack_path: String,
+    pub digest_blake3: String,
+    pub size_bytes: u64,
+    pub channel: BackupChannel,
+    pub status: String,
+    pub note: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Merged view of Series + Game knowledge (Series locked terms take precedence on conflicts).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MergedKnowledge {
+    pub series_name: Option<String>,
+    pub bible: BibleData,
+    pub glossary: Vec<GlossaryEntry>,
+    pub voices: BTreeMap<String, VoiceProfile>,
+    pub relations: Vec<RelationEdge>,
+    pub gold_samples: Vec<GoldSample>,
+    pub callbacks: Vec<CallbackEntry>,
+}
+
+/// Sliding-window crutch usage entry stored per scene/lang for cross-scene repetition detection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CrutchHitLog {
+    pub scene_order: u32,
+    pub scene_id: String,
+    pub target_lang: TargetLang,
+    pub hits: BTreeMap<String, u32>,
+}
+
+/// Compact summary returned to agents (zero raw file dumps).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectStatusSummary {
+    pub project_slug: String,
+    pub project_name: String,
+    pub series_slug: Option<String>,
+    pub source_lang: SourceLang,
+    pub target_langs: Vec<TargetLang>,
+    pub total_scenes: usize,
+    pub total_lines: usize,
+    pub total_chars: usize,
+    pub graphic_assets: usize,
+    pub glossary_terms_game: usize,
+    pub glossary_terms_series: usize,
+    pub voice_profiles: usize,
+    pub gold_samples: usize,
+    pub callbacks: usize,
+    pub states_by_lang: BTreeMap<String, BTreeMap<String, usize>>,
+    pub creative_direction_approved: bool,
+    pub cost_approved: bool,
+    pub last_backup: Option<BackupReceipt>,
+}
+
+/// Compute fast SIMD BLAKE3 hex digest for a UTF-8 string.
+pub fn blake3_hex(input: &str) -> String {
+    blake3::hash(input.as_bytes()).to_hex().to_string()
+}

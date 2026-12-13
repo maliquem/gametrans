@@ -1,0 +1,741 @@
+use crate::editorial_html::generate_editorial_html;
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use gt_context::{
+    EditorialSamplePack, FontMetrics, LintConfig, build_editorial_sample, compile_surgical_context,
+    compute_vitality_report, lint_scene, scan_directory, sync_project_markdown,
+    sync_series_markdown,
+};
+use gt_core::{
+    BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, KnowledgeScope, ProjectDb,
+    ProjectMeta, RelationEdge, SceneState, SeriesDb, SeriesMeta, SourceLang, Step1Fidelity,
+    Step2Localization, Step3Audit, Step4Tiebreak, TargetLang, VoiceProfile, estimate_project_cost,
+};
+use gt_llm::{
+    ProvidersConfig, RoleTarget, export_stage_batch_jsonl, run_scene_locked,
+};
+use gt_prisma::{
+    BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn project_db_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".gametrans").join("project.redb")
+}
+
+pub fn providers_cfg_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".gametrans").join("gametrans.toml")
+}
+
+pub fn font_metrics_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".gametrans").join("font_widths.json")
+}
+
+pub fn load_lint_config(project_dir: &Path, strict_slop: bool) -> LintConfig {
+    let font = font_metrics_path(project_dir);
+    let parsed_font = fs::read_to_string(&font)
+        .ok()
+        .and_then(|s| serde_json::from_str::<FontMetrics>(&s).ok());
+    LintConfig {
+        font: parsed_font,
+        strict_slop_blocking: strict_slop,
+        max_crutch_in_window: 3,
+    }
+}
+
+pub fn op_series_init(
+    series_dir: &Path,
+    slug: &str,
+    name: &str,
+    source_lang: SourceLang,
+    target_langs: Vec<TargetLang>,
+    description: &str,
+) -> Result<Value> {
+    let db_path = series_dir.join("series.redb");
+    let sdb = SeriesDb::open(&db_path)?;
+    let now = Utc::now();
+    let meta = SeriesMeta {
+        slug: slug.into(),
+        name: name.into(),
+        source_lang,
+        target_langs,
+        description: description.into(),
+        games: vec![],
+        created_at: now,
+        updated_at: now,
+    };
+    sdb.init_meta(&meta)?;
+    let docs = sync_series_markdown(&sdb, series_dir)?;
+    Ok(json!({
+        "series_slug": slug,
+        "series_db": db_path.to_string_lossy(),
+        "markdown_files": docs
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn op_project_init(
+    project_dir: &Path,
+    slug: &str,
+    name: &str,
+    source_lang: SourceLang,
+    target_langs: Vec<TargetLang>,
+    source_dir: &Path,
+    series_db_path: Option<&Path>,
+    backup_dir: Option<&Path>,
+) -> Result<Value> {
+    let db_path = project_db_path(project_dir);
+    let db = ProjectDb::open(&db_path)?;
+    let docs_dir = project_dir.join("docs").join("traducao");
+
+    let mut series_slug = None;
+    let mut series_path_str = None;
+    if let Some(sp) = series_db_path {
+        let sdb = SeriesDb::open(sp)?;
+        if let Some(sm) = sdb.get_meta()? {
+            series_slug = Some(sm.slug);
+            sdb.register_game(slug)?;
+        }
+        series_path_str = Some(sp.to_string_lossy().into_owned());
+    }
+
+    let now = Utc::now();
+    let meta = ProjectMeta {
+        slug: slug.into(),
+        name: name.into(),
+        series_slug: series_slug.clone(),
+        series_db_path: series_path_str,
+        source_lang,
+        target_langs,
+        source_dir: source_dir.to_string_lossy().into_owned(),
+        docs_dir: docs_dir.to_string_lossy().into_owned(),
+        backup_dir: backup_dir.map(|p| p.to_string_lossy().into_owned()),
+        creative_direction_approved: false,
+        cost_approved: false,
+        created_at: now,
+        updated_at: now,
+    };
+    db.save_meta(&meta)?;
+
+    let cfg_path = providers_cfg_path(project_dir);
+    if !cfg_path.exists() {
+        ProvidersConfig::default().save(&cfg_path)?;
+    }
+    let docs = sync_project_markdown(&db, &docs_dir)?;
+
+    Ok(json!({
+        "project_slug": slug,
+        "project_db": db_path.to_string_lossy(),
+        "providers_config": cfg_path.to_string_lossy(),
+        "series_linked": series_slug,
+        "markdown_files": docs
+    }))
+}
+
+pub fn op_project_scan(project_dir: &Path, source_dir_override: Option<&Path>) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let src_dir = source_dir_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&meta.source_dir));
+
+    let report = scan_directory(&src_dir, &meta.target_langs)
+        .with_context(|| format!("scanning {}", src_dir.display()))?;
+    let saved_scenes = db.upsert_scenes(&report.scenes)?;
+    let saved_graphics = db.upsert_graphic_assets(&report.graphics)?;
+    let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
+
+    Ok(json!({
+        "files_scanned": report.files_scanned,
+        "scenes_indexed": saved_scenes,
+        "total_lines": report.total_lines,
+        "total_chars": report.total_chars,
+        "graphic_assets": saved_graphics,
+        "categories": report.categories,
+        "markdown_synced": docs
+    }))
+}
+
+pub fn op_project_sample(project_dir: &Path, max_excerpts: usize) -> Result<EditorialSamplePack> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let scenes = db.list_scenes()?;
+    let graphics = db.list_graphic_assets()?;
+    Ok(build_editorial_sample(
+        &scenes,
+        graphics.len(),
+        meta.source_lang,
+        max_excerpts,
+    ))
+}
+
+pub fn op_project_status(project_dir: &Path) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    Ok(serde_json::to_value(db.status_summary()?)?)
+}
+
+pub fn op_cost_estimate(project_dir: &Path) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let scenes = db.list_scenes()?;
+    let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+    let pricing = cfg.to_pricing_table();
+    let est = estimate_project_cost(&scenes, meta.source_lang, &meta.target_langs, &pricing);
+    Ok(serde_json::to_value(est)?)
+}
+
+pub fn op_providers_config(project_dir: &Path, patch: Option<Value>) -> Result<Value> {
+    let path = providers_cfg_path(project_dir);
+    let mut cfg = ProvidersConfig::load_or_default(&path)?;
+    if let Some(p) = patch {
+        if let Some(v) = p.get("fast") {
+            cfg.fast = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(v) = p.get("writer") {
+            cfg.writer = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(v) = p.get("master") {
+            cfg.master = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(v) = p.get("vision_ocr") {
+            cfg.vision_ocr = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(v) = p.get("image_edit") {
+            cfg.image_edit = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(r) = p.get("usd_to_brl").and_then(|x| x.as_f64()) {
+            cfg.usd_to_brl = r;
+        }
+        cfg.save(&path)?;
+    }
+    Ok(serde_json::to_value(cfg)?)
+}
+
+pub fn op_bible_sync(
+    project_dir: &Path,
+    bible: Option<BibleData>,
+    voices: Vec<VoiceProfile>,
+    relations: Vec<RelationEdge>,
+    callbacks: Vec<CallbackEntry>,
+    to_series: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+
+    if to_series {
+        let sdb = db
+            .open_linked_series()?
+            .ok_or_else(|| anyhow!("project is not linked to a series"))?;
+        if let Some(b) = bible {
+            sdb.save_bible(&b)?;
+        }
+        for v in voices {
+            sdb.upsert_voice(v)?;
+        }
+        for r in relations {
+            sdb.upsert_relation(r)?;
+        }
+        for c in callbacks {
+            sdb.upsert_callback(c)?;
+        }
+        let series_dir = sdb.path().parent().unwrap_or(Path::new("."));
+        let sdocs = sync_series_markdown(&sdb, series_dir)?;
+        let pdocs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
+        return Ok(json!({ "scope": "series", "series_docs": sdocs, "project_docs": pdocs }));
+    }
+
+    if let Some(b) = bible {
+        db.save_bible(&b)?;
+    }
+    for v in voices {
+        db.upsert_voice(v, false)?;
+    }
+    for r in relations {
+        db.upsert_relation(r)?;
+    }
+    for c in callbacks {
+        db.upsert_callback(c)?;
+    }
+    let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
+    Ok(json!({ "scope": "game", "project_docs": docs }))
+}
+
+pub fn op_glossary_upsert(
+    project_dir: &Path,
+    entries: Vec<GlossaryEntry>,
+    allow_override_locked: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let mut inserted = 0usize;
+    for mut e in entries {
+        if e.scope == KnowledgeScope::Series
+            && let Some(sdb) = db.open_linked_series()?
+        {
+            sdb.upsert_glossary(e.clone())?;
+            inserted += 1;
+            continue;
+        }
+        e.scope = KnowledgeScope::Game;
+        db.upsert_glossary(e, allow_override_locked)?;
+        inserted += 1;
+    }
+    let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
+    Ok(json!({ "upserted": inserted, "markdown_synced": docs }))
+}
+
+pub fn op_promote_to_series(
+    project_dir: &Path,
+    terms: &[String],
+    speakers: &[String],
+    lock: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let mut promoted_terms = Vec::new();
+    let mut promoted_voices = Vec::new();
+    for t in terms {
+        let e = db.promote_glossary_to_series(t, lock)?;
+        promoted_terms.push(e.source);
+    }
+    for s in speakers {
+        let v = db.promote_voice_to_series(s, lock)?;
+        promoted_voices.push(v.speaker_id);
+    }
+    if let Some(sdb) = db.open_linked_series()? {
+        let sdir = sdb.path().parent().unwrap_or(Path::new("."));
+        let _ = sync_series_markdown(&sdb, sdir);
+    }
+    let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+    Ok(json!({
+        "promoted_terms": promoted_terms,
+        "promoted_voices": promoted_voices,
+        "locked": lock
+    }))
+}
+
+pub fn op_gold_samples(project_dir: &Path, upsert: Vec<GoldSample>) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    for g in upsert {
+        db.upsert_gold_sample(g)?;
+    }
+    let all = db.list_gold_samples()?;
+    Ok(json!({ "count": all.len(), "gold_samples": all }))
+}
+
+pub fn op_scene_context(project_dir: &Path, scene_id: &str) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let scene = db.get_scene(scene_id)?;
+    let all = db.list_scenes()?;
+    let prev = all
+        .iter()
+        .position(|s| s.id == scene.id)
+        .and_then(|i| i.checked_sub(1))
+        .map(|i| &all[i]);
+    let prev_s1 = match prev {
+        Some(ps) => db.get_step1(&ps.id)?,
+        None => None,
+    };
+    let s1 = db.get_step1(&scene.id)?;
+    let knowledge = db.merged_knowledge()?;
+    let pack = compile_surgical_context(
+        &scene,
+        &knowledge,
+        s1.as_ref(),
+        prev.map(|ps| (ps, prev_s1.as_ref())),
+    );
+    Ok(serde_json::to_value(pack)?)
+}
+
+/// Pull the next scene needing work along with its exact required step and surgical context.
+pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let scenes = db.list_scenes()?;
+    let knowledge = db.merged_knowledge()?;
+    let langs: Vec<TargetLang> = match lang_filter {
+        Some(l) => vec![l],
+        None => meta.target_langs.clone(),
+    };
+
+    for (idx, sc) in scenes.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| &scenes[i]);
+        let prev_s1 = match prev {
+            Some(ps) => db.get_step1(&ps.id)?,
+            None => None,
+        };
+        if db.get_step1(&sc.id)?.is_none() {
+            let ctx = compile_surgical_context(
+                sc,
+                &knowledge,
+                None,
+                prev.map(|ps| (ps, prev_s1.as_ref())),
+            );
+            return Ok(json!({
+                "next_step": "step1",
+                "recommended_role": "writer",
+                "scene": sc,
+                "context": ctx
+            }));
+        }
+        let s1 = db.get_step1(&sc.id)?.unwrap();
+        let ctx = compile_surgical_context(
+            sc,
+            &knowledge,
+            Some(&s1),
+            prev.map(|ps| (ps, prev_s1.as_ref())),
+        );
+        for &lang in &langs {
+            let st = sc
+                .state_by_lang
+                .get(&lang)
+                .copied()
+                .unwrap_or(SceneState::Pending);
+            match st {
+                SceneState::Pending | SceneState::Step1Done | SceneState::LintFailed => {
+                    let lint = db.get_lint(&sc.id, lang)?;
+                    return Ok(json!({
+                        "next_step": "step2",
+                        "target_lang": lang,
+                        "recommended_role": if sc.is_key_scene { "master" } else { "writer" },
+                        "scene": sc,
+                        "step1": s1,
+                        "previous_lint": lint,
+                        "context": ctx
+                    }));
+                }
+                SceneState::Step2Done | SceneState::LintPassed => {
+                    let s2 = db.get_step2(&sc.id, lang)?;
+                    return Ok(json!({
+                        "next_step": "step3",
+                        "target_lang": lang,
+                        "recommended_role": "fast",
+                        "scene": sc,
+                        "step1": s1,
+                        "step2": s2,
+                        "context": ctx
+                    }));
+                }
+                SceneState::Step4Conflict => {
+                    let s2 = db.get_step2(&sc.id, lang)?;
+                    let s3 = db.get_step3(&sc.id, lang)?;
+                    return Ok(json!({
+                        "next_step": "step4",
+                        "target_lang": lang,
+                        "recommended_role": "2x_writer_1x_master",
+                        "scene": sc,
+                        "step1": s1,
+                        "step2": s2,
+                        "step3": s3,
+                        "context": ctx
+                    }));
+                }
+                SceneState::Step3Done | SceneState::Reviewed | SceneState::Audited => {}
+            }
+        }
+    }
+
+    Ok(json!({ "next_step": "global_pass_ready", "message": "All scenes completed Steps 1-3 (and 4 if needed)." }))
+}
+
+/// Submit Step 1, Step 2 (automatically runs 0-token Rust Lint!), Step 3, or Step 4.
+pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    match step {
+        "step1" => {
+            let s1: Step1Fidelity = serde_json::from_value(payload)?;
+            let sc = db.submit_step1(s1)?;
+            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            Ok(json!({ "accepted": "step1", "scene_id": sc.id, "states": sc.state_by_lang }))
+        }
+        "step2" => {
+            let s2: Step2Localization = serde_json::from_value(payload)?;
+            let sc = db.submit_step2(s2.clone())?;
+            let knowledge = db.merged_knowledge()?;
+            let recent = db.recent_crutch_counts(s2.target_lang, sc.order_index, 12)?;
+            let lint_cfg = load_lint_config(project_dir, false);
+            let (report, crutch_log) =
+                lint_scene(&sc, s2.target_lang, &s2.lines, &knowledge, &recent, &lint_cfg);
+            let sc_after = db.record_lint(report.clone())?;
+            db.record_crutch_hits(&crutch_log)?;
+            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            Ok(json!({
+                "accepted": "step2",
+                "scene_id": sc_after.id,
+                "target_lang": s2.target_lang,
+                "state": sc_after.state_by_lang.get(&s2.target_lang),
+                "lint": report
+            }))
+        }
+        "step3" => {
+            let s3: Step3Audit = serde_json::from_value(payload)?;
+            let lang = s3.target_lang;
+            let sc = db.submit_step3(s3)?;
+            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            Ok(json!({
+                "accepted": "step3",
+                "scene_id": sc.id,
+                "target_lang": lang,
+                "state": sc.state_by_lang.get(&lang)
+            }))
+        }
+        "step4" => {
+            let s4: Step4Tiebreak = serde_json::from_value(payload)?;
+            let lang = s4.target_lang;
+            let sc = db.submit_step4(s4)?;
+            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            Ok(json!({
+                "accepted": "step4",
+                "scene_id": sc.id,
+                "target_lang": lang,
+                "state": sc.state_by_lang.get(&lang)
+            }))
+        }
+        "mark_audited" => {
+            let scene_id = payload["scene_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing scene_id"))?;
+            let lang: TargetLang = serde_json::from_value(payload["target_lang"].clone())?;
+            let sc = db.mark_audited(scene_id, lang)?;
+            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            Ok(json!({ "accepted": "mark_audited", "scene_id": sc.id, "state": sc.state_by_lang.get(&lang) }))
+        }
+        other => Err(anyhow!("unknown step '{other}'; expected step1|step2|step3|step4|mark_audited")),
+    }
+}
+
+pub fn op_text_lint(
+    project_dir: &Path,
+    scene_id: Option<&str>,
+    lang: TargetLang,
+    strict_slop: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let knowledge = db.merged_knowledge()?;
+    let lint_cfg = load_lint_config(project_dir, strict_slop);
+    let scenes = match scene_id {
+        Some(id) => vec![db.get_scene(id)?],
+        None => db.list_scenes()?,
+    };
+
+    let mut reports = Vec::new();
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+
+    for sc in scenes {
+        let Some(s2) = db.get_step2(&sc.id, lang)? else {
+            continue;
+        };
+        let recent = db.recent_crutch_counts(lang, sc.order_index, 12)?;
+        let (rep, log) = lint_scene(&sc, lang, &s2.lines, &knowledge, &recent, &lint_cfg);
+        total_errors += rep.hard_errors.len();
+        total_warnings += rep.style_warnings.len();
+        db.record_lint(rep.clone())?;
+        db.record_crutch_hits(&log)?;
+        if !rep.passed || !rep.style_warnings.is_empty() || scene_id.is_some() {
+            reports.push(rep);
+        }
+    }
+
+    Ok(json!({
+        "target_lang": lang,
+        "total_hard_errors": total_errors,
+        "total_style_warnings": total_warnings,
+        "reports": reports
+    }))
+}
+
+pub fn op_vitality_report(project_dir: &Path, lang: TargetLang) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let scenes = db.list_scenes()?;
+    let mut s1_map = BTreeMap::new();
+    let mut s2_map = BTreeMap::new();
+    for sc in &scenes {
+        if let Some(s1) = db.get_step1(&sc.id)? {
+            s1_map.insert(sc.id.clone(), s1);
+        }
+        if let Some(s2) = db.get_step2(&sc.id, lang)? {
+            s2_map.insert(sc.id.clone(), s2);
+        }
+    }
+    let report = compute_vitality_report(&scenes, &s1_map, &s2_map, lang);
+    Ok(serde_json::to_value(report)?)
+}
+
+pub async fn op_batch_run(
+    project_dir: &Path,
+    mode: &str,
+    stage: Option<&str>,
+    limit_scenes: usize,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+
+    if mode == "export_jsonl" {
+        let st = stage.unwrap_or("step1");
+        let out = project_dir
+            .join(".gametrans")
+            .join("batches")
+            .join(format!("{}_{st}.jsonl", meta.slug));
+        let summary = export_stage_batch_jsonl(&db, &cfg, st, &out)?;
+        return Ok(serde_json::to_value(summary)?);
+    }
+
+    let lint_cfg = load_lint_config(project_dir, false);
+    let scenes = db.list_scenes()?;
+    let mut results = Vec::new();
+    for sc in scenes.into_iter().take(limit_scenes.max(1)) {
+        let done_all = meta.target_langs.iter().all(|l| {
+            matches!(
+                sc.state_by_lang.get(l),
+                Some(SceneState::Reviewed | SceneState::Audited)
+            )
+        });
+        if done_all {
+            continue;
+        }
+        let r = run_scene_locked(&db, &cfg, &lint_cfg, &sc.id, &meta.target_langs, 2).await?;
+        results.push(r);
+    }
+    let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+    Ok(json!({ "processed_scenes": results.len(), "results": results }))
+}
+
+pub fn op_review_editorial_html(
+    project_dir: &Path,
+    only_key_or_conflicts: bool,
+    limit: usize,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let out = Path::new(&meta.docs_dir).join(format!("revisao_editorial_{}.html", meta.slug));
+    let (path, count) = generate_editorial_html(&db, &out, only_key_or_conflicts, limit)?;
+    Ok(json!({ "html_path": path, "scenes_included": count }))
+}
+
+/// Export finalized translation packs (EN & PT-BR JSON + Markdown docs) and auto-backup via Prisma!
+pub fn op_export_translation_pack(
+    project_dir: &Path,
+    out_dir: Option<&Path>,
+    auto_backup_prisma: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let export_root = out_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project_dir.join("dist").join("traducao"));
+    fs::create_dir_all(&export_root)?;
+
+    let scenes = db.list_scenes()?;
+    let mut exported_files = Vec::new();
+
+    for &lang in &meta.target_langs {
+        let mut by_scene = BTreeMap::new();
+        for sc in &scenes {
+            if let Some(s2) = db.get_step2(&sc.id, lang)? {
+                by_scene.insert(sc.id.clone(), s2.lines);
+            }
+        }
+        let file_path = export_root.join(format!("{}_{}.json", meta.slug, lang.as_str()));
+        fs::write(&file_path, serde_json::to_string_pretty(&by_scene)?)?;
+        exported_files.push(file_path.to_string_lossy().into_owned());
+    }
+
+    let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
+    let prev = db
+        .list_backups()?
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == BackupKind::Translation);
+    // Drop `ProjectDb` so Windows releases the exclusive redb lock before zipping `project.redb`!
+    drop(db);
+
+    let mut backup: Option<BackupSyncResult> = None;
+
+    if auto_backup_prisma {
+        let mut include = vec![
+            project_db_path(project_dir),
+            PathBuf::from(&meta.docs_dir),
+            export_root.clone(),
+        ];
+        if let Some(ref sp) = meta.series_db_path {
+            let p = PathBuf::from(sp);
+            if let Some(sdir) = p.parent() {
+                include.push(sdir.to_path_buf());
+            }
+        }
+        let dest_root = meta
+            .backup_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(default_prisma_backup_root);
+        let res = create_and_deliver_backup_pack(
+            &meta.slug,
+            BackupKind::Translation,
+            &include,
+            &dest_root,
+            prev,
+            false,
+        )?;
+        if !res.skipped_unchanged {
+            let db2 = ProjectDb::open(project_db_path(project_dir))?;
+            db2.record_backup(&res.receipt)?;
+        }
+        backup = Some(res);
+    }
+
+    Ok(json!({
+        "export_dir": export_root.to_string_lossy(),
+        "exported_files": exported_files,
+        "docs_synced": docs,
+        "prisma_backup": backup
+    }))
+}
+
+pub fn op_backup_sync(
+    project_dir: &Path,
+    kind: BackupKind,
+    extra_paths: &[PathBuf],
+    dest_override: Option<&Path>,
+    force: bool,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let prev = db
+        .list_backups()?
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == kind);
+    drop(db);
+
+    let mut include = vec![project_db_path(project_dir), PathBuf::from(&meta.docs_dir)];
+    let dist_dir = project_dir.join("dist");
+    if dist_dir.exists() {
+        include.push(dist_dir);
+    }
+    if matches!(kind, BackupKind::Series | BackupKind::Full)
+        && let Some(ref sp) = meta.series_db_path
+        && let Some(sdir) = Path::new(sp).parent()
+    {
+        include.push(sdir.to_path_buf());
+    }
+    include.extend(extra_paths.iter().cloned());
+
+    let dest_root = dest_override
+        .map(PathBuf::from)
+        .or_else(|| meta.backup_dir.as_ref().map(PathBuf::from))
+        .unwrap_or_else(default_prisma_backup_root);
+
+    let res =
+        create_and_deliver_backup_pack(&meta.slug, kind, &include, &dest_root, prev, force)?;
+    if !res.skipped_unchanged {
+        let db2 = ProjectDb::open(project_db_path(project_dir))?;
+        db2.record_backup(&res.receipt)?;
+    }
+    Ok(serde_json::to_value(res)?)
+}

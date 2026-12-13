@@ -1,0 +1,23 @@
+[package]
+name = "gt-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gametrans"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+gt-context.workspace = true
+gt-core.workspace = true
+gt-llm.workspace = true
+gt-prisma.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
