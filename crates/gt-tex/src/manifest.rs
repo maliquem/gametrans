@@ -5,7 +5,7 @@ use crate::media::{
 use anyhow::{Context, Result};
 use gt_core::{
     LayoutReviewStatus, OcrStage, RecreationTier, TextureFormat, TextureLayout, TextureRecord,
-    TileAssemblySpec, TileSlice,
+    TextureTypeId, TileAssemblySpec, TileSlice, UpscaleEngine,
 };
 use image::{Rgba, RgbaImage, imageops};
 use rayon::prelude::*;
@@ -509,7 +509,24 @@ pub fn cluster_textures_to_layouts(
 
     let mut layouts = Vec::with_capacity(groups.len());
     for (idx, (key, members)) in groups.into_iter().enumerate() {
-        let rep = members[0];
+        // Choose highest-contrast/saturation CLUT variant (`P_0`) as representative for Nano Banana 3!
+        let rep = if members.len() > 1 && members[0].tile_group_id.is_none() {
+            members
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let sa = image::open(&a.extracted_png)
+                        .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                        .unwrap_or(0.0);
+                    let sb = image::open(&b.extracted_png)
+                        .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                        .unwrap_or(0.0);
+                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(members[0])
+        } else {
+            members[0]
+        };
         let tile_spec = rep
             .tile_group_id
             .as_ref()
@@ -522,6 +539,18 @@ pub fn cluster_textures_to_layouts(
         };
 
         let variantes: Vec<String> = members.iter().map(|m| m.extracted_png.clone()).collect();
+        let is_169 = rep.is_169_candidate;
+        let wide_w = if is_169 {
+            let w = ((height as f32) * (16.0 / 9.0)).round() as u32;
+            (w + (w % 2)).max(width + 2)
+        } else {
+            0
+        };
+        let anchor_x = if is_169 {
+            wide_w.saturating_sub(width) / 2
+        } else {
+            0
+        };
 
         layouts.push(TextureLayout {
             id: (idx + 1) as u32,
@@ -551,6 +580,16 @@ pub fn cluster_textures_to_layouts(
             latest_feedback: None,
             propagated_variants: Vec::new(),
             propagated_variants_by_lang: BTreeMap::new(),
+            texture_type: if is_169 {
+                TextureTypeId::T1Wide169
+            } else {
+                TextureTypeId::T1Art
+            },
+            upscale_engine: UpscaleEngine::Nb3,
+            is_169_outpaint: is_169,
+            anchor_x,
+            wide_w,
+            uv_qa_by_lang: BTreeMap::new(),
         });
     }
 

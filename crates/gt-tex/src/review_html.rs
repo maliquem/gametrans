@@ -85,6 +85,73 @@ pub fn generate_texture_conference_html(
         } else {
             String::new()
         };
+        let type_badge = format!(
+            r#"<span class="badge type">{}</span>"#,
+            esc_html(l.texture_type.as_code())
+        );
+
+        let qa_badge = if let Some(qa) = l.uv_qa_for(target_lang) {
+            let cls = match qa.status.as_str() {
+                "ok" => "qa-ok",
+                "inspect" => "qa-inspect",
+                _ => "qa-alert",
+            };
+            let label = if let Some(mad) = qa.center_mad_169 {
+                format!("16:9 Centro MAD {:.1}", mad)
+            } else if qa.atst_noise_pixels > 0 {
+                format!(
+                    "UV IoU {:.2} · shift {:.1}% · ATST {}px!",
+                    qa.uv_iou, qa.bbox_shift_pct, qa.atst_noise_pixels
+                )
+            } else {
+                format!("UV IoU {:.2} · shift {:.1}%", qa.uv_iou, qa.bbox_shift_pct)
+            };
+            format!(r#"<span class="badge {cls}">{label}</span>"#)
+        } else {
+            String::new()
+        };
+
+        let mut extra_figures = String::new();
+        if let Some(qa) = l.uv_qa_for(target_lang)
+            && let Some(ref diff_p) = qa.uv_diff_path
+            && Path::new(diff_p).exists()
+        {
+            let diff_uri = to_file_uri(diff_p);
+            extra_figures.push_str(&format!(
+                r#"<figure>
+      <figcaption><span>Mapa UV Diff (Branco=OK · Vermelho=Vazou · Ciano=Faltou)</span><a href="{du}" target="_blank">abrir 1:1</a></figcaption>
+      <div class="frame" onclick="openZoom('{du}','Mapa UV Diff',false)"><img src="{du}" alt="UV Diff" loading="lazy"></div>
+    </figure>"#,
+                du = esc_attr(&diff_uri)
+            ));
+        }
+        let prop_list = l
+            .propagated_variants_by_lang
+            .get(&target_lang)
+            .unwrap_or(&l.propagated_variants);
+        for (p_idx, p_path) in prop_list.iter().take(2).enumerate() {
+            if Path::new(p_path).exists() {
+                let p_uri = to_file_uri(p_path);
+                extra_figures.push_str(&format!(
+                    r#"<figure>
+      <figcaption><span>Variante CLUT propagada #{idx}</span><a href="{pu}" target="_blank">abrir 1:1</a></figcaption>
+      <div class="frame" onclick="openZoom('{pu}','Variante CLUT #{idx}',false)"><img src="{pu}" alt="Variante CLUT #{idx}" loading="lazy"></div>
+    </figure>"#,
+                    idx = p_idx + 1,
+                    pu = esc_attr(&p_uri)
+                ));
+            }
+        }
+        let extra_details = if extra_figures.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"  <details class="extra-details">
+    <summary>Inspeção técnica extra (Mapa UV Diff / Variantes CLUT propagadas)</summary>
+    <div class="extra-grid">{extra_figures}</div>
+  </details>"#
+            )
+        };
 
         let prev_note = if round >= 2
             && let Some(fb) = l.previous_feedback_for(target_lang)
@@ -100,33 +167,46 @@ pub fn generate_texture_conference_html(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| l.key.clone());
 
+        let out_dims_note = if let Ok((tw, th)) = image::image_dimensions(trans_path) {
+            if tw != l.width || th != l.height {
+                format!(" → {tw}×{th}px")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         cards.push_str(&format!(
             r#"<article class="card" data-id="{id}" data-key="{key}" data-rep="{rep}" data-count="{cnt}" data-status="pending">
   <div class="card-head">
     <div>
       <h2>#{id:03} {rep}
+        {type_badge}
         <span class="badge">{cnt} variantes de cor</span>
         <span class="badge font">{font}</span>
         <span class="badge alpha">{alpha}</span>
+        {qa_badge}
         {tile_badge}
       </h2>
-      <p class="sub">{desc} · {w}×{h}px{prev}</p>
+      <p class="sub">{desc} · {w}×{h}px{out_dims}{prev}</p>
     </div>
     <div class="actions">
-      <button type="button" class="btn approve" onclick="setStatus('{id}', 'aprovado')">Aprovar</button>
-      <button type="button" class="btn reject" onclick="setStatus('{id}', 'recusado')">Recusar</button>
+      <button type="button" class="btn approve" onclick="setStatus('{id}', 'aprovado')">✓ Aprovar</button>
+      <button type="button" class="btn reject" onclick="setStatus('{id}', 'recusado')">✕ Recusar</button>
     </div>
   </div>
   <div class="pair">
     <figure>
-      <figcaption><span>Original</span><a href="{orig_uri}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame"><img src="{orig_uri}" alt="Original {rep}" loading="lazy"></div>
+      <figcaption><span>Original 1×</span><a href="{orig_uri}" target="_blank">abrir 1:1</a></figcaption>
+      <div class="frame" onclick="openZoom('{orig_uri}','Original 1× — {rep_js}',true)"><img class="pixelated" src="{orig_uri}" alt="Original {rep}" loading="lazy"></div>
     </figure>
     <figure>
-      <figcaption><span>Traduzida ({lang})</span><a href="{trans_uri}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame"><img src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
+      <figcaption><span>Melhorada / Traduzida ({lang})</span><a href="{trans_uri}" target="_blank">abrir 1:1</a></figcaption>
+      <div class="frame" onclick="openZoom('{trans_uri}','Melhorada ({lang}) — {rep_js}',false)"><img src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
     </figure>
   </div>
+{extra_details}
   <div class="reason-wrap">
     <label for="reason-{id}">Justificativa / ajuste desejado (obrigatório ao recusar)</label>
     <textarea id="reason-{id}" rows="2" placeholder="Ex.: aumentar fonte, centralizar melhor, preservar transparência..." oninput="saveReason('{id}', this.value)"></textarea>
@@ -136,17 +216,22 @@ pub fn generate_texture_conference_html(
             id = l.id,
             key = esc_attr(&l.key),
             rep = esc_html(&rep_name),
+            rep_js = esc_attr(&rep_name).replace('\\', "\\\\"),
             cnt = var_count,
+            type_badge = type_badge,
             font = esc_html(&l.font_used),
             alpha = alpha_badge,
+            qa_badge = qa_badge,
             tile_badge = tile_badge,
             desc = esc_html(&l.description),
             w = l.width,
             h = l.height,
+            out_dims = out_dims_note,
             prev = prev_note,
             orig_uri = esc_attr(&orig_uri),
             trans_uri = esc_attr(&trans_uri),
             lang = esc_html(lang_label),
+            extra_details = extra_details,
         ));
     }
 

@@ -122,7 +122,7 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     assert_eq!(init_r["result"]["serverInfo"]["name"], "gametrans");
 
     let list_r = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 28);
+    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 31);
 
     let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
         let r = rpc_fn(json!({
@@ -547,6 +547,180 @@ fn end_to_end_textures_ocr_recreate_conference_colab_dual_track_and_prisma_backu
         std::path::Path::new(exp["prisma_backup"]["receipt"]["pack_path"].as_str().unwrap())
             .exists()
     );
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
+    use image::{Rgba, RgbaImage};
+
+    let tmp = tempdir().unwrap();
+    let proj_dir = tmp.path().join("game_nb3");
+    let src_dir = tmp.path().join("tex_nb3");
+    let bk_dir = tmp.path().join("prisma_backup");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // 4 distinct 32x32 transparent icons (pack into 1x 4x4 atlas!) + 1 CLUT color variant of icon_0
+    for i in 0..4u32 {
+        let mut ic = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in (4 + i * 2)..(26 - i) {
+            for x in (4 + i)..(28 - i * 2) {
+                ic.put_pixel(x, y, Rgba([230, (60 + i * 40) as u8, 40, 255]));
+            }
+        }
+        ic.save(src_dir.join(format!("cursor_{i}.png"))).unwrap();
+        if i == 0 {
+            let mut variant = ic.clone();
+            for p in variant.pixels_mut() {
+                if p[3] > 0 {
+                    p[0] = 60;
+                    p[1] = 180;
+                    p[2] = 240;
+                }
+            }
+            variant.save(src_dir.join("cursor_0_blue_clut.png")).unwrap();
+        }
+    }
+    // 1x 4:3 opaque scene (T1-Wide 16:9) + 1x 3D terrain (Skip3D -> 0 NB3 quota!)
+    RgbaImage::from_pixel(256, 192, Rgba([50, 90, 150, 255]))
+        .save(src_dir.join("bg_town.png"))
+        .unwrap();
+    RgbaImage::from_pixel(128, 128, Rgba([70, 110, 60, 255]))
+        .save(src_dir.join("terrain_grass.png"))
+        .unwrap();
+
+    run_cli(&[
+        "init",
+        "--project-dir",
+        proj_dir.to_str().unwrap(),
+        "--slug",
+        "jh_nb3",
+        "--name",
+        "Jack Hunter NB3",
+        "--source-lang",
+        "ja",
+        "--source-dir",
+        src_dir.to_str().unwrap(),
+        "--backup-dir",
+        bk_dir.to_str().unwrap(),
+    ]);
+
+    let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gametrans mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC reply")
+    };
+    let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
+        let r = rpc_fn(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }));
+        assert!(
+            !r["result"].get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+            "MCP tool {name} returned error: {r}"
+        );
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let pdir = proj_dir.to_str().unwrap();
+
+    let ext = call_tool(&mut rpc, 1, "tex_extract", json!({ "project_dir": pdir }));
+    assert_eq!(ext["textures_extracted"], 7);
+    assert_eq!(ext["unique_layouts"], 6); // cursor_0 + cursor_0_blue_clut collapsed!
+
+    // 1. Pilot sample (Step 1): only 1 per type (1x T3 + 1x T1-Wide)
+    let pilot = call_tool(
+        &mut rpc,
+        2,
+        "tex_upscale_plan",
+        json!({ "project_dir": pdir, "target_lang": "en", "pilot_only": true }),
+    );
+    assert_eq!(pilot["nb3_atlas_jobs_total"], 2);
+    assert_eq!(pilot["skipped_3d_layouts"], 1);
+
+    // 2. Full plan: 7 textures -> 2 NB3 atlas calls (-71.4% calls!) + wave_01.py script
+    let plan = call_tool(
+        &mut rpc,
+        3,
+        "tex_upscale_plan",
+        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4, "wave_size": 10 }),
+    );
+    assert_eq!(plan["nb3_atlas_jobs_total"], 2);
+    assert_eq!(plan["nb3_calls_needed"], 2);
+    assert!(plan["calls_saved_vs_naive_pct"].as_f64().unwrap() > 70.0);
+    assert_eq!(plan["waves"].as_array().unwrap().len(), 1);
+    assert!(std::path::Path::new(plan["waves"][0]["workflow_script_path"].as_str().unwrap()).exists());
+
+    // 3. Wave dispatch packet for Antigravity `run_workflow` (1 wakeup/wave)
+    let wave = call_tool(
+        &mut rpc,
+        4,
+        "tex_upscale_run_wave",
+        json!({ "project_dir": pdir, "wave_index": 1, "provider": "antigravity_workflow" }),
+    );
+    assert_eq!(wave["dispatched_count"], 2);
+
+    // 4. Simulate NB3 returning raw images (using generated atlas inputs) -> ingest via `tex_upscale_ingest`!
+    let jobs = wave["jobs"].as_array().unwrap();
+    let results: Vec<Value> = jobs
+        .iter()
+        .map(|j| {
+            json!({
+                "atlas_id": j["atlas_id"],
+                "output_path": j["input_png"]
+            })
+        })
+        .collect();
+    let ing = call_tool(
+        &mut rpc,
+        5,
+        "tex_upscale_ingest",
+        json!({ "project_dir": pdir, "results": results, "model_used": "NanoBanana 3" }),
+    );
+    assert_eq!(ing["atlases_ingested"], 2);
+    assert_eq!(ing["layouts_updated"], 5); // 4 icons + 1 16:9 scene!
+    assert_eq!(ing["qa_alert"], 0);
+    assert!(std::path::Path::new(ing["qa_reports"]["en"].as_str().unwrap()).exists());
+
+    // 5. Re-running `tex_upscale_plan` with unchanged inputs MUST hit immutable BLAKE3 cache -> 0 NB3 calls!
+    let cached_plan = call_tool(
+        &mut rpc,
+        6,
+        "tex_upscale_plan",
+        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4 }),
+    );
+    assert_eq!(cached_plan["nb3_cached_hits"], 2);
+    assert_eq!(cached_plan["nb3_calls_needed"], 0);
+
+    // 6. Upgraded conference HTML includes Fundo toggle, Zoom modal, UV IoU badge, and UV Diff details!
+    let html = call_tool(
+        &mut rpc,
+        7,
+        "tex_review_html",
+        json!({ "project_dir": pdir, "target_lang": "en", "round": 1 }),
+    );
+    let html_src = fs::read_to_string(html["html_path"].as_str().unwrap()).unwrap();
+    assert!(html_src.contains("cycleBg()"));
+    assert!(html_src.contains("openZoom("));
+    assert!(html_src.contains("UV IoU"));
+    assert!(html_src.contains("Mapa UV Diff"));
+    assert!(html_src.contains("T1-Wide"));
 
     drop(stdin);
     let _ = child.wait();

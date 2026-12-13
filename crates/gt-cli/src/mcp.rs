@@ -2,10 +2,11 @@ use crate::{ops, tex_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, RelationEdge, SourceLang,
-    TargetLang, VoiceProfile,
+    TargetLang, TextureTypeId, UpscaleEngine, VoiceProfile,
 };
 use gt_tex::TypographySpec;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -429,6 +430,96 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .unwrap_or(3) as u32;
             tex_ops::op_vwf_shorten(pdir, lang, max_r).await
         }
+        "tex_upscale_plan" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let scale = args.get("scale").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
+            let wave_size = args.get("wave_size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let pilot_only = args
+                .get("pilot_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let only_rejected = args
+                .get("only_rejected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_3d = args
+                .get("include_3d")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut type_overrides = BTreeMap::new();
+            if let Some(obj) = args.get("type_overrides").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(t) = v.as_str().and_then(TextureTypeId::parse) {
+                        type_overrides.insert(k.clone(), t);
+                    }
+                }
+            }
+            let mut engine_overrides = BTreeMap::new();
+            if let Some(obj) = args.get("engine_overrides").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(e) = v.as_str().and_then(UpscaleEngine::parse) {
+                        engine_overrides.insert(k.clone(), e);
+                    }
+                }
+            }
+            tex_ops::op_tex_upscale_plan(
+                pdir,
+                lang,
+                scale,
+                wave_size,
+                pilot_only,
+                only_rejected,
+                include_3d,
+                type_overrides,
+                engine_overrides,
+            )
+        }
+        "tex_upscale_run_wave" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let wave_index = args.get("wave_index").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let provider = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("antigravity_workflow");
+            let auto_ingest = args
+                .get("auto_ingest")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let delay_ms = args.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(800);
+            tex_ops::op_tex_upscale_run_wave(pdir, wave_index, provider, auto_ingest, delay_ms).await
+        }
+        "tex_upscale_ingest" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let mut pairs = Vec::new();
+            if let Some(arr) = args.get("results").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let aid = item
+                        .get("atlas_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let outp = item
+                        .get("output_path")
+                        .or_else(|| item.get("raw_output_path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !aid.is_empty() && !outp.is_empty() {
+                        pairs.push((aid.to_string(), outp.to_string()));
+                    }
+                }
+            }
+            let ingest_cached = args
+                .get("ingest_cached")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let model_used = args.get("model_used").and_then(|v| v.as_str());
+            tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, model_used)
+        }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
     }
 }
@@ -788,6 +879,64 @@ fn tool_definitions() -> Value {
                     "project_dir": {"type":"string"},
                     "target_lang": {"type":"string"},
                     "max_rounds": {"type":"integer"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_upscale_plan",
+            "description": "Economical Nano Banana 3 upscale planner (/upscale-nanobanana): classifies T1..T8/Skip3D, deduplicates exact+CLUT, selects zero-conflict chroma-key, packs 1024x1024 grids (4x4/3x3/2x2/2-up/1x1/16:9, saving 50-94% quota), checks BLAKE3 cache, supports pilot_only (1/type) and generates run_workflow wave scripts (8-12 calls/wave, 1 wakeup/wave).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "scale": {"type":"integer"},
+                    "wave_size": {"type":"integer"},
+                    "pilot_only": {"type":"boolean"},
+                    "only_rejected": {"type":"boolean"},
+                    "include_3d": {"type":"boolean"},
+                    "type_overrides": {"type":"object"},
+                    "engine_overrides": {"type":"object"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_upscale_run_wave",
+            "description": "Execute a planned Nano Banana 3 wave via AI Studio API (rate-limited + retry + immutable cache + optional auto_ingest) OR return compact run_workflow wave packet for Antigravity image-generator (1 wakeup/wave).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "wave_index": {"type":"integer"},
+                    "provider": {"type":"string", "enum":["antigravity_workflow","aistudio_api"]},
+                    "auto_ingest": {"type":"boolean"},
+                    "delay_ms": {"type":"integer"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_upscale_ingest",
+            "description": "0-token deterministic post-processing of completed Nano Banana 3 atlas outputs: adaptive chroma despill + strict ATST (<20->0), grid slicing to exact 4x/16:9 targets, CLUT propagation preserving HD luminance, UV IoU + shift + uv_diff.png + qa_report.json, and BLAKE3 cache persistence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "atlas_id": {"type":"string"},
+                                "output_path": {"type":"string"}
+                            },
+                            "required": ["atlas_id","output_path"]
+                        }
+                    },
+                    "ingest_cached": {"type":"boolean"},
+                    "model_used": {"type":"string"}
                 },
                 "required": ["project_dir"]
             }

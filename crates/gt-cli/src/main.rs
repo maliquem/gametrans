@@ -244,6 +244,48 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         max_rounds: u32,
     },
+    /// Economical Nano Banana 3 upscale planner: T1..T8 dedup, 1024x1024 grid packing, BLAKE3 cache & wave scripts.
+    TexUpscalePlan {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = 4)]
+        scale: u32,
+        #[arg(long, default_value_t = 10)]
+        wave_size: usize,
+        #[arg(long)]
+        pilot_only: bool,
+        #[arg(long)]
+        only_rejected: bool,
+        #[arg(long)]
+        include_3d: bool,
+    },
+    /// Execute a planned Nano Banana 3 wave (`antigravity_workflow` or `aistudio_api`).
+    TexUpscaleRunWave {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        wave_index: u32,
+        #[arg(long, default_value = "antigravity_workflow")]
+        provider: String,
+        #[arg(long, default_value_t = true)]
+        auto_ingest: bool,
+        #[arg(long, default_value_t = 800)]
+        delay_ms: u64,
+    },
+    /// Ingest raw NB3 atlas outputs: despill/ATST, grid unpacking, CLUT propagation, UV IoU & qa_report.json.
+    TexUpscaleIngest {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Repeatable `atlas_id=path/to/raw.png` pairs
+        #[arg(long = "result")]
+        results: Vec<String>,
+        #[arg(long)]
+        ingest_cached: bool,
+        #[arg(long)]
+        model_used: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -470,6 +512,64 @@ async fn main() -> Result<()> {
             let tl = TargetLang::parse(&lang)
                 .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
             tex_ops::op_vwf_shorten(&project_dir, tl, max_rounds).await?
+        }
+        Cmd::TexUpscalePlan {
+            project_dir,
+            lang,
+            scale,
+            wave_size,
+            pilot_only,
+            only_rejected,
+            include_3d,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            tex_ops::op_tex_upscale_plan(
+                &project_dir,
+                tl,
+                scale,
+                wave_size,
+                pilot_only,
+                only_rejected,
+                include_3d,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+            )?
+        }
+        Cmd::TexUpscaleRunWave {
+            project_dir,
+            wave_index,
+            provider,
+            auto_ingest,
+            delay_ms,
+        } => {
+            tex_ops::op_tex_upscale_run_wave(
+                &project_dir,
+                wave_index,
+                &provider,
+                auto_ingest,
+                delay_ms,
+            )
+            .await?
+        }
+        Cmd::TexUpscaleIngest {
+            project_dir,
+            results,
+            ingest_cached,
+            model_used,
+        } => {
+            let mut pairs = Vec::new();
+            for item in results {
+                if let Some((aid, path)) = item.split_once('=') {
+                    pairs.push((aid.trim().to_string(), path.trim().to_string()));
+                }
+            }
+            tex_ops::op_tex_upscale_ingest(
+                &project_dir,
+                &pairs,
+                ingest_cached,
+                model_used.as_deref(),
+            )?
         }
     };
 

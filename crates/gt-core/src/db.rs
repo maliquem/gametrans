@@ -25,6 +25,8 @@ const T_GRAPHICS: TableDefinition<&str, &[u8]> = TableDefinition::new("graphic_a
 const T_TEXTURES: TableDefinition<&str, &[u8]> = TableDefinition::new("textures");
 const T_TEX_LAYOUTS: TableDefinition<&str, &[u8]> = TableDefinition::new("texture_layouts");
 const T_TEX_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("texture_jobs");
+const T_ATLAS_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("atlas_jobs");
+const T_NB3_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("nb3_cache");
 const T_CRUTCHES: TableDefinition<&str, &[u8]> = TableDefinition::new("crutch_hits");
 const T_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_receipts");
 
@@ -280,6 +282,8 @@ impl ProjectDb {
             let _ = wtx.open_table(T_TEXTURES)?;
             let _ = wtx.open_table(T_TEX_LAYOUTS)?;
             let _ = wtx.open_table(T_TEX_JOBS)?;
+            let _ = wtx.open_table(T_ATLAS_JOBS)?;
+            let _ = wtx.open_table(T_NB3_CACHE)?;
             let _ = wtx.open_table(T_CRUTCHES)?;
             let _ = wtx.open_table(T_BACKUPS)?;
         }
@@ -983,6 +987,61 @@ impl ProjectDb {
     pub fn list_tex_jobs(&self) -> CoreResult<Vec<TextureJob>> {
         let mut items: Vec<TextureJob> = read_all(&self.db, T_TEX_JOBS)?;
         items.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        Ok(items)
+    }
+
+    pub fn upsert_atlas_job(&self, job: &AtlasJob) -> CoreResult<()> {
+        let bytes = enc(job)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_ATLAS_JOBS)?;
+            t.insert(job.atlas_id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_atlas_jobs(&self, jobs: &[AtlasJob]) -> CoreResult<usize> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_ATLAS_JOBS)?;
+            for job in jobs {
+                let bytes = enc(job)?;
+                t.insert(job.atlas_id.as_str(), bytes.as_slice())?;
+            }
+        }
+        wtx.commit()?;
+        Ok(jobs.len())
+    }
+
+    pub fn get_atlas_job(&self, atlas_id: &str) -> CoreResult<Option<AtlasJob>> {
+        read_one(&self.db, T_ATLAS_JOBS, atlas_id)
+    }
+
+    pub fn list_atlas_jobs(&self) -> CoreResult<Vec<AtlasJob>> {
+        let mut items: Vec<AtlasJob> = read_all(&self.db, T_ATLAS_JOBS)?;
+        items.sort_by(|a, b| a.wave_index.cmp(&b.wave_index).then_with(|| a.atlas_id.cmp(&b.atlas_id)));
+        Ok(items)
+    }
+
+    pub fn get_nb3_cache(&self, cache_key: &str) -> CoreResult<Option<Nb3CacheEntry>> {
+        read_one(&self.db, T_NB3_CACHE, cache_key)
+    }
+
+    pub fn put_nb3_cache(&self, entry: &Nb3CacheEntry) -> CoreResult<()> {
+        let bytes = enc(entry)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_NB3_CACHE)?;
+            t.insert(entry.cache_key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_nb3_cache(&self) -> CoreResult<Vec<Nb3CacheEntry>> {
+        let mut items: Vec<Nb3CacheEntry> = read_all(&self.db, T_NB3_CACHE)?;
+        items.sort_by(|a, b| a.cache_key.cmp(&b.cache_key));
         Ok(items)
     }
 

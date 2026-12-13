@@ -2,23 +2,26 @@ use crate::ops::{load_lint_config, project_db_path, providers_cfg_path};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use gt_core::{
-    BackupKind, LayoutReviewStatus, ProjectDb, RecreationTier, TargetLang, TextureJob,
-    TextureLayout,
+    BackupKind, ChromaMode, LayoutReviewStatus, Nb3CacheEntry, ProjectDb, RecreationTier,
+    TargetLang, TextureJob, TextureLayout, TextureTypeId, UpscaleEngine,
 };
 use gt_llm::{ProvidersConfig, invoke_image_edit, shorten_vwf_overflows};
 use gt_ocr::{OcrRunOptions, run_ocr_pipeline};
 use gt_prisma::{BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root};
 use gt_tex::{
-    ExtractOptions, TypographySpec, audit_colab_hd_pack, bleed_alpha_rgb,
-    cluster_textures_to_layouts, export_colab_upload_zip, export_dual_track, extract_textures,
-    generate_texture_conference_html, import_legacy_ete_manifest, import_review_tsv,
-    propagate_clut_variant, recover_rgba_from_reference, render_typography_tier1,
-    validate_rgba_hygiene,
+    DEFAULT_ATST_CUTOFF, ExtractOptions, TypographySpec, UpscalePlanOptions, audit_colab_hd_pack,
+    bleed_alpha_rgb, build_upscale_plan, cluster_textures_to_layouts, enforce_atst_cutoff,
+    export_colab_upload_zip, export_dual_track, extract_textures, generate_texture_conference_html,
+    import_legacy_ete_manifest, import_review_tsv, measure_uv_qa, propagate_clut_variant,
+    recover_rgba_from_reference, render_typography_tier1, unpack_and_qa_atlas,
+    validate_rgba_hygiene, write_qa_report,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn textures_work_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".gametrans").join("textures")
@@ -192,9 +195,24 @@ pub async fn op_tex_recreate(
             let resp = invoke_image_edit(&client, &cfg.image_edit, &orig_bytes, &edit_prompt).await?;
             let raw_edited = image::load_from_memory(&resp.image_bytes)?.to_rgba8();
 
-            // Mandatory 0-token Rust post-processing: RGBA recovery + anti-halo bleed!
+            // Mandatory 0-token Rust post-processing: RGBA recovery + ATST cutoff + anti-halo bleed + UV QA!
             let cleaned = recover_rgba_from_reference(&raw_edited, &orig_img);
             let hygiene = validate_rgba_hygiene(&cleaned, lyt.has_alpha, lyt.ps2_alpha);
+            let uv_diff_path = work_dir
+                .join("uv_diff")
+                .join(target_lang.as_str())
+                .join(format!("{}_uv_diff.png", lyt.key));
+            let uv_qa = measure_uv_qa(
+                &orig_img,
+                &cleaned,
+                if lyt.has_alpha { ChromaMode::Green } else { ChromaMode::Opaque },
+                if lyt.has_alpha {
+                    Some(uv_diff_path.as_path())
+                } else {
+                    None
+                },
+            )?;
+            lyt.uv_qa_by_lang.insert(target_lang, uv_qa.clone());
 
             let out_png = trans_dir.join(format!("{}_r{}.png", lyt.key, lyt.round_for(target_lang)));
             cleaned.save(&out_png)?;
@@ -217,6 +235,7 @@ pub async fn op_tex_recreate(
                 "layout_key": lyt.key,
                 "translated_png": out_png.to_string_lossy(),
                 "rgba_hygiene": hygiene,
+                "uv_qa": uv_qa,
                 "propagated_variants": propagated.len(),
                 "api_notes": resp.notes
             }))
@@ -297,10 +316,28 @@ pub async fn op_tex_recreate(
                 .with_context(|| format!("opening submitted PNG {}", sub_png.display()))?
                 .to_rgba8();
 
-            // Mandatory 0-token Rust post-processing: RGBA recovery + anti-halo bleed!
+            // Mandatory 0-token Rust post-processing: RGBA recovery + ATST cutoff + anti-halo bleed + UV QA!
             let mut cleaned = recover_rgba_from_reference(&edited_img, &orig_img);
+            if lyt.has_alpha {
+                enforce_atst_cutoff(&mut cleaned, DEFAULT_ATST_CUTOFF);
+            }
             bleed_alpha_rgb(&mut cleaned, 6);
             let hygiene = validate_rgba_hygiene(&cleaned, lyt.has_alpha, lyt.ps2_alpha);
+            let uv_diff_path = work_dir
+                .join("uv_diff")
+                .join(target_lang.as_str())
+                .join(format!("{}_uv_diff.png", lyt.key));
+            let uv_qa = measure_uv_qa(
+                &orig_img,
+                &cleaned,
+                if lyt.has_alpha { ChromaMode::Green } else { ChromaMode::Opaque },
+                if lyt.has_alpha {
+                    Some(uv_diff_path.as_path())
+                } else {
+                    None
+                },
+            )?;
+            lyt.uv_qa_by_lang.insert(target_lang, uv_qa.clone());
 
             let round = lyt.round_for(target_lang);
             let out_png = trans_dir.join(format!("{}_r{}.png", lyt.key, round));
@@ -338,6 +375,7 @@ pub async fn op_tex_recreate(
                 "layout_key": lyt.key,
                 "cleaned_png": out_png.to_string_lossy(),
                 "rgba_hygiene": hygiene,
+                "uv_qa": uv_qa,
                 "propagated_variants": propagated.len()
             }))
         }
@@ -521,6 +559,370 @@ pub async fn op_vwf_shorten(
     let lint_cfg = load_lint_config(project_dir, false);
     let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, target_lang, max_rounds).await?;
     Ok(serde_json::to_value(rep)?)
+}
+
+/// Economical Nano Banana 3 Upscale Planner (`/upscale-nanobanana`):
+/// Classifies unique layouts (T1..T8 / Skip3D), deduplicates exact + CLUT variants, picks zero-conflict
+/// adaptive chroma-key, packs compatible sprites into 1024x1024 grids (4x4 / 3x3 / 2x2 / 2-up / 1x1 / 16:9),
+/// checks immutable BLAKE3 cache, and generates quota-safe `run_workflow` wave scripts (8..12 calls/wave).
+#[allow(clippy::too_many_arguments)]
+pub fn op_tex_upscale_plan(
+    project_dir: &Path,
+    target_lang: TargetLang,
+    scale: u32,
+    wave_size: usize,
+    pilot_only: bool,
+    only_rejected: bool,
+    include_3d: bool,
+    type_overrides: BTreeMap<String, TextureTypeId>,
+    engine_overrides: BTreeMap<String, UpscaleEngine>,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let knowledge = db.merged_knowledge()?;
+    let textures = db.list_textures()?;
+    let mut layouts = db.list_layouts()?;
+
+    let existing_cache: BTreeMap<String, Nb3CacheEntry> = db
+        .list_nb3_cache()?
+        .into_iter()
+        .map(|c| (c.cache_key.clone(), c))
+        .collect();
+
+    let upscale_dir = textures_work_dir(project_dir)
+        .join("upscale")
+        .join(target_lang.as_str());
+
+    let opts = UpscalePlanOptions {
+        target_lang,
+        scale,
+        wave_size,
+        pilot_only,
+        only_rejected,
+        include_3d,
+        type_overrides,
+        engine_overrides,
+    };
+
+    let report = build_upscale_plan(
+        &meta.name,
+        &meta.slug,
+        &knowledge.bible.style_anchors,
+        &textures,
+        &mut layouts,
+        &existing_cache,
+        &upscale_dir,
+        &opts,
+    )?;
+
+    db.upsert_layouts(&layouts)?;
+    db.upsert_atlas_jobs(&report.atlas_jobs)?;
+
+    Ok(json!({
+        "game_slug": report.game_slug,
+        "target_lang": report.target_lang.as_str(),
+        "pilot_only": report.pilot_only,
+        "total_textures": report.total_textures,
+        "unique_layouts": report.unique_layouts,
+        "nb3_layouts": report.nb3_layouts,
+        "truetype_layouts": report.truetype_layouts,
+        "skipped_3d_layouts": report.skipped_3d_layouts,
+        "exact_hash_dedup_saved": report.exact_hash_dedup_saved,
+        "clut_variants_saved": report.clut_variants_saved,
+        "nb3_atlas_jobs_total": report.nb3_atlas_jobs_total,
+        "nb3_cached_hits": report.nb3_cached_hits,
+        "nb3_calls_needed": report.nb3_calls_needed,
+        "calls_saved_vs_naive_pct": report.calls_saved_vs_naive_pct,
+        "plan_json_path": report.plan_json_path,
+        "catalog_tsv_path": report.catalog_tsv_path,
+        "atlas_map_path": report.atlas_map_path,
+        "cache_index_path": report.cache_index_path,
+        "waves": report.waves,
+        "classifications": report.classifications,
+        "next_step": if report.pilot_only {
+            "Run wave 1 via `run_workflow(ScriptPath=waves[0].workflow_script_path)` (or `tex_upscale_run_wave`), then `tex_upscale_ingest`, then `tex_review_html` for Step 1 Pilot Sample approval before launching full waves."
+        } else {
+            "Execute each wave via `run_workflow(ScriptPath=...)` (1 wakeup/wave) or `tex_upscale_run_wave(provider='aistudio_api')`, then `tex_upscale_ingest`, then `tex_review_html`."
+        }
+    }))
+}
+
+/// Execute a planned Nano Banana 3 wave via AI Studio API (with rate-limiting, exponential backoff & cache)
+/// OR return the compact `run_workflow` wave dispatch packet for Antigravity native `image-generator` (1 wakeup/wave).
+pub async fn op_tex_upscale_run_wave(
+    project_dir: &Path,
+    wave_index: u32,
+    provider: &str,
+    auto_ingest: bool,
+    delay_ms: u64,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let all_jobs = db.list_atlas_jobs()?;
+    let mut wave_jobs: Vec<_> = all_jobs
+        .into_iter()
+        .filter(|j| j.wave_index == wave_index)
+        .collect();
+    if wave_jobs.is_empty() {
+        return Err(anyhow!(
+            "no atlas jobs found for wave_index={wave_index}; run `tex_upscale_plan` first"
+        ));
+    }
+
+    let target_lang = wave_jobs[0].target_lang;
+    let upscale_dir = textures_work_dir(project_dir)
+        .join("upscale")
+        .join(target_lang.as_str());
+
+    match provider {
+        "antigravity_workflow" => {
+            let script_path = upscale_dir
+                .join("waves")
+                .join(format!("wave_{wave_index:02}.py"));
+            let mut dispatched = Vec::new();
+            let mut cached = Vec::new();
+            for j in &mut wave_jobs {
+                if j.cached_hit || db.get_nb3_cache(&j.cache_key)?.is_some() {
+                    cached.push(j.atlas_id.clone());
+                    continue;
+                }
+                j.status = "dispatched".into();
+                j.updated_at = Utc::now();
+                db.upsert_atlas_job(j)?;
+                dispatched.push(json!({
+                    "atlas_id": j.atlas_id,
+                    "grid": format!("{}x{}", j.grid_cols, j.grid_rows),
+                    "cells": j.cells.len(),
+                    "chroma_mode": j.chroma_mode.as_str(),
+                    "input_png": j.input_png
+                }));
+            }
+            Ok(json!({
+                "provider": "antigravity_workflow",
+                "wave_index": wave_index,
+                "workflow_script_path": script_path.to_string_lossy(),
+                "dispatched_count": dispatched.len(),
+                "cached_skipped": cached.len(),
+                "jobs": dispatched,
+                "instructions": "Run `run_workflow(ScriptPath=workflow_script_path)` to execute the entire wave in parallel with 1 wakeup, then pass the returned `results` array directly to `tex_upscale_ingest`."
+            }))
+        }
+        "aistudio_api" => {
+            let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+            let client = Client::new();
+            let mut completed_pairs: Vec<(String, String)> = Vec::new();
+            let mut cache_hits = 0usize;
+            let mut api_calls = 0usize;
+            let mut last_model = "NanoBanana 3".to_string();
+
+            for (idx, job) in wave_jobs.iter_mut().enumerate() {
+                // Check immutable BLAKE3 cache first -> 0 quota burned!
+                if let Some(hit) = db.get_nb3_cache(&job.cache_key)?
+                    && Path::new(&hit.raw_output_path).exists()
+                {
+                    job.cached_hit = true;
+                    job.status = "cached".into();
+                    job.expected_raw_output = hit.raw_output_path.clone();
+                    db.upsert_atlas_job(job)?;
+                    completed_pairs.push((job.atlas_id.clone(), hit.raw_output_path));
+                    cache_hits += 1;
+                    continue;
+                }
+
+                if idx > 0 && delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+
+                let input_bytes = fs::read(&job.input_png)
+                    .with_context(|| format!("reading atlas input {}", job.input_png))?;
+
+                // Exponential backoff (up to 3 attempts) for transient rate limits / 5xx
+                let mut attempt = 0u32;
+                let resp = loop {
+                    attempt += 1;
+                    match invoke_image_edit(&client, &cfg.image_edit, &input_bytes, &job.prompt).await {
+                        Ok(r) => break r,
+                        Err(err) if attempt < 3 => {
+                            let backoff = (delay_ms.max(500)) * (1u64 << attempt);
+                            tokio::time::sleep(Duration::from_millis(backoff)).await;
+                            let _ = err;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                api_calls += 1;
+                last_model = resp.model_used.clone();
+
+                let raw_path = PathBuf::from(&job.expected_raw_output);
+                if let Some(parent) = raw_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                // Decode & save as lossless PNG so cache is immune to JPEG re-compression artifacts.
+                let img = image::load_from_memory(&resp.image_bytes)?.to_rgba8();
+                img.save(&raw_path)?;
+
+                let raw_str = raw_path.to_string_lossy().into_owned();
+                db.put_nb3_cache(&Nb3CacheEntry {
+                    cache_key: job.cache_key.clone(),
+                    atlas_id: job.atlas_id.clone(),
+                    raw_output_path: raw_str.clone(),
+                    model_used: resp.model_used.clone(),
+                    created_at: Utc::now(),
+                })?;
+                job.status = "generated".into();
+                job.updated_at = Utc::now();
+                db.upsert_atlas_job(job)?;
+                completed_pairs.push((job.atlas_id.clone(), raw_str));
+            }
+
+            let ingest_summary = if auto_ingest && !completed_pairs.is_empty() {
+                drop(db);
+                Some(op_tex_upscale_ingest(
+                    project_dir,
+                    &completed_pairs,
+                    false,
+                    Some(&last_model),
+                )?)
+            } else {
+                None
+            };
+
+            Ok(json!({
+                "provider": "aistudio_api",
+                "wave_index": wave_index,
+                "api_calls_made": api_calls,
+                "cache_hits_reused": cache_hits,
+                "completed_atlases": completed_pairs.len(),
+                "ingested": ingest_summary
+            }))
+        }
+        other => Err(anyhow!(
+            "unknown upscale wave provider '{other}'; use antigravity_workflow|aistudio_api"
+        )),
+    }
+}
+
+/// Deterministic 0-token ingestion of raw NB3 outputs (`[(atlas_id, raw_output_path)]`):
+/// - Stores lossless PNG copy in immutable `redb` BLAKE3 cache + `cache_index.json`
+/// - Runs `extract_rgba_clean` (adaptive chroma despill + strict `ATST alpha < 20 -> 0`)
+/// - Unpacks packed grid cells back to exact `orig_w*scale x orig_h*scale` (or 16:9 `wide_w*scale x orig_h*scale`)
+/// - Propagates CLUT color variants preserving HD luminance
+/// - Computes `UV IoU`, `bbox_shift_pct`, `atst_noise_pixels`, `uv_diff.png`, and writes `qa_report.json`!
+pub fn op_tex_upscale_ingest(
+    project_dir: &Path,
+    results: &[(String, String)],
+    ingest_cached: bool,
+    model_used: Option<&str>,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let work_dir = textures_work_dir(project_dir);
+    let mut layouts = db.list_layouts()?;
+    let model_label = model_used.unwrap_or("NanoBanana 3").to_string();
+
+    let mut pairs: Vec<(String, String)> = results.to_vec();
+    if ingest_cached {
+        for job in db.list_atlas_jobs()? {
+            if job.cached_hit
+                && job.status != "ingested"
+                && Path::new(&job.expected_raw_output).exists()
+                && !pairs.iter().any(|(id, _)| id == &job.atlas_id)
+            {
+                pairs.push((job.atlas_id, job.expected_raw_output));
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        return Err(anyhow!(
+            "no atlas results provided to ingest (pass `results` or set `ingest_cached=true`)"
+        ));
+    }
+
+    let mut ingested_cells = Vec::new();
+    let mut touched_langs = std::collections::BTreeSet::new();
+
+    for (atlas_id, raw_src) in &pairs {
+        let mut job = db
+            .get_atlas_job(atlas_id)?
+            .ok_or_else(|| anyhow!("atlas job '{atlas_id}' not found in project.redb"))?;
+
+        let lang = job.target_lang;
+        touched_langs.insert(lang);
+        let upscale_dir = work_dir.join("upscale").join(lang.as_str());
+        let raw_cache_dir = upscale_dir.join("raw_nb3");
+        let trans_dir = work_dir.join("translated").join(lang.as_str());
+        let prop_dir = work_dir.join("propagated").join(lang.as_str());
+        let uv_diff_dir = work_dir.join("uv_diff").join(lang.as_str());
+        fs::create_dir_all(&raw_cache_dir)?;
+
+        // Convert incoming `.jpg`/`.png` to lossless PNG inside project cache so it never disappears or degrades.
+        let cached_png = raw_cache_dir.join(format!("{}_raw.png", job.atlas_id));
+        let src_p = Path::new(raw_src);
+        if src_p != cached_png {
+            let im = image::open(src_p)
+                .with_context(|| format!("opening raw NB3 output {}", src_p.display()))?
+                .to_rgba8();
+            im.save(&cached_png)?;
+        }
+
+        let cached_str = cached_png.to_string_lossy().into_owned();
+        db.put_nb3_cache(&Nb3CacheEntry {
+            cache_key: job.cache_key.clone(),
+            atlas_id: job.atlas_id.clone(),
+            raw_output_path: cached_str.clone(),
+            model_used: model_label.clone(),
+            created_at: Utc::now(),
+        })?;
+
+        let cells = unpack_and_qa_atlas(
+            &job,
+            &cached_png,
+            &mut layouts,
+            &trans_dir,
+            &prop_dir,
+            &uv_diff_dir,
+        )?;
+
+        job.expected_raw_output = cached_str;
+        job.status = "ingested".into();
+        job.updated_at = Utc::now();
+        db.upsert_atlas_job(&job)?;
+        ingested_cells.extend(cells);
+    }
+
+    db.upsert_layouts(&layouts)?;
+
+    // Refresh `cache_index.json` and write `qa_report.json` per touched language.
+    let cache_map: BTreeMap<String, Nb3CacheEntry> = db
+        .list_nb3_cache()?
+        .into_iter()
+        .map(|c| (c.cache_key.clone(), c))
+        .collect();
+
+    let mut qa_reports = BTreeMap::new();
+    for lang in touched_langs {
+        let upscale_dir = work_dir.join("upscale").join(lang.as_str());
+        fs::write(
+            upscale_dir.join("cache_index.json"),
+            serde_json::to_string_pretty(&cache_map)?,
+        )?;
+        let qa_path = write_qa_report(&layouts, lang, &upscale_dir.join("qa_report.json"))?;
+        qa_reports.insert(lang.as_str().to_string(), qa_path.to_string_lossy().into_owned());
+    }
+
+    let qa_ok = ingested_cells.iter().filter(|c| c.qa.status == "ok").count();
+    let qa_inspect = ingested_cells.iter().filter(|c| c.qa.status == "inspect").count();
+    let qa_alert = ingested_cells.iter().filter(|c| c.qa.status == "alert").count();
+
+    Ok(json!({
+        "atlases_ingested": pairs.len(),
+        "layouts_updated": ingested_cells.len(),
+        "qa_ok": qa_ok,
+        "qa_inspect": qa_inspect,
+        "qa_alert": qa_alert,
+        "qa_reports": qa_reports,
+        "cells": ingested_cells,
+        "next_step": "Run `tex_review_html` and call `mostrar_atalhos` so the user approves or rejects every upscaled texture before packing."
+    }))
 }
 
 // ---- Helpers ----

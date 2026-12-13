@@ -495,6 +495,161 @@ pub enum OcrStage {
     Manual,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureTypeId {
+    #[default]
+    T1Art,
+    T1Wide169,
+    T2UiFrame,
+    T3SmallIcon,
+    T4UiButtonsText,
+    T5DenseHud,
+    T6LogoWord,
+    T7ProseCalligraphy,
+    T8BitmapFont,
+    Skip3d,
+}
+
+impl TextureTypeId {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::T1Art => "T1",
+            Self::T1Wide169 => "T1-Wide",
+            Self::T2UiFrame => "T2",
+            Self::T3SmallIcon => "T3",
+            Self::T4UiButtonsText => "T4",
+            Self::T5DenseHud => "T5",
+            Self::T6LogoWord => "T6",
+            Self::T7ProseCalligraphy => "T7",
+            Self::T8BitmapFont => "T8",
+            Self::Skip3d => "3D",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "t1" | "t1_art" | "art" => Some(Self::T1Art),
+            "t1-wide" | "t1_wide" | "t1_wide169" | "wide" | "16:9" | "outpaint" => {
+                Some(Self::T1Wide169)
+            }
+            "t2" | "t2_ui_frame" | "frame" | "ui_frame" => Some(Self::T2UiFrame),
+            "t3" | "t3_small_icon" | "icon" | "cursor" => Some(Self::T3SmallIcon),
+            "t4" | "t4_ui_buttons_text" | "buttons" | "ui_text" => Some(Self::T4UiButtonsText),
+            "t5" | "t5_dense_hud" | "hud" => Some(Self::T5DenseHud),
+            "t6" | "t6_logo_word" | "logo" => Some(Self::T6LogoWord),
+            "t7" | "t7_prose_calligraphy" | "prose" | "credits" => Some(Self::T7ProseCalligraphy),
+            "t8" | "t8_bitmap_font" | "font" => Some(Self::T8BitmapFont),
+            "3d" | "skip3d" | "skip_3d" => Some(Self::Skip3d),
+            _ => None,
+        }
+    }
+
+    pub fn default_engine(self) -> UpscaleEngine {
+        match self {
+            Self::T1Art | Self::T1Wide169 | Self::T2UiFrame | Self::T3SmallIcon | Self::T6LogoWord => {
+                UpscaleEngine::Nb3
+            }
+            Self::T4UiButtonsText => UpscaleEngine::Nb3Translated,
+            Self::T5DenseHud | Self::T7ProseCalligraphy | Self::T8BitmapFont => {
+                UpscaleEngine::TrueType
+            }
+            Self::Skip3d => UpscaleEngine::Skip3d,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpscaleEngine {
+    #[default]
+    Nb3,
+    Nb3Translated,
+    TrueType,
+    Skip3d,
+}
+
+impl UpscaleEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nb3 => "nb3",
+            Self::Nb3Translated => "nb3_translated",
+            Self::TrueType => "truetype",
+            Self::Skip3d => "skip_3d",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nb3" => Some(Self::Nb3),
+            "nb3_translated" | "hybrid" => Some(Self::Nb3Translated),
+            "truetype" | "tier1_rust" | "rust" => Some(Self::TrueType),
+            "skip_3d" | "skip3d" | "colab" | "local" => Some(Self::Skip3d),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaMode {
+    #[default]
+    Opaque,
+    Luma,
+    Green,
+    Magenta,
+    Cyan,
+    Blue,
+}
+
+impl ChromaMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Luma => "luma",
+            Self::Green => "green",
+            Self::Magenta => "magenta",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Opaque | Self::Luma => [0, 0, 0],
+            Self::Green => [0, 255, 0],
+            Self::Magenta => [255, 0, 255],
+            Self::Cyan => [0, 255, 255],
+            Self::Blue => [0, 0, 255],
+        }
+    }
+
+    pub fn prompt_label(self) -> &'static str {
+        match self {
+            Self::Opaque => "OPAQUE",
+            Self::Luma => "PURE BLACK (#000000)",
+            Self::Green => "GREEN (#00FF00)",
+            Self::Magenta => "MAGENTA (#FF00FF)",
+            Self::Cyan => "CYAN (#00FFFF)",
+            Self::Blue => "BLUE (#0000FF)",
+        }
+    }
+}
+
+/// Deterministic 0-token UV alignment and alpha/chroma hygiene metrics for upscaled/recreated textures.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UvQaMetrics {
+    pub uv_iou: f32,
+    pub bbox_shift_pct: f32,
+    pub atst_noise_pixels: usize,
+    pub chroma_residue_pixels: usize,
+    pub status: String,
+    #[serde(default)]
+    pub uv_diff_path: Option<String>,
+    #[serde(default)]
+    pub center_mad_169: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecreationTier {
@@ -652,9 +807,25 @@ pub struct TextureLayout {
     pub propagated_variants: Vec<String>,
     #[serde(default)]
     pub propagated_variants_by_lang: BTreeMap<TargetLang, Vec<String>>,
+    #[serde(default)]
+    pub texture_type: TextureTypeId,
+    #[serde(default)]
+    pub upscale_engine: UpscaleEngine,
+    #[serde(default)]
+    pub is_169_outpaint: bool,
+    #[serde(default)]
+    pub anchor_x: u32,
+    #[serde(default)]
+    pub wide_w: u32,
+    #[serde(default)]
+    pub uv_qa_by_lang: BTreeMap<TargetLang, UvQaMetrics>,
 }
 
 impl TextureLayout {
+    pub fn uv_qa_for(&self, lang: TargetLang) -> Option<&UvQaMetrics> {
+        self.uv_qa_by_lang.get(&lang)
+    }
+
     pub fn translated_path_for(&self, lang: TargetLang) -> Option<&str> {
         if !self.translated_paths.is_empty() {
             return self.translated_paths.get(&lang).map(String::as_str);
@@ -704,6 +875,63 @@ pub struct TextureJob {
     pub input_png: String,
     pub expected_output_png: String,
     pub updated_at: DateTime<Utc>,
+}
+
+/// One packed sprite cell inside a 1024x1024 Nano Banana 3 grid atlas (or 1x1 / 16:9 canvas).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AtlasCell {
+    pub layout_key: String,
+    pub rep_texture_id: String,
+    pub cell_x: u32,
+    pub cell_y: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub target_w: u32,
+    pub target_h: u32,
+    #[serde(default)]
+    pub is_widescreen: bool,
+    #[serde(default)]
+    pub anchor_x: u32,
+    #[serde(default)]
+    pub wide_w: u32,
+}
+
+/// Quota-saving Nano Banana 3 atlas job (packs 1, 2, 4, 9, or 16 sprites into a single 1024x1024 call).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AtlasJob {
+    pub atlas_id: String,
+    pub wave_index: u32,
+    pub target_lang: TargetLang,
+    pub texture_type: TextureTypeId,
+    pub engine: UpscaleEngine,
+    pub scale: u32,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub chroma_mode: ChromaMode,
+    pub chroma_rgb: [u8; 3],
+    pub gutter_px: u32,
+    pub input_png: String,
+    pub expected_raw_output: String,
+    pub prompt: String,
+    pub cache_key: String,
+    pub cached_hit: bool,
+    pub status: String,
+    pub cells: Vec<AtlasCell>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Immutable content-addressed cache entry (`blake3(input_png + prompt + mode + scale)`) preventing duplicate NB3 calls.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Nb3CacheEntry {
+    pub cache_key: String,
+    pub atlas_id: String,
+    pub raw_output_path: String,
+    pub model_used: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

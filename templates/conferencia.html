@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <title>{{TITULO_PAGINA}}</title>
 <style>
-  :root { --bg: #0e1015; --card: #161a23; --border: #2a3142; --fg: #e8ecf4; --muted: #98a4bc; --accent: #d8ad58; --ok: #2e8b57; --bad: #c0392b; }
+  :root { --bg: #0e1015; --card: #161a23; --border: #2a3142; --fg: #e8ecf4; --muted: #98a4bc; --accent: #d8ad58; --ok: #2e8b57; --warn: #d48806; --bad: #c0392b; }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font-family: "Segoe UI", system-ui, sans-serif; }
   .topbar { position: sticky; top: 0; z-index: 20; background: rgba(14,16,21,0.96); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-  .topbar h1 { margin: 0; font-size: 18px; color: var(--accent); }
+  .topbar h1 { margin: 0; font-size: 17px; color: var(--accent); }
   .stats { display: flex; gap: 10px; font-size: 13px; flex-wrap: wrap; align-items: center; }
   .pill { padding: 4px 10px; border-radius: 999px; background: #1e2433; border: 1px solid var(--border); }
   .pill.ok { border-color: var(--ok); color: #7ce0a7; }
@@ -21,26 +21,67 @@
   .btn.approve.selected { background: var(--ok); border-color: var(--ok); color: #fff; }
   .btn.reject.selected { background: var(--bad); border-color: var(--bad); color: #fff; }
   main { max-width: 1460px; margin: 20px auto 60px; padding: 0 20px; display: flex; flex-direction: column; gap: 20px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; transition: border-color 0.15s; }
+  .card { background: var(--card); border: 2px solid var(--border); border-radius: 10px; padding: 16px; transition: border-color 0.15s; }
   .card[data-status="aprovado"] { border-color: var(--ok); }
   .card[data-status="recusado"] { border-color: var(--bad); }
   .card.hidden { display: none; }
   .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .card-head h2 { margin: 0 0 4px; font-size: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-  .sub { margin: 0; font-size: 13px; color: var(--muted); }
+  .sub { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
   .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #232b3d; color: #c7d2e8; border: 1px solid var(--border); }
   .badge.font { color: var(--accent); border-color: #5b4a26; background: #241e12; }
   .badge.alpha { color: #7ce0d8; border-color: #255b57; background: #102424; }
+  .badge.type { color: #b8c7ff; border-color: #39487a; background: #151c33; }
+  .badge.qa-ok { color: #7ce0a7; border-color: var(--ok); background: #10261b; }
+  .badge.qa-inspect { color: #f6cf78; border-color: var(--warn); background: #29200e; }
+  .badge.qa-alert { color: #f59b92; border-color: var(--bad); background: #2c1212; }
   .actions { display: flex; gap: 8px; }
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
-  figcaption { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  figcaption { font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
   figcaption a { color: var(--accent); text-decoration: none; }
-  .frame { background-color: #161b28; background-image: linear-gradient(45deg, #242c40 25%, transparent 25%), linear-gradient(-45deg, #242c40 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #242c40 75%), linear-gradient(-45deg, transparent 75%, #242c40 75%); background-size: 24px 24px; background-position: 0 0, 0 12px, 12px -12px, -12px 0; border: 1px solid var(--border); border-radius: 6px; padding: 8px; display: flex; align-items: center; justify-content: center; min-height: 220px; }
-  .frame img { max-width: 100%; max-height: 520px; width: auto; height: auto; display: block; }
+  .frame {
+    background-color: #161b28;
+    background-image:
+      linear-gradient(45deg, #242c40 25%, transparent 25%),
+      linear-gradient(-45deg, #242c40 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #242c40 75%),
+      linear-gradient(-45deg, transparent 75%, #242c40 75%);
+    background-size: 24px 24px; background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+    display: flex; align-items: center; justify-content: center; min-height: 240px; cursor: zoom-in;
+  }
+  body.bg-magenta .frame {
+    background-color: #348282;
+    background-image:
+      linear-gradient(45deg, #9a2f9a 25%, transparent 25%),
+      linear-gradient(-45deg, #9a2f9a 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #9a2f9a 75%),
+      linear-gradient(-45deg, transparent 75%, #9a2f9a 75%);
+  }
+  body.bg-light .frame {
+    background-color: #eaeaea;
+    background-image:
+      linear-gradient(45deg, #cccccc 25%, transparent 25%),
+      linear-gradient(-45deg, #cccccc 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #cccccc 75%),
+      linear-gradient(-45deg, transparent 75%, #cccccc 75%);
+  }
+  .frame img { max-width: 100%; max-height: 520px; width: auto; height: auto; object-fit: contain; display: block; }
+  .pixelated { image-rendering: pixelated; }
+  .extra-details { margin-top: 12px; font-size: 12.5px; color: var(--muted); background: #11141c; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+  .extra-details summary { cursor: pointer; color: #c8d3e8; font-weight: 600; }
+  .extra-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .extra-grid .frame { min-height: 150px; }
+  .extra-grid .frame img { max-height: 280px; }
   .reason-wrap { margin-top: 12px; display: flex; flex-direction: column; gap: 4px; }
   .reason-wrap label { font-size: 12px; color: var(--muted); }
   textarea { width: 100%; background: #0f1219; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: inherit; font-size: 13px; resize: vertical; }
+  #modal { display: none; position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.88); align-items: center; justify-content: center; flex-direction: column; padding: 24px; }
+  #modal.open { display: flex; }
+  #modal-cap { color: #fff; font-size: 14px; margin-bottom: 10px; font-weight: 600; }
+  #modal-box { max-width: 92vw; max-height: 84vh; overflow: auto; border: 1px solid #444; border-radius: 8px; padding: 8px; background: #161b28; }
+  #modal img { display: block; max-width: 88vw; max-height: 80vh; object-fit: contain; }
   @media (max-width: 920px) { .pair { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -59,6 +100,7 @@
       <button type="button" class="btn" onclick="setFilter('pending', this)">Pendentes</button>
       <button type="button" class="btn" onclick="setFilter('aprovado', this)">Aprovadas</button>
       <button type="button" class="btn" onclick="setFilter('recusado', this)">Recusadas</button>
+      <button type="button" class="btn" onclick="cycleBg()">Fundo: <span id="bg-lbl">Xadrez Escuro</span></button>
       <button type="button" class="btn" onclick="approveAllPending()">Aprovar pendentes</button>
       <button type="button" class="btn export" onclick="exportTSV()">Exportar TSV</button>
     </div>
@@ -66,12 +108,21 @@
   <main>
     {{CARDS_HTML}}
   </main>
+
+  <div id="modal" onclick="closeZoom()">
+    <div id="modal-cap"></div>
+    <div id="modal-box" onclick="event.stopPropagation()">
+      <img id="modal-img" src="" alt="Zoom 1:1">
+    </div>
+  </div>
 <script>
 const STORAGE_KEY = "{{STORAGE_KEY}}";
 const EXPORT_FILENAME = "{{EXPORT_FILENAME}}";
 let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
 let currentFilter = "all";
+
 function persist() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+
 function applyCard(card) {
   const id = card.dataset.id;
   const entry = state[id] || { status: "pending", reason: "" };
@@ -82,6 +133,7 @@ function applyCard(card) {
   if (ta.value !== (entry.reason || "")) ta.value = entry.reason || "";
   card.classList.toggle("hidden", !(currentFilter === "all" || entry.status === currentFilter));
 }
+
 function refresh() {
   let ok = 0, bad = 0, pend = 0;
   document.querySelectorAll(".card").forEach(c => {
@@ -93,23 +145,27 @@ function refresh() {
   document.getElementById("st-bad").textContent = "Recusadas: " + bad;
   document.getElementById("st-pend").textContent = "Pendentes: " + pend;
 }
+
 function setStatus(id, st) {
   state[id] = state[id] || { status: "pending", reason: "" };
-  state[id].status = st;
+  state[id].status = (state[id].status === st) ? "pending" : st;
   persist(); refresh();
-  if (st === "recusado") document.getElementById("reason-" + id).focus();
+  if (state[id].status === "recusado") document.getElementById("reason-" + id).focus();
 }
+
 function saveReason(id, val) {
   state[id] = state[id] || { status: "pending", reason: "" };
   state[id].reason = val;
   persist();
 }
+
 function setFilter(f, btn) {
   currentFilter = f;
   document.querySelectorAll(".controls .btn").forEach(b => b.classList.remove("active"));
   if (btn) btn.classList.add("active");
   refresh();
 }
+
 function approveAllPending() {
   document.querySelectorAll(".card").forEach(c => {
     const id = c.dataset.id;
@@ -119,20 +175,47 @@ function approveAllPending() {
   });
   persist(); refresh();
 }
+
+const bgs = [["", "Xadrez Escuro"], ["bg-magenta", "Magenta/Ciano"], ["bg-light", "Xadrez Claro"]];
+let bgIdx = 0;
+function cycleBg() {
+  bgIdx = (bgIdx + 1) % bgs.length;
+  document.body.className = bgs[bgIdx][0];
+  document.getElementById("bg-lbl").textContent = bgs[bgIdx][1];
+}
+
+function openZoom(src, cap, pix) {
+  const m = document.getElementById("modal");
+  const img = document.getElementById("modal-img");
+  img.src = src;
+  img.className = pix ? "pixelated" : "";
+  document.getElementById("modal-cap").textContent = cap + " (clique fora ou ESC para fechar)";
+  m.classList.add("open");
+}
+function closeZoom() { document.getElementById("modal").classList.remove("open"); }
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeZoom(); });
+
 function exportTSV() {
+  const missing = [];
   const lines = ["id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa"];
   document.querySelectorAll(".card").forEach(c => {
     const id = c.dataset.id;
     const e = state[id] || { status: "pending", reason: "" };
     const r = (e.reason || "").replace(/[\t\r\n]+/g, " ").trim();
+    if (e.status === "recusado" && !r) missing.push("#" + id + " (" + c.dataset.key + ")");
     lines.push([id, c.dataset.key, c.dataset.rep, c.dataset.count, e.status, r].join("\t"));
   });
+  if (missing.length) {
+    alert("Escreva a justificativa antes de exportar para os itens recusados:\n" + missing.join("\n"));
+    return;
+  }
   const blob = new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = EXPORT_FILENAME || "conferencia_traducao.tsv";
   a.click();
 }
+
 refresh();
 </script>
 </body>

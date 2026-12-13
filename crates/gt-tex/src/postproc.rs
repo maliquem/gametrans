@@ -90,11 +90,12 @@ pub fn recover_rgba_from_reference(edited: &RgbaImage, original: &RgbaImage) -> 
         return edited.clone();
     }
 
-    // If edited already preserves meaningful transparency (> 5% transparent pixels), just anti-halo bleed.
+    // If edited already preserves meaningful transparency (> 5% transparent pixels), enforce ATST & anti-halo bleed.
     let edited_trans = edited.pixels().filter(|p| p[3] < 16).count();
     let total_px = (target_w * target_h).max(1) as usize;
     if edited_trans * 20 >= total_px {
         let mut out = edited.clone();
+        crate::upscale::enforce_atst_cutoff(&mut out, crate::upscale::DEFAULT_ATST_CUTOFF);
         bleed_alpha_rgb(&mut out, 6);
         return out;
     }
@@ -146,12 +147,15 @@ pub fn recover_rgba_from_reference(edited: &RgbaImage, original: &RgbaImage) -> 
         }
     }
 
+    crate::upscale::enforce_atst_cutoff(&mut out, crate::upscale::DEFAULT_ATST_CUTOFF);
     bleed_alpha_rgb(&mut out, 6);
     out
 }
 
-/// Propagate a translated representative layout onto a CLUT/color variant by transferring average
-/// per-channel color ratios (e.g. white normal button -> gold highlighted / blue disabled button).
+/// Propagate a translated/upscaled representative layout (`HD_0`) onto a CLUT/color variant (`P_k`):
+/// - Case A (uniform global recolor / dim / hover / translated glyphs): affine per-channel RGB gain.
+/// - Case B (multi-region CLUT palette swap, e.g., blue vs red gem/trim): preserves `HD_0` high-frequency
+///   luminance (`Y_HD0`) and alpha while transferring local YCbCr chromatic delta from `1x(P_0) -> 1x(P_k)`.
 pub fn propagate_clut_variant(
     orig_rep: &RgbaImage,
     orig_variant: &RgbaImage,
@@ -159,6 +163,12 @@ pub fn propagate_clut_variant(
 ) -> RgbaImage {
     let mut sum_rep = [0.0f64; 3];
     let mut sum_var = [0.0f64; 3];
+    let mut sum_dcb = 0.0f64;
+    let mut sum_dcr = 0.0f64;
+    let mut sum_dcb_sq = 0.0f64;
+    let mut sum_dcr_sq = 0.0f64;
+    let mut sum_alpha_rep = 0.0f64;
+    let mut sum_alpha_var = 0.0f64;
     let mut count = 0.0f64;
 
     let w = orig_rep.width().min(orig_variant.width());
@@ -167,38 +177,119 @@ pub fn propagate_clut_variant(
         for x in 0..w {
             let r = orig_rep.get_pixel(x, y);
             let v = orig_variant.get_pixel(x, y);
-            if r[3] > 32 && v[3] > 32 {
+            if r[3] > 20 && v[3] > 20 {
                 sum_rep[0] += r[0] as f64;
                 sum_rep[1] += r[1] as f64;
                 sum_rep[2] += r[2] as f64;
                 sum_var[0] += v[0] as f64;
                 sum_var[1] += v[1] as f64;
                 sum_var[2] += v[2] as f64;
+                sum_alpha_rep += r[3] as f64;
+                sum_alpha_var += v[3] as f64;
+
+                let (_, cb_r, cr_r) = rgb_to_ycbcr(r[0], r[1], r[2]);
+                let (_, cb_v, cr_v) = rgb_to_ycbcr(v[0], v[1], v[2]);
+                let dcb = (cb_v - cb_r) as f64;
+                let dcr = (cr_v - cr_r) as f64;
+                sum_dcb += dcb;
+                sum_dcr += dcr;
+                sum_dcb_sq += dcb * dcb;
+                sum_dcr_sq += dcr * dcr;
                 count += 1.0;
             }
         }
     }
 
-    let gain = if count > 0.0 {
-        [
+    if count <= 0.0 {
+        let mut out = translated_rep.clone();
+        bleed_alpha_rgb(&mut out, 4);
+        return out;
+    }
+
+    let mean_dcb = sum_dcb / count;
+    let mean_dcr = sum_dcr / count;
+    let var_chroma = ((sum_dcb_sq / count - mean_dcb * mean_dcb).max(0.0)
+        + (sum_dcr_sq / count - mean_dcr * mean_dcr).max(0.0))
+    .sqrt();
+    let alpha_scale = ((sum_alpha_var + 1.0) / (sum_alpha_rep + 1.0)).clamp(0.1, 1.0);
+
+    let mut out = translated_rep.clone();
+    let hd_w = out.width().max(1);
+    let hd_h = out.height().max(1);
+
+    // Case B: Distinct multi-region palette swap -> local YCbCr chromatic delta preserving HD luminance!
+    if var_chroma > 18.0 && w > 0 && h > 0 {
+        for (x, y, p) in out.enumerate_pixels_mut() {
+            if p[3] == 0 {
+                continue;
+            }
+            let ox = ((x as u64 * w as u64) / hd_w as u64).min((w - 1) as u64) as u32;
+            let oy = ((y as u64 * h as u64) / hd_h as u64).min((h - 1) as u64) as u32;
+            let rp = orig_rep.get_pixel(ox, oy);
+            let vp = orig_variant.get_pixel(ox, oy);
+
+            let (y_hd, cb_hd, cr_hd) = rgb_to_ycbcr(p[0], p[1], p[2]);
+            let (lum_ratio, dcb, dcr) = if rp[3] > 20 && vp[3] > 20 {
+                let (yr, cbr, crr) = rgb_to_ycbcr(rp[0], rp[1], rp[2]);
+                let (yv, cbv, crv) = rgb_to_ycbcr(vp[0], vp[1], vp[2]);
+                let lr = ((yv + 12.0) / (yr + 12.0)).clamp(0.25, 2.5);
+                (lr, cbv - cbr, crv - crr)
+            } else {
+                (1.0, mean_dcb as f32, mean_dcr as f32)
+            };
+            let (nr, ng, nb) = ycbcr_to_rgb(
+                (y_hd * lum_ratio).clamp(0.0, 255.0),
+                (cb_hd + dcb).clamp(0.0, 255.0),
+                (cr_hd + dcr).clamp(0.0, 255.0),
+            );
+            p[0] = nr;
+            p[1] = ng;
+            p[2] = nb;
+            if alpha_scale < 0.98 {
+                p[3] = ((p[3] as f64) * alpha_scale).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    } else {
+        // Case A: Uniform global recolor / tint / hover / disabled state
+        let gain = [
             ((sum_var[0] + 1.0) / (sum_rep[0] + 1.0)).clamp(0.2, 3.0),
             ((sum_var[1] + 1.0) / (sum_rep[1] + 1.0)).clamp(0.2, 3.0),
             ((sum_var[2] + 1.0) / (sum_rep[2] + 1.0)).clamp(0.2, 3.0),
-        ]
-    } else {
-        [1.0, 1.0, 1.0]
-    };
-
-    let mut out = translated_rep.clone();
-    for p in out.pixels_mut() {
-        if p[3] > 0 {
-            p[0] = ((p[0] as f64) * gain[0]).round().clamp(0.0, 255.0) as u8;
-            p[1] = ((p[1] as f64) * gain[1]).round().clamp(0.0, 255.0) as u8;
-            p[2] = ((p[2] as f64) * gain[2]).round().clamp(0.0, 255.0) as u8;
+        ];
+        for p in out.pixels_mut() {
+            if p[3] > 0 {
+                p[0] = ((p[0] as f64) * gain[0]).round().clamp(0.0, 255.0) as u8;
+                p[1] = ((p[1] as f64) * gain[1]).round().clamp(0.0, 255.0) as u8;
+                p[2] = ((p[2] as f64) * gain[2]).round().clamp(0.0, 255.0) as u8;
+                if alpha_scale < 0.98 {
+                    p[3] = ((p[3] as f64) * alpha_scale).round().clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
     bleed_alpha_rgb(&mut out, 4);
     out
+}
+
+#[inline]
+fn rgb_to_ycbcr(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32;
+    let gf = g as f32;
+    let bf = b as f32;
+    let y = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+    let cb = 128.0 - 0.168736 * rf - 0.331264 * gf + 0.5 * bf;
+    let cr = 128.0 + 0.5 * rf - 0.418688 * gf - 0.081312 * bf;
+    (y, cb, cr)
+}
+
+#[inline]
+fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> (u8, u8, u8) {
+    let r = (y + 1.402 * (cr - 128.0)).round().clamp(0.0, 255.0) as u8;
+    let g = (y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (y + 1.772 * (cb - 128.0)).round().clamp(0.0, 255.0) as u8;
+    (r, g, b)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,18 +298,21 @@ pub struct RgbaValidation {
     pub width: u32,
     pub height: u32,
     pub transparent_pixels: usize,
+    pub atst_noise_pixels: usize,
     pub ps2_alpha_max: u8,
     pub dark_halo_risk_pixels: usize,
     pub issues: Vec<String>,
 }
 
-/// Deterministic 0-token validation of RGBA transparency, dark-halo risk, and PS2 `0..128` alpha range.
+/// Deterministic 0-token validation of RGBA transparency, ATST alpha noise (`1..19`), dark-halo risk,
+/// and PS2 `0..128` alpha range.
 pub fn validate_rgba_hygiene(
     img: &RgbaImage,
     expect_alpha: bool,
     is_ps2: bool,
 ) -> RgbaValidation {
     let mut trans = 0usize;
+    let mut atst_noise = 0usize;
     let mut ps2_max = 0u8;
     let mut halo_risk = 0usize;
     let w = img.width();
@@ -230,6 +324,9 @@ pub fn validate_rgba_hygiene(
             let ps2_a = u8_to_ps2_alpha(p[3]);
             if ps2_a > ps2_max {
                 ps2_max = ps2_a;
+            }
+            if p[3] > 0 && p[3] < crate::upscale::DEFAULT_ATST_CUTOFF {
+                atst_noise += 1;
             }
             if p[3] == 0 {
                 trans += 1;
@@ -251,6 +348,11 @@ pub fn validate_rgba_hygiene(
     if expect_alpha && trans == 0 {
         issues.push("original texture had transparency, but output has 0 transparent pixels (solid background leak)".into());
     }
+    if expect_alpha && atst_noise > 0 {
+        issues.push(format!(
+            "{atst_noise} pixels have ATST alpha noise 1..19 (renders as black box on console hardware; apply enforce_atst_cutoff)"
+        ));
+    }
     if halo_risk > 8 {
         issues.push(format!(
             "{halo_risk} border transparent pixels have black RGB beside bright strokes (run bleed_alpha_rgb)"
@@ -265,6 +367,7 @@ pub fn validate_rgba_hygiene(
         width: w,
         height: h,
         transparent_pixels: trans,
+        atst_noise_pixels: atst_noise,
         ps2_alpha_max: ps2_max,
         dark_halo_risk_pixels: halo_risk,
         issues,
@@ -369,14 +472,27 @@ pub fn export_dual_track(
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| format!("{}_var", lyt.key));
 
-            // Trilha A: exact 1x native size + native console TIM/TM2 encoding if applicable
-            let img_1x = if var_img.width() != lyt.width || var_img.height() != lyt.height {
+            // Trilha A: exact 1x native size + native console TIM/TM2 encoding if applicable.
+            // For 16:9 widescreen outpaints, crop the exact 4:3 central region before downscaling to 1x!
+            let src_for_1x = if lyt.is_169_outpaint && lyt.wide_w > lyt.width && var_img.width() > lyt.width * 4 {
+                let scale_w = var_img.width() as f32 / lyt.wide_w.max(1) as f32;
+                let crop_x = ((lyt.anchor_x as f32) * scale_w).round() as u32;
+                let crop_w = (((lyt.width as f32) * scale_w).round() as u32)
+                    .min(var_img.width().saturating_sub(crop_x));
+                imageops::crop_imm(&var_img, crop_x, 0, crop_w.max(1), var_img.height()).to_image()
+            } else {
+                var_img.clone()
+            };
+            let img_1x = if src_for_1x.width() != lyt.width || src_for_1x.height() != lyt.height {
                 let mut resized =
-                    imageops::resize(&var_img, lyt.width, lyt.height, imageops::FilterType::Lanczos3);
+                    imageops::resize(&src_for_1x, lyt.width, lyt.height, imageops::FilterType::Lanczos3);
+                if lyt.has_alpha {
+                    crate::upscale::enforce_atst_cutoff(&mut resized, crate::upscale::DEFAULT_ATST_CUTOFF);
+                }
                 bleed_alpha_rgb(&mut resized, 4);
                 resized
             } else {
-                var_img.clone()
+                src_for_1x
             };
             let a_png = track_a.join(format!("{base_id}.png"));
             img_1x.save(&a_png)?;
@@ -385,14 +501,21 @@ pub fn export_dual_track(
                 write_console_native(&img_1x, tr, &track_a, &mut a_files)?;
             }
 
-            // Trilha B: 4x HD RGBA
-            let target_4w = lyt.width * 4;
+            // Trilha B: 4x HD RGBA (preserving full 16:9 width for outpainted widescreen scenes!)
+            let target_4w = if lyt.is_169_outpaint && lyt.wide_w > lyt.width {
+                lyt.wide_w * 4
+            } else {
+                lyt.width * 4
+            };
             let target_4h = lyt.height * 4;
             let img_4x = if var_img.width() == target_4w && var_img.height() == target_4h {
                 var_img
             } else {
                 let mut up =
                     imageops::resize(&var_img, target_4w, target_4h, imageops::FilterType::Lanczos3);
+                if lyt.has_alpha {
+                    crate::upscale::enforce_atst_cutoff(&mut up, crate::upscale::DEFAULT_ATST_CUTOFF);
+                }
                 bleed_alpha_rgb(&mut up, 4);
                 up
             };

@@ -4,6 +4,7 @@ pub mod media;
 pub mod postproc;
 pub mod render;
 pub mod review_html;
+pub mod upscale;
 
 pub use formats::{
     DecodedTexture, decode_any_texture, decode_tim, decode_tm2, encode_tim, encode_tm2,
@@ -27,6 +28,14 @@ pub use postproc::{
 };
 pub use render::{ClearMode, TypographySpec, render_typography_tier1};
 pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv};
+pub use upscale::{
+    ATLAS_CANVAS_SIZE, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
+    PlanClassificationItem, UpscalePlanOptions, UpscalePlanReport, WaveScriptInfo,
+    build_upscale_plan, build_upscale_prompt, choose_chroma_mode, classify_layout_auto,
+    composite_on_chroma, count_atst_noise, count_chroma_residue, enforce_atst_cutoff,
+    extract_rgba_clean, measure_uv_qa, render_run_workflow_wave_script, score_clut_representative,
+    unpack_and_qa_atlas, write_qa_report,
+};
 
 #[cfg(test)]
 mod tests {
@@ -319,6 +328,7 @@ mod tests {
                 wide.save(good_dir.join(format!("{}.png", t.id))).unwrap();
             } else {
                 let mut up = image::imageops::resize(&hud_orig, 64, 64, image::imageops::FilterType::Lanczos3);
+                enforce_atst_cutoff(&mut up, DEFAULT_ATST_CUTOFF);
                 bleed_alpha_rgb(&mut up, 6);
                 up.save(good_dir.join(format!("{}.png", t.id))).unwrap();
             }
@@ -464,5 +474,223 @@ mod tests {
         assert_eq!(dual.skipped_unapproved, 1);
         assert!(!dual.track_a_files.is_empty());
         assert!(!dual.track_b_files.is_empty());
+    }
+
+    #[test]
+    fn nanobanana_upscale_pack_despill_atst_uv_iou_clut_and_169_work() {
+        use gt_core::{ChromaMode, TextureTypeId, UpscaleEngine};
+        use std::collections::BTreeMap;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        // 1. Chroma conflict avoidance checks:
+        //    - Green sprite must avoid Green chroma and pick Magenta!
+        let mut green_icon = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 6..26 {
+            for x in 6..26 {
+                green_icon.put_pixel(x, y, Rgba([10, 245, 10, 255]));
+            }
+        }
+        assert_eq!(choose_chroma_mode(&[&green_icon]), ChromaMode::Magenta);
+
+        //    - Pure white soft-alpha glow sprite picks Luma!
+        let mut glow = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 8..24 {
+            for x in 8..24 {
+                glow.put_pixel(x, y, Rgba([255, 255, 255, 140]));
+            }
+        }
+        assert_eq!(choose_chroma_mode(&[&glow]), ChromaMode::Luma);
+
+        // 2. Despill + strict ATST cutoff eliminates green bleed and leaves 0 pixels in alpha 1..19
+        let mut red_icon = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 6..26 {
+            for x in 6..26 {
+                red_icon.put_pixel(x, y, Rgba([220, 40, 40, 255]));
+            }
+        }
+        let chroma_in = composite_on_chroma(&red_icon, ChromaMode::Green);
+        // Simulate slight NB3 green spill on edge pixel
+        let mut noisy = chroma_in.clone();
+        noisy.put_pixel(5, 10, Rgba([20, 220, 20, 255]));
+        let extracted = extract_rgba_clean(&noisy, ChromaMode::Green, DEFAULT_ATST_CUTOFF);
+        assert_eq!(count_atst_noise(&extracted, DEFAULT_ATST_CUTOFF), 0);
+        assert_eq!(extracted.get_pixel(0, 0)[3], 0);
+        assert_eq!(extracted.get_pixel(16, 16)[3], 255);
+
+        // 3. Multi-region CLUT propagation (Case B: gold border + blue core -> gold border + red core)
+        let mut rep_gem = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        let mut var_gem = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        for y in 2..14 {
+            for x in 2..14 {
+                let border = x < 4 || x >= 12 || y < 4 || y >= 12;
+                if border {
+                    rep_gem.put_pixel(x, y, Rgba([220, 190, 60, 255]));
+                    var_gem.put_pixel(x, y, Rgba([220, 190, 60, 255]));
+                } else {
+                    rep_gem.put_pixel(x, y, Rgba([30, 80, 230, 255])); // blue gem
+                    var_gem.put_pixel(x, y, Rgba([230, 40, 40, 255])); // red gem
+                }
+            }
+        }
+        let rep_hd = image::imageops::resize(&rep_gem, 64, 64, image::imageops::FilterType::Nearest);
+        let prop_hd = propagate_clut_variant(&rep_gem, &var_gem, &rep_hd);
+        let center_px = prop_hd.get_pixel(32, 32);
+        assert!(center_px[0] > center_px[2] + 60, "Case B CLUT should shift blue gem to red: {:?}", center_px);
+
+        // 4. Full economical plan: 4 distinct 32x32 icons (pack into 1x 4x4 atlas!) + 1x 4:3 scene (T1-Wide) + 3D wall (Skip3D) + font (T8 TrueType)
+        for i in 0..4u32 {
+            let mut ic = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+            for y in (4 + i * 2)..(26 - i) {
+                for x in (4 + i)..(28 - i * 2) {
+                    ic.put_pixel(x, y, Rgba([220, (60 + i * 35) as u8, 40, 255]));
+                }
+            }
+            ic.save(src.join(format!("icon_{i}.png"))).unwrap();
+        }
+        let cg = RgbaImage::from_pixel(256, 192, Rgba([60, 95, 160, 255]));
+        cg.save(src.join("scene_castle.png")).unwrap();
+        let wall3d = RgbaImage::from_pixel(128, 128, Rgba([110, 105, 100, 255]));
+        wall3d.save(src.join("wall_stone_3d.png")).unwrap();
+        let mut font = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+        for gy in 0..4u32 {
+            for gx in 0..4u32 {
+                for dy in 4..24 {
+                    for dx in 6..22 {
+                        font.put_pixel(gx * 32 + dx, gy * 32 + dy, Rgba([245, 245, 245, 255]));
+                    }
+                }
+            }
+        }
+        font.save(src.join("font_kanji.png")).unwrap();
+
+        let ext = extract_textures(
+            &src,
+            &dir.path().join("work"),
+            &ExtractOptions {
+                game_slug: "jh1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut layouts = ext.layouts.clone();
+        let upscale_dir = dir.path().join("work").join("upscale");
+
+        // Pilot sample selects strictly 1 representative per present NB3 type (1x T3 + 1x T1-Wide = 2 jobs!)
+        let pilot = build_upscale_plan(
+            "Jack Hunter",
+            "jh1",
+            &["hand-painted 90s anime".into()],
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &upscale_dir.join("pilot"),
+            &UpscalePlanOptions {
+                pilot_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pilot.nb3_atlas_jobs_total, 2, "pilot should pack 1x T3 + 1x T1-Wide");
+        assert_eq!(pilot.skipped_3d_layouts, 1);
+        assert_eq!(pilot.truetype_layouts, 1);
+
+        // Full plan packs all 4 T3 icons into a SINGLE 4x4 1024x1024 atlas + 1 T1-Wide = 2 total NB3 calls for 7 textures (-71%+)!
+        let plan = build_upscale_plan(
+            "Jack Hunter",
+            "jh1",
+            &["hand-painted 90s anime".into()],
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &upscale_dir.join("full"),
+            &UpscalePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.total_textures, 7);
+        assert_eq!(plan.nb3_atlas_jobs_total, 2);
+        assert!(plan.calls_saved_vs_naive_pct > 70.0);
+        assert_eq!(plan.waves.len(), 1);
+        let wave_py = fs::read_to_string(&plan.waves[0].workflow_script_path).unwrap();
+        assert!(wave_py.contains("parallel("));
+        assert!(wave_py.contains("image-generator"));
+
+        let grid_job = plan
+            .atlas_jobs
+            .iter()
+            .find(|j| j.grid_cols == 4 && j.grid_rows == 4)
+            .expect("expected 4x4 packed atlas for 32x32 icons");
+        assert_eq!(grid_job.cells.len(), 4);
+        assert_eq!(grid_job.texture_type, TextureTypeId::T3SmallIcon);
+        assert_eq!(grid_job.engine, UpscaleEngine::Nb3);
+
+        // Simulate NB3 returning the 1024x1024 atlas input & unpack -> exact 128x128 4x cells, 0 ATST noise, IoU >= 0.95!
+        let cells = unpack_and_qa_atlas(
+            grid_job,
+            std::path::Path::new(&grid_job.input_png),
+            &mut layouts,
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv_diff"),
+        )
+        .unwrap();
+        assert_eq!(cells.len(), 4);
+        for c in &cells {
+            assert_eq!((c.width, c.height), (128, 128));
+            assert_eq!(c.qa.atst_noise_pixels, 0);
+            assert!(c.qa.uv_iou >= 0.95, "expected IoU >= 0.95, got {}", c.qa.uv_iou);
+            assert_eq!(c.qa.status, "ok");
+            assert!(std::path::Path::new(c.qa.uv_diff_path.as_deref().unwrap()).exists());
+        }
+
+        // Unpack 16:9 widescreen job & verify Trilha B preserves 16:9 while Trilha A crops exact 4:3!
+        let wide_job = plan
+            .atlas_jobs
+            .iter()
+            .find(|j| j.texture_type == TextureTypeId::T1Wide169)
+            .expect("expected T1-Wide 16:9 job");
+        let wcells = unpack_and_qa_atlas(
+            wide_job,
+            std::path::Path::new(&wide_job.input_png),
+            &mut layouts,
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv_diff"),
+        )
+        .unwrap();
+        assert_eq!(wcells.len(), 1);
+        assert!(wcells[0].width > 256 * 4);
+        assert_eq!(wcells[0].height, 192 * 4);
+        assert!(wcells[0].qa.center_mad_169.unwrap() <= 3.0);
+
+        for l in &mut layouts {
+            l.review_status = LayoutReviewStatus::Approved;
+            l.review_status_by_lang
+                .insert(TargetLang::En, LayoutReviewStatus::Approved);
+        }
+        let dual = export_dual_track(
+            &layouts,
+            &ext.textures,
+            TargetLang::En,
+            &dir.path().join("dual_wide"),
+            true,
+        )
+        .unwrap();
+        let wide_b = dual
+            .track_b_files
+            .iter()
+            .find(|p| p.contains("scene_castle"))
+            .expect("missing 16:9 Trilha B file");
+        let (bw, bh) = image::image_dimensions(wide_b).unwrap();
+        assert!(bw > 1024 && bh == 768, "Trilha B must preserve 16:9 HD ({bw}x{bh})");
+        let wide_a = dual
+            .track_a_files
+            .iter()
+            .find(|p| p.contains("scene_castle"))
+            .expect("missing 4:3 Trilha A file");
+        assert_eq!(image::image_dimensions(wide_a).unwrap(), (256, 192));
     }
 }

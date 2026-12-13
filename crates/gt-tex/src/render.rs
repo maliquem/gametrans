@@ -341,6 +341,9 @@ pub fn render_typography_tier1(base: &RgbaImage, spec: &TypographySpec) -> Resul
         }
     }
 
+    if matches!(spec.clear_mode, ClearMode::Transparent) || base.pixels().any(|p| p[3] < 250) {
+        crate::upscale::enforce_atst_cutoff(&mut canvas, crate::upscale::DEFAULT_ATST_CUTOFF);
+    }
     bleed_alpha_rgb(&mut canvas, 6);
     Ok(canvas)
 }
