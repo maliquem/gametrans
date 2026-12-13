@@ -140,6 +140,32 @@ const CRUTCHES_PT: &[&str] = &[
     "calma lá",
 ];
 
+/// Split text on `{PAGE}` boundaries, stripping at most one adjacent separator newline
+/// (plus horizontal spaces/tabs on that separator line) without discarding intentional blank lines.
+fn split_pages(text: &str) -> Vec<&str> {
+    let raw: Vec<&str> = text.split("{PAGE}").collect();
+    let n = raw.len();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, mut p)| {
+            if i > 0 {
+                let rest = p.trim_start_matches([' ', '\t']);
+                if let Some(after) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) {
+                    p = after;
+                }
+            }
+            if i + 1 < n {
+                let rest = p.trim_end_matches([' ', '\t']);
+                if let Some(before) = rest.strip_suffix("\r\n").or_else(|| rest.strip_suffix('\n')) {
+                    p = before;
+                }
+            }
+            p
+        })
+        .filter(|p| n == 1 || !p.is_empty())
+        .collect()
+}
+
 /// Run 0-token deterministic technical + VWF + glossary + anti-AI-slop + crutch lint.
 pub fn lint_scene(
     scene: &Scene,
@@ -262,15 +288,10 @@ pub fn lint_scene(
                 }
             }
             if let Some(max_px) = line.max_px {
-                // Split by {PAGE} separators so standalone `\n{PAGE}\n` never counts as an extra blank line.
                 let mut total_wrapped_lines = 0usize;
                 let mut width_overflow_found = false;
-                for page in target.split("{PAGE}") {
-                    let trimmed = page.trim_matches('\n');
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let wrapped = font.auto_wrap(trimmed, max_px);
+                for page in split_pages(target) {
+                    let wrapped = font.auto_wrap(page, max_px);
                     total_wrapped_lines += wrapped.len();
                     if !width_overflow_found {
                         for wline in &wrapped {
@@ -307,7 +328,10 @@ pub fn lint_scene(
                 }
             }
         } else if let Some(max_lines) = line.max_lines {
-            let line_count = target.split('\n').count();
+            let line_count: usize = split_pages(target)
+                .into_iter()
+                .map(|p| p.split('\n').count())
+                .sum();
             if line_count > max_lines as usize {
                 hard_errors.push(LintIssue {
                     line_id: line.line_id.clone(),

@@ -168,6 +168,24 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     );
     assert_eq!(prom["promoted_terms"][0], "聖遺物");
 
+    // Verify bible_sync(to_series=true) releases SeriesDb before syncing project markdown (no redb lock error)
+    let bs = call_tool(
+        &mut rpc,
+        41,
+        "bible_sync",
+        json!({"project_dir": pdir, "to_series": true, "bible": {"tone_overview": "Dry noir", "era_setting": "", "core_themes": [], "leitmotifs": [], "arc_tones": {}, "prose_guidelines": "", "style_anchors": [], "forbidden_anachronisms_en": [], "forbidden_anachronisms_pt": [], "custom_slop_blacklist_en": [], "custom_slop_blacklist_pt": [], "en_contractions_policy": "", "cjk_honorifics_policy": "", "technical_rules": ""}}),
+    );
+    assert_eq!(bs["scope"], "series");
+
+    // Verify scene_context_pack returns inline lines + category
+    let ctx = call_tool(
+        &mut rpc,
+        42,
+        "scene_context_pack",
+        json!({"project_dir": pdir, "scene_id": "op_01"}),
+    );
+    assert_eq!(ctx["lines"].as_array().unwrap().len(), 2);
+
     // Step 1 -> Step 2 (EN & PT-BR, auto 0-token lint) -> Step 3!
     call_tool(
         &mut rpc,

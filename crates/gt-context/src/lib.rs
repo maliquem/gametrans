@@ -180,4 +180,92 @@ mod tests {
         assert!(warn_codes.contains(&"CRUTCH_REPETITION"));
         assert_eq!(log.hits.get("well, well"), Some(&1));
     }
+
+    #[test]
+    fn page_split_lint_and_scene_id_gold_priority_and_step_defaults() {
+        // 1. Gold sample scene_id priority beats unrelated earlier samples
+        let mut knowledge = MergedKnowledge::default();
+        for i in 1..=3 {
+            knowledge.gold_samples.push(GoldSample {
+                id: format!("g{i}"),
+                mood_tag: "drama".into(),
+                scene_id: Some(format!("scene_{i}")),
+                source_excerpt: "x".into(),
+                en_gold: "y".into(),
+                pt_br_gold: "".into(),
+                why_it_works: "z".into(),
+                approved_by_user: true,
+            });
+        }
+        let scene = Scene {
+            id: "scene_3".into(),
+            file_path: "a.json".into(),
+            order_index: 0,
+            arc_id: None,
+            category: SceneCategory::Cutscene,
+            is_key_scene: true,
+            lines: vec![
+                SceneLine {
+                    line_id: "P1".into(),
+                    speaker_id: None,
+                    source: "A\n{PAGE}\nB".into(),
+                    box_index: 0,
+                    max_px: Some(200),
+                    max_lines: Some(4),
+                    tags: vec!["{PAGE}".into()],
+                    notes: None,
+                    locked_by_user: false,
+                },
+                SceneLine {
+                    line_id: "P2".into(),
+                    speaker_id: None,
+                    source: "Hi".into(),
+                    box_index: 1,
+                    max_px: Some(200),
+                    max_lines: Some(1),
+                    tags: vec![],
+                    notes: None,
+                    locked_by_user: false,
+                },
+            ],
+            source_blake3: blake3_hex("x"),
+            state_by_lang: BTreeMap::new(),
+        };
+        let pack = compile_surgical_context(&scene, &knowledge, None, None);
+        assert_eq!(pack.matched_gold_samples[0].id, "g3");
+
+        // 2. {PAGE} with CRLF and spaces passes both VWF and no-font lint, while trailing blank lines still fail!
+        let tr = BTreeMap::from([
+            ("P1".into(), "Line 1\r\nLine 2\r\n{PAGE} \r\nLine 3\r\nLine 4".into()),
+            ("P2".into(), "Hi\n\n\n".into()),
+        ]);
+        let font_cfg = LintConfig {
+            font: Some(FontMetrics {
+                default_glyph_px: 8,
+                space_px: 4,
+                glyph_widths: BTreeMap::new(),
+                allowed_charset: Default::default(),
+            }),
+            strict_slop_blocking: false,
+            max_crutch_in_window: 3,
+        };
+        let (rep_font, _) = lint_scene(&scene, TargetLang::En, &tr, &knowledge, &BTreeMap::new(), &font_cfg);
+        assert!(!rep_font.failing_line_ids.contains(&"P1".to_string()));
+        assert!(rep_font.failing_line_ids.contains(&"P2".to_string()));
+
+        let no_font_cfg = LintConfig { font: None, strict_slop_blocking: false, max_crutch_in_window: 3 };
+        let (rep_nf, _) = lint_scene(&scene, TargetLang::En, &tr, &knowledge, &BTreeMap::new(), &no_font_cfg);
+        assert!(!rep_nf.failing_line_ids.contains(&"P1".to_string()));
+        assert!(rep_nf.failing_line_ids.contains(&"P2".to_string()));
+
+        // 3. Step1/Step2/Step3/Step4 serde defaults allow omitting created_at & optional arrays
+        let s1: Step1Fidelity = serde_json::from_str(
+            r#"{"scene_id":"s1","source_lang":"ja","summary":"ok","tone_profile":"t","model_used":"m"}"#
+        ).unwrap();
+        assert_eq!(s1.scene_id, "s1");
+        let s2: Step2Localization = serde_json::from_str(
+            r#"{"scene_id":"s1","target_lang":"en","lines":{"L1":"hi"},"model_used":"m"}"#
+        ).unwrap();
+        assert_eq!(s2.attempt, 1);
+    }
 }
