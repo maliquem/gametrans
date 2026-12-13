@@ -239,11 +239,15 @@ pub struct Step1Fidelity {
     pub source_lang: SourceLang,
     pub summary: String,
     pub tone_profile: String,
+    #[serde(default)]
     pub beats: Vec<EmotionalBeat>,
     /// Facts, intent, irony direction, foreshadowing that Step 2 MUST NEVER violate.
+    #[serde(default)]
     pub invariants: Vec<String>,
+    #[serde(default)]
     pub cjk_notes: Vec<CjkLineNote>,
     pub model_used: String,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -253,10 +257,17 @@ pub struct Step2Localization {
     pub scene_id: String,
     pub target_lang: TargetLang,
     pub lines: BTreeMap<String, String>,
+    #[serde(default)]
     pub translator_notes: Option<String>,
     pub model_used: String,
+    #[serde(default = "default_attempt")]
     pub attempt: u32,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
+}
+
+fn default_attempt() -> u32 {
+    1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,9 +313,11 @@ pub struct Step3Audit {
     pub target_lang: TargetLang,
     pub approved: bool,
     pub has_real_conflict: bool,
+    #[serde(default)]
     pub issues: Vec<AuditIssue>,
     pub summary: String,
     pub model_used: String,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -323,7 +336,9 @@ pub struct Step4Tiebreak {
     pub target_lang: TargetLang,
     pub votes: Vec<BlindVote>,
     pub winning_lines: BTreeMap<String, String>,
+    #[serde(default)]
     pub needs_user_decision: bool,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
 

@@ -262,23 +262,36 @@ pub fn lint_scene(
                 }
             }
             if let Some(max_px) = line.max_px {
-                let wrapped = font.auto_wrap(target, max_px);
-                for wline in &wrapped {
-                    let px = font.measure_line_px(wline);
-                    if px > max_px {
-                        hard_errors.push(LintIssue {
-                            line_id: line.line_id.clone(),
-                            code: "VWF_WIDTH_OVERFLOW".into(),
-                            severity: IssueSeverity::Error,
-                            message: format!("Unbreakable word exceeds box width: {px}px > {max_px}px"),
-                            suggestion: Some("Shorten line while preserving voice/meaning.".into()),
-                        });
-                        failing_ids.insert(line.line_id.clone());
-                        break;
+                // Split by {PAGE} separators so standalone `\n{PAGE}\n` never counts as an extra blank line.
+                let mut total_wrapped_lines = 0usize;
+                let mut width_overflow_found = false;
+                for page in target.split("{PAGE}") {
+                    let trimmed = page.trim_matches('\n');
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let wrapped = font.auto_wrap(trimmed, max_px);
+                    total_wrapped_lines += wrapped.len();
+                    if !width_overflow_found {
+                        for wline in &wrapped {
+                            let px = font.measure_line_px(wline);
+                            if px > max_px {
+                                hard_errors.push(LintIssue {
+                                    line_id: line.line_id.clone(),
+                                    code: "VWF_WIDTH_OVERFLOW".into(),
+                                    severity: IssueSeverity::Error,
+                                    message: format!("Unbreakable word exceeds box width: {px}px > {max_px}px"),
+                                    suggestion: Some("Shorten line while preserving voice/meaning.".into()),
+                                });
+                                failing_ids.insert(line.line_id.clone());
+                                width_overflow_found = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 if let Some(max_lines) = line.max_lines
-                    && wrapped.len() > max_lines as usize
+                    && total_wrapped_lines > max_lines as usize
                 {
                     hard_errors.push(LintIssue {
                         line_id: line.line_id.clone(),
@@ -286,7 +299,7 @@ pub fn lint_scene(
                         severity: IssueSeverity::Error,
                         message: format!(
                             "Wrapped text uses {} lines (max {max_lines} at {max_px}px)",
-                            wrapped.len()
+                            total_wrapped_lines
                         ),
                         suggestion: Some("Tighten phrasing to fit box without losing tone.".into()),
                     });

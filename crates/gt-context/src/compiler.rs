@@ -97,11 +97,11 @@ pub fn compile_surgical_context(
     // 4. Active callbacks / foreshadowing / cross-game echoes.
     let active_callbacks = match_callbacks(&haystack, &knowledge.callbacks);
 
-    // 5. Up to 2 approved Gold Samples ("Cenas-Farol") matching the scene's tone/category.
+    // 5. Up to 2 approved Gold Samples ("Cenas-Farol") matching the scene_id or tone/category.
     let tone_hint = step1
         .map(|s| s.tone_profile.to_ascii_lowercase())
         .unwrap_or_else(|| scene.category.as_str().to_ascii_lowercase());
-    let matched_gold_samples = pick_gold_samples(&knowledge.gold_samples, &tone_hint, 2);
+    let matched_gold_samples = pick_gold_samples(&knowledge.gold_samples, &scene.id, &tone_hint, 2);
 
     // 6. Contiguous micro-context from the previous scene (~60 tokens).
     let prev_scene_tail = prev_scene.map(|(psc, p_s1)| PrevSceneTail {
@@ -220,13 +220,21 @@ fn match_callbacks(text: &str, callbacks: &[CallbackEntry]) -> Vec<CallbackEntry
     hit_indices.into_iter().map(|i| callbacks[i].clone()).collect()
 }
 
-fn pick_gold_samples(samples: &[GoldSample], tone_hint: &str, limit: usize) -> Vec<GoldSample> {
+fn pick_gold_samples(
+    samples: &[GoldSample],
+    scene_id: &str,
+    tone_hint: &str,
+    limit: usize,
+) -> Vec<GoldSample> {
     let mut scored: Vec<(i32, &GoldSample)> = samples
         .iter()
         .filter(|s| s.approved_by_user)
         .map(|s| {
             let tag = s.mood_tag.to_ascii_lowercase();
             let mut score = 1;
+            if s.scene_id.as_deref() == Some(scene_id) {
+                score += 100;
+            }
             if tone_hint.contains(&tag) || tag.contains(tone_hint) {
                 score += 10;
             }

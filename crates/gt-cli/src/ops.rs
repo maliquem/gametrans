@@ -243,6 +243,8 @@ pub fn op_bible_sync(
         }
         let series_dir = sdb.path().parent().unwrap_or(Path::new("."));
         let sdocs = sync_series_markdown(&sdb, series_dir)?;
+        // Drop series DB handle before merged_knowledge() re-opens it inside sync_project_markdown.
+        drop(sdb);
         let pdocs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
         return Ok(json!({ "scope": "series", "series_docs": sdocs, "project_docs": pdocs }));
     }
@@ -347,7 +349,13 @@ pub fn op_scene_context(project_dir: &Path, scene_id: &str) -> Result<Value> {
         s1.as_ref(),
         prev.map(|ps| (ps, prev_s1.as_ref())),
     );
-    Ok(serde_json::to_value(pack)?)
+    let mut val = serde_json::to_value(pack)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("category".into(), serde_json::to_value(scene.category)?);
+        obj.insert("is_key_scene".into(), serde_json::Value::Bool(scene.is_key_scene));
+        obj.insert("lines".into(), serde_json::to_value(&scene.lines)?);
+    }
+    Ok(val)
 }
 
 /// Pull the next scene needing work along with its exact required step and surgical context.
