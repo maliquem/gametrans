@@ -454,6 +454,260 @@ pub struct GraphicAsset {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TextureFormat {
+    Tim,
+    Tm2,
+    Png,
+    Tga,
+    Dds,
+    Bmp,
+    Webp,
+    Jpeg,
+    RawCarved,
+    Unknown,
+}
+
+impl TextureFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tim => "tim",
+            Self::Tm2 => "tm2",
+            Self::Png => "png",
+            Self::Tga => "tga",
+            Self::Dds => "dds",
+            Self::Bmp => "bmp",
+            Self::Webp => "webp",
+            Self::Jpeg => "jpeg",
+            Self::RawCarved => "raw_carved",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrStage {
+    #[default]
+    None,
+    PrefilterSkipped,
+    Stage1Paddle,
+    Stage2Vision,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecreationTier {
+    #[default]
+    Unset,
+    RustTypography,
+    AiStudioNanoBanana,
+    AntigravityNanoBanana,
+    ColabHd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutReviewStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl LayoutReviewStatus {
+    pub fn tsv_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "aprovado",
+            Self::Rejected => "recusado",
+        }
+    }
+
+    pub fn parse_tsv(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "aprovado" | "approved" | "ok" => Self::Approved,
+            "recusado" | "rejected" | "reprovado" => Self::Rejected,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextBBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub text: String,
+    pub confidence: f32,
+    #[serde(default)]
+    pub vertical: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TileSlice {
+    pub texture_id: String,
+    pub file_path: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TileAssemblySpec {
+    pub group_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub assembled_orig_path: String,
+    #[serde(default)]
+    pub assembled_trans_path: Option<String>,
+    pub slices: Vec<TileSlice>,
+}
+
+/// Extracted native texture record persisted in `project.redb`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextureRecord {
+    pub id: String,
+    pub source_path: String,
+    pub extracted_png: String,
+    pub format: TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    pub bpp: u8,
+    pub has_alpha: bool,
+    pub ps2_alpha: bool,
+    pub clut_index: u16,
+    #[serde(default)]
+    pub container_path: Option<String>,
+    #[serde(default)]
+    pub container_offset: Option<u64>,
+    #[serde(default)]
+    pub container_len: Option<u64>,
+    pub blake3: String,
+    pub silhouette_hash: String,
+    pub layout_key: String,
+    #[serde(default)]
+    pub tile_group_id: Option<String>,
+    #[serde(default)]
+    pub is_169_candidate: bool,
+    #[serde(default)]
+    pub ocr_has_text: Option<bool>,
+    #[serde(default)]
+    pub ocr_stage: OcrStage,
+    #[serde(default)]
+    pub ocr_confidence: f32,
+    #[serde(default)]
+    pub ocr_boxes: Vec<TextBBox>,
+    #[serde(default)]
+    pub ocr_full_text: String,
+    #[serde(default)]
+    pub scene_id: Option<String>,
+}
+
+/// Representative layout clustering CLUT/color variants (one card in conference HTML).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextureLayout {
+    pub id: u32,
+    pub key: String,
+    pub description: String,
+    pub rep_texture_id: String,
+    pub arquivo_rep: String,
+    pub variantes: Vec<String>,
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub ps2_alpha: bool,
+    pub font_used: String,
+    #[serde(default)]
+    pub tile_assembly: Option<TileAssemblySpec>,
+    #[serde(default)]
+    pub source_text: String,
+    #[serde(default)]
+    pub translated_en: Option<String>,
+    #[serde(default)]
+    pub translated_pt_br: Option<String>,
+    #[serde(default)]
+    pub translated_path: Option<String>,
+    #[serde(default)]
+    pub translated_paths: BTreeMap<TargetLang, String>,
+    #[serde(default)]
+    pub recreation_tier: RecreationTier,
+    #[serde(default)]
+    pub review_status: LayoutReviewStatus,
+    #[serde(default)]
+    pub review_status_by_lang: BTreeMap<TargetLang, LayoutReviewStatus>,
+    #[serde(default = "default_round")]
+    pub round: u32,
+    #[serde(default)]
+    pub round_by_lang: BTreeMap<TargetLang, u32>,
+    #[serde(default)]
+    pub previous_feedback: Option<String>,
+    #[serde(default)]
+    pub previous_feedback_by_lang: BTreeMap<TargetLang, String>,
+    #[serde(default)]
+    pub latest_feedback: Option<String>,
+    #[serde(default)]
+    pub propagated_variants: Vec<String>,
+    #[serde(default)]
+    pub propagated_variants_by_lang: BTreeMap<TargetLang, Vec<String>>,
+}
+
+impl TextureLayout {
+    pub fn translated_path_for(&self, lang: TargetLang) -> Option<&str> {
+        if !self.translated_paths.is_empty() {
+            return self.translated_paths.get(&lang).map(String::as_str);
+        }
+        self.translated_path.as_deref()
+    }
+
+    pub fn review_status_for(&self, lang: TargetLang) -> LayoutReviewStatus {
+        if !self.review_status_by_lang.is_empty() {
+            return self
+                .review_status_by_lang
+                .get(&lang)
+                .copied()
+                .unwrap_or(LayoutReviewStatus::Pending);
+        }
+        self.review_status
+    }
+
+    pub fn round_for(&self, lang: TargetLang) -> u32 {
+        if !self.round_by_lang.is_empty() {
+            return self.round_by_lang.get(&lang).copied().unwrap_or(1).max(1);
+        }
+        self.round.max(1)
+    }
+
+    pub fn previous_feedback_for(&self, lang: TargetLang) -> Option<&str> {
+        if !self.previous_feedback_by_lang.is_empty() {
+            return self.previous_feedback_by_lang.get(&lang).map(String::as_str);
+        }
+        self.previous_feedback.as_deref()
+    }
+}
+
+fn default_round() -> u32 {
+    1
+}
+
+/// MCP/Batch job entry for Tier 2/3 texture recreation (AI Studio or Antigravity Nano Banana).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextureJob {
+    pub job_id: String,
+    pub layout_key: String,
+    pub target_lang: TargetLang,
+    pub tier: RecreationTier,
+    pub status: String,
+    pub prompt_brief: String,
+    pub input_png: String,
+    pub expected_output_png: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackupKind {
     Translation,
     Textures,
@@ -514,6 +768,14 @@ pub struct ProjectStatusSummary {
     pub total_lines: usize,
     pub total_chars: usize,
     pub graphic_assets: usize,
+    #[serde(default)]
+    pub extracted_textures: usize,
+    #[serde(default)]
+    pub textures_with_text: usize,
+    #[serde(default)]
+    pub texture_layouts: usize,
+    #[serde(default)]
+    pub layouts_approved: usize,
     pub glossary_terms_game: usize,
     pub glossary_terms_series: usize,
     pub voice_profiles: usize,

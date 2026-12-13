@@ -1,9 +1,10 @@
-use crate::ops;
+use crate::{ops, tex_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, RelationEdge, SourceLang,
     TargetLang, VoiceProfile,
 };
+use gt_tex::TypographySpec;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -292,6 +293,142 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             ops::op_backup_sync(pdir, kind, &extra, dest, force)
         }
+        "tex_extract" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let src = args.get("source_path").and_then(|v| v.as_str()).map(Path::new);
+            let carve = args
+                .get("carve_unknown_binaries")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let prof = args
+                .get("container_profile")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            let tiles = args
+                .get("tiles_config")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            let ete = args
+                .get("legacy_ete_manifest")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            tex_ops::op_tex_extract(pdir, src, carve, prof, tiles, ete)
+        }
+        "tex_ocr_run" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let s2 = args
+                .get("enable_stage2_vision")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let min_c = args
+                .get("min_stage1_confidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.82) as f32;
+            let max_s2 = args
+                .get("max_stage2_calls")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200) as usize;
+            let ingest = args
+                .get("ingest_to_scenes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            tex_ops::op_tex_ocr_run(pdir, s2, min_c, max_s2, ingest).await
+        }
+        "tex_recreate" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tier1_rust");
+            let key = args.get("layout_key").and_then(|v| v.as_str());
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let txt = args.get("text_override").and_then(|v| v.as_str());
+            let typo: Option<TypographySpec> = args
+                .get("typography")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?;
+            let hint = args.get("style_hint").and_then(|v| v.as_str());
+            let sub = args
+                .get("submitted_png_path")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            tex_ops::op_tex_recreate(pdir, mode, key, lang, txt, typo, hint, sub).await
+        }
+        "tex_review_html" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let round = args.get("round").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let only_pend = args
+                .get("only_pending_or_rejected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tex_ops::op_tex_review_html(pdir, lang, round, only_pend)
+        }
+        "tex_review_import_tsv" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let tsv = Path::new(req_str(&args, "tsv_path")?);
+            tex_ops::op_tex_review_import_tsv(pdir, lang, tsv)
+        }
+        "tex_colab_pack" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("export_upload");
+            let hd = args
+                .get("colab_hd_path")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            tex_ops::op_tex_colab_pack(pdir, action, hd)
+        }
+        "tex_export_pack" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = args
+                .get("target_lang")
+                .and_then(|v| v.as_str())
+                .and_then(TargetLang::parse);
+            let out = args.get("out_dir").and_then(|v| v.as_str()).map(Path::new);
+            let req_ok = args
+                .get("require_approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let auto_bk = args
+                .get("auto_backup_prisma")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            tex_ops::op_tex_export_pack(pdir, lang, out, req_ok, auto_bk)
+        }
+        "vwf_shorten_overflows" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let max_r = args
+                .get("max_rounds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3) as u32;
+            tex_ops::op_vwf_shorten(pdir, lang, max_r).await
+        }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
     }
 }
@@ -534,6 +671,123 @@ fn tool_definitions() -> Value {
                     "extra_paths": {"type":"array", "items":{"type":"string"}},
                     "dest_dir": {"type":"string"},
                     "force": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_extract",
+            "description": "Native pure-Rust texture extractor (replacing ETE): ISO9660/UDF, PS1 BIN+CUE Mode 2, TIM/TM2/DDS/PNG/TGA, carver, CLUT silhouette clustering, tile assembly, and manifest_texturas.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "source_path": {"type":"string"},
+                    "carve_unknown_binaries": {"type":"boolean"},
+                    "container_profile": {"type":"string"},
+                    "tiles_config": {"type":"string"},
+                    "legacy_ete_manifest": {"type":"string"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_ocr_run",
+            "description": "2-stage CJK OCR on unique representative layouts: Stage 0 0-token pre-filter -> Stage 1 local PaddleOCR -> Stage 2 surgical crops to Qwen VL / Gemini Vision; ingests confirmed texts into redb scenes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "enable_stage2_vision": {"type":"boolean"},
+                    "min_stage1_confidence": {"type":"number"},
+                    "max_stage2_calls": {"type":"integer"},
+                    "ingest_to_scenes": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_recreate",
+            "description": "3-tier hybrid texture recreation: tier1_rust (0-token cosmic-text+tiny-skia), tier2_aistudio (Nano Banana API), tier3_next_job / tier3_submit (Antigravity native image-generator bridge) with mandatory Rust RGBA recovery, anti-halo bleed, PS2 alpha check, and CLUT propagation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "mode": {"type":"string", "enum":["tier1_rust","tier2_aistudio","tier3_next_job","tier3_submit"]},
+                    "layout_key": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "text_override": {"type":"string"},
+                    "typography": {"type":"object"},
+                    "style_hint": {"type":"string"},
+                    "submitted_png_path": {"type":"string"}
+                },
+                "required": ["project_dir","mode"]
+            }
+        },
+        {
+            "name": "tex_review_html",
+            "description": "Generate standalone dark-theme texture conference HTML (/ocr pattern: checkerboard RGBA, assembled full-screen tiles, Pedido anterior on Round 2+, TSV export).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "round": {"type":"integer"},
+                    "only_pending_or_rejected": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_review_import_tsv",
+            "description": "Import conference TSV for target_lang: freeze approved layouts and re-queue ONLY rejected layouts carrying justificativa to previous_feedback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "tsv_path": {"type":"string"}
+                },
+                "required": ["project_dir","tsv_path"]
+            }
+        },
+        {
+            "name": "tex_colab_pack",
+            "description": "Export lightweight Colab upload zip (no AI models) OR run 0-token post-Colab HD/16:9 audit (100% RGBA8, coverage, 4x center fidelity).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "action": {"type":"string", "enum":["export_upload","audit_hd"]},
+                    "colab_hd_path": {"type":"string"}
+                },
+                "required": ["project_dir","action"]
+            }
+        },
+        {
+            "name": "tex_export_pack",
+            "description": "Export Dual-Track (/inserir-iso Trilha A 1x native sliced/TIM/TM2 + Trilha B 4x HD RGBA) texture packs per target_lang and automatically trigger Prisma Google Drive backup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "out_dir": {"type":"string"},
+                    "require_approved": {"type":"boolean"},
+                    "auto_backup_prisma": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "vwf_shorten_overflows",
+            "description": "/inserir-iso VWF overflow auto-shortening loop: sends ONLY lines exceeding max_px/max_lines to role.writer until 0 overflows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "max_rounds": {"type":"integer"}
                 },
                 "required": ["project_dir"]
             }

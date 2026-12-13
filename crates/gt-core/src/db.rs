@@ -22,6 +22,9 @@ const T_LINT: TableDefinition<&str, &[u8]> = TableDefinition::new("lint_reports"
 const T_STEP3: TableDefinition<&str, &[u8]> = TableDefinition::new("step3_audit");
 const T_STEP4: TableDefinition<&str, &[u8]> = TableDefinition::new("step4_tiebreak");
 const T_GRAPHICS: TableDefinition<&str, &[u8]> = TableDefinition::new("graphic_assets");
+const T_TEXTURES: TableDefinition<&str, &[u8]> = TableDefinition::new("textures");
+const T_TEX_LAYOUTS: TableDefinition<&str, &[u8]> = TableDefinition::new("texture_layouts");
+const T_TEX_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("texture_jobs");
 const T_CRUTCHES: TableDefinition<&str, &[u8]> = TableDefinition::new("crutch_hits");
 const T_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_receipts");
 
@@ -274,6 +277,9 @@ impl ProjectDb {
             let _ = wtx.open_table(T_STEP3)?;
             let _ = wtx.open_table(T_STEP4)?;
             let _ = wtx.open_table(T_GRAPHICS)?;
+            let _ = wtx.open_table(T_TEXTURES)?;
+            let _ = wtx.open_table(T_TEX_LAYOUTS)?;
+            let _ = wtx.open_table(T_TEX_JOBS)?;
             let _ = wtx.open_table(T_CRUTCHES)?;
             let _ = wtx.open_table(T_BACKUPS)?;
         }
@@ -904,6 +910,82 @@ impl ProjectDb {
         read_all(&self.db, T_BACKUPS)
     }
 
+    // ---- Texture Extraction, OCR, Layout Clustering & Recreation Jobs ----
+
+    pub fn upsert_textures(&self, items: &[TextureRecord]) -> CoreResult<usize> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_TEXTURES)?;
+            for item in items {
+                let bytes = enc(item)?;
+                t.insert(item.id.as_str(), bytes.as_slice())?;
+            }
+        }
+        wtx.commit()?;
+        Ok(items.len())
+    }
+
+    pub fn list_textures(&self) -> CoreResult<Vec<TextureRecord>> {
+        let mut items: Vec<TextureRecord> = read_all(&self.db, T_TEXTURES)?;
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(items)
+    }
+
+    pub fn get_texture(&self, id: &str) -> CoreResult<Option<TextureRecord>> {
+        read_one(&self.db, T_TEXTURES, id)
+    }
+
+    pub fn upsert_layout(&self, layout: &TextureLayout) -> CoreResult<()> {
+        let bytes = enc(layout)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_TEX_LAYOUTS)?;
+            t.insert(layout.key.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_layouts(&self, layouts: &[TextureLayout]) -> CoreResult<usize> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_TEX_LAYOUTS)?;
+            for l in layouts {
+                let bytes = enc(l)?;
+                t.insert(l.key.as_str(), bytes.as_slice())?;
+            }
+        }
+        wtx.commit()?;
+        Ok(layouts.len())
+    }
+
+    pub fn list_layouts(&self) -> CoreResult<Vec<TextureLayout>> {
+        let mut items: Vec<TextureLayout> = read_all(&self.db, T_TEX_LAYOUTS)?;
+        items.sort_by_key(|l| l.id);
+        Ok(items)
+    }
+
+    pub fn get_layout(&self, key: &str) -> CoreResult<Option<TextureLayout>> {
+        read_one(&self.db, T_TEX_LAYOUTS, key)
+    }
+
+    pub fn upsert_tex_job(&self, job: &TextureJob) -> CoreResult<()> {
+        let bytes = enc(job)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_TEX_JOBS)?;
+            t.insert(job.job_id.as_str(), bytes.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_tex_jobs(&self) -> CoreResult<Vec<TextureJob>> {
+        let mut items: Vec<TextureJob> = read_all(&self.db, T_TEX_JOBS)?;
+        items.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        Ok(items)
+    }
+
     pub fn last_backup(&self) -> CoreResult<Option<BackupReceipt>> {
         Ok(self.list_backups()?.into_iter().last())
     }
@@ -912,6 +994,13 @@ impl ProjectDb {
         let meta = self.get_meta()?;
         let scenes = self.list_scenes()?;
         let graphics = self.list_graphic_assets()?;
+        let textures = self.list_textures()?;
+        let layouts = self.list_layouts()?;
+        let textures_with_text = textures.iter().filter(|t| t.ocr_has_text == Some(true)).count();
+        let layouts_approved = layouts
+            .iter()
+            .filter(|l| l.review_status == LayoutReviewStatus::Approved)
+            .count();
         let game_gloss = self.list_glossary()?;
         let series_gloss = match self.open_linked_series()? {
             Some(s) => s.list_glossary()?.len(),
@@ -953,6 +1042,10 @@ impl ProjectDb {
             total_lines,
             total_chars,
             graphic_assets: graphics.len(),
+            extracted_textures: textures.len(),
+            textures_with_text,
+            texture_layouts: layouts.len(),
+            layouts_approved,
             glossary_terms_game: game_gloss.len(),
             glossary_terms_series: series_gloss,
             voice_profiles: merged.voices.len(),

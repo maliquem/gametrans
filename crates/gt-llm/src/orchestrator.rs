@@ -427,3 +427,129 @@ pub fn export_stage_batch_jsonl(
         model: model.into(),
     })
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VwfShortenReport {
+    pub target_lang: TargetLang,
+    pub scenes_checked: usize,
+    pub lines_shortened: usize,
+    pub remaining_overflows: usize,
+    pub iterations_used: u32,
+}
+
+/// Match all deterministic VWF / line-count overflow codes emitted by `gt_context::lint_scene`.
+fn is_vwf_overflow_code(code: &str) -> bool {
+    matches!(
+        code,
+        "VWF_WIDTH_OVERFLOW" | "VWF_LINE_OVERFLOW" | "LINE_COUNT_OVERFLOW"
+    )
+}
+
+/// `/inserir-iso` Phase 4 VWF auto-shortening loop: sends ONLY overflowing lines (`VWF_WIDTH_OVERFLOW` /
+/// `VWF_LINE_OVERFLOW` / `LINE_COUNT_OVERFLOW`) to `role.writer` (preserving Bible/Glossary/tags) until 0 overflows!
+pub async fn shorten_vwf_overflows(
+    db: &ProjectDb,
+    cfg: &ProvidersConfig,
+    lint_cfg: &LintConfig,
+    lang: TargetLang,
+    max_rounds: u32,
+) -> Result<VwfShortenReport> {
+    let client = Client::new();
+    let knowledge = db.merged_knowledge()?;
+    let scenes = db.list_scenes()?;
+
+    let mut scenes_checked = 0usize;
+    let mut lines_shortened = 0usize;
+    let mut remaining_overflows = 0usize;
+    let mut iterations_used = 0u32;
+
+    for sc in &scenes {
+        let Some(mut s2) = db.get_step2(&sc.id, lang)? else {
+            continue;
+        };
+        scenes_checked += 1;
+        let recent = db.recent_crutch_counts(lang, sc.order_index, 12)?;
+
+        for round in 1..=max_rounds.max(1) {
+            let (rep, _) = lint_scene(sc, lang, &s2.lines, &knowledge, &recent, lint_cfg);
+            let overflow_issues: Vec<_> = rep
+                .hard_errors
+                .iter()
+                .filter(|e| is_vwf_overflow_code(&e.code))
+                .collect();
+
+            if overflow_issues.is_empty() {
+                db.record_lint(rep)?;
+                break;
+            }
+            iterations_used += 1;
+
+            // Collect ONLY the overflowing lines so compliant lines spend 0 tokens!
+            let mut prompt_lines = Vec::new();
+            for iss in &overflow_issues {
+                let src_line = sc.lines.iter().find(|l| l.line_id == iss.line_id);
+                let cur_txt = s2.lines.get(&iss.line_id).cloned().unwrap_or_default();
+                prompt_lines.push(serde_json::json!({
+                    "line_id": iss.line_id,
+                    "source": src_line.map(|l| l.source.as_str()).unwrap_or(""),
+                    "current_translation": cur_txt,
+                    "max_px": src_line.and_then(|l| l.max_px),
+                    "max_lines": src_line.and_then(|l| l.max_lines),
+                    "required_tags": src_line.map(|l| l.tags.clone()).unwrap_or_default(),
+                    "issue": iss.message,
+                }));
+            }
+
+            let prompt = crate::prompts::BuiltPrompt {
+                system_cacheable: format!(
+                    "You are a precision game localization editor for {}. Tighten ONLY the overflowing text lines below \
+so they fit inside their exact pixel/line budget without losing meaning, character voice, glossary terms, or control tags. \
+Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<shorter line>\"}}}}.",
+                    lang.display_name()
+                ),
+                user_prompt: format!(
+                    "Round {round} VWF overflow tightening for scene '{}'. Shorten each line crisply:\n{}",
+                    sc.id,
+                    serde_json::to_string_pretty(&prompt_lines)?
+                ),
+            };
+
+            let resp = invoke_role(&client, &cfg.writer, &prompt, 2048).await?;
+            let val = extract_json_payload(&resp.text)?;
+            let patched: BTreeMap<String, String> =
+                serde_json::from_value(val["lines"].clone()).unwrap_or_default();
+            for (k, v) in patched {
+                if s2.lines.contains_key(&k) {
+                    s2.lines.insert(k, v);
+                    lines_shortened += 1;
+                }
+            }
+            s2.attempt += 1;
+            s2.model_used = resp.model_used;
+            s2.created_at = Utc::now();
+            db.submit_step2(s2.clone())?;
+
+            let (post_rep, _) = lint_scene(sc, lang, &s2.lines, &knowledge, &recent, lint_cfg);
+            let still_bad = post_rep
+                .hard_errors
+                .iter()
+                .filter(|e| is_vwf_overflow_code(&e.code))
+                .count();
+            db.record_lint(post_rep)?;
+            if still_bad == 0 {
+                break;
+            }
+            if round == max_rounds.max(1) {
+                remaining_overflows += still_bad;
+            }
+        }
+    }
+
+    Ok(VwfShortenReport {
+        target_lang: lang,
+        scenes_checked,
+        lines_shortened,
+        remaining_overflows,
+        iterations_used,
+    })
+}

@@ -10,6 +10,7 @@ fn bin() -> &'static str {
 
 fn run_cli(args: &[&str]) -> Value {
     let out = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
         .args(args)
         .output()
         .expect("spawn gametrans");
@@ -98,6 +99,7 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
 
     // 3. Drive the real MCP stdio JSON-RPC server through the full locked workflow!
     let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -120,7 +122,7 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     assert_eq!(init_r["result"]["serverInfo"]["name"], "gametrans");
 
     let list_r = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 19);
+    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 28);
 
     let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
         let r = rpc_fn(json!({
@@ -274,6 +276,272 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
         json!({"project_dir": pdir, "auto_backup_prisma": true}),
     );
     assert_eq!(exp["exported_files"].as_array().unwrap().len(), 2);
+    assert_eq!(exp["prisma_backup"]["skipped_unchanged"], false);
+    assert!(
+        std::path::Path::new(exp["prisma_backup"]["receipt"]["pack_path"].as_str().unwrap())
+            .exists()
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn end_to_end_textures_ocr_recreate_conference_colab_dual_track_and_prisma_backup() {
+    use image::{Rgba, RgbaImage};
+
+    let tmp = tempdir().unwrap();
+    let proj_dir = tmp.path().join("game_jh_tex");
+    let src_dir = tmp.path().join("tex_assets");
+    let bk_dir = tmp.path().join("prisma_backup");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // 1. Build real PS2 4bpp .TM2 HUD button (transparent bg + bright text block) + flat solid terrain PNG + 2 tiled PNGs.
+    let mut hud = RgbaImage::from_pixel(96, 32, Rgba([0, 0, 0, 0]));
+    for y in 8..24 {
+        for x in 12..84 {
+            hud.put_pixel(x, y, Rgba([240, 220, 140, 255]));
+        }
+    }
+    let tm2_bytes = gt_tex::encode_tm2(&hud, 4).unwrap();
+    fs::write(src_dir.join("menu_start.tm2"), tm2_bytes).unwrap();
+
+    // Flat non-text terrain texture -> Stage 0 pre-filter must discard at 0 tokens!
+    let terrain = RgbaImage::from_pixel(64, 64, Rgba([40, 90, 45, 255]));
+    terrain.save(src_dir.join("grass_flat.png")).unwrap();
+
+    // Split-screen 2x1 title screen (`title_r0_c0.png` + `title_r0_c1.png`)
+    let tile0 = RgbaImage::from_pixel(48, 32, Rgba([20, 30, 70, 255]));
+    let tile1 = RgbaImage::from_pixel(48, 32, Rgba([70, 30, 20, 255]));
+    tile0.save(src_dir.join("title_r0_c0.png")).unwrap();
+    tile1.save(src_dir.join("title_r0_c1.png")).unwrap();
+
+    run_cli(&[
+        "init",
+        "--project-dir",
+        proj_dir.to_str().unwrap(),
+        "--slug",
+        "jh_tex",
+        "--name",
+        "Jack Hunter Textures",
+        "--source-lang",
+        "ja",
+        "--source-dir",
+        src_dir.to_str().unwrap(),
+        "--backup-dir",
+        bk_dir.to_str().unwrap(),
+    ]);
+
+    // Drive the real MCP server through Phases 2, 3, and 4!
+    let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gametrans mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC reply")
+    };
+    let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
+        let r = rpc_fn(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }));
+        assert!(
+            !r["result"].get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+            "MCP tool {name} returned error: {r}"
+        );
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let pdir = proj_dir.to_str().unwrap();
+
+    // Phase 2: Native texture extraction (TIM/TM2/PNG + tile assembly + manifest)
+    let ext = call_tool(&mut rpc, 1, "tex_extract", json!({ "project_dir": pdir }));
+    assert_eq!(ext["textures_extracted"], 4);
+    assert_eq!(ext["tile_assemblies"], 1);
+    assert_eq!(ext["unique_layouts"], 3);
+    assert!(std::path::Path::new(ext["manifest_texturas"].as_str().unwrap()).exists());
+
+    // Phase 2: Stage 0 0-token pre-filter OCR run (discards flat grass at 0 tokens!)
+    let ocr = call_tool(
+        &mut rpc,
+        2,
+        "tex_ocr_run",
+        json!({ "project_dir": pdir, "enable_stage2_vision": false }),
+    );
+    assert!(ocr["prefilter_skipped_no_text"].as_u64().unwrap() >= 1);
+
+    // Read manifest to find the TM2 HUD layout key and tiled title layout key
+    let mf_raw = fs::read_to_string(ext["manifest_texturas"].as_str().unwrap()).unwrap();
+    let mf: Value = serde_json::from_str(&mf_raw).unwrap();
+    let layouts = mf["layouts"].as_array().unwrap();
+    let tm2_layout_key = layouts
+        .iter()
+        .find(|l| l["description"].as_str().unwrap_or("").contains("menu_start.tm2"))
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tile_layout_key = layouts
+        .iter()
+        .find(|l| l["key"].as_str().unwrap_or("").starts_with("tile_"))
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Phase 3 Tier 1 (0-token pure-Rust typography) on TM2 HUD button in BOTH EN and PT-BR (verifying zero overwrite!)
+    let t1_en = call_tool(
+        &mut rpc,
+        3,
+        "tex_recreate",
+        json!({
+            "project_dir": pdir,
+            "mode": "tier1_rust",
+            "layout_key": tm2_layout_key,
+            "target_lang": "en",
+            "text_override": "NEW GAME"
+        }),
+    );
+    assert_eq!(t1_en["rgba_hygiene"]["valid"], true);
+    assert_eq!(t1_en["rgba_hygiene"]["dark_halo_risk_pixels"], 0);
+
+    let t1_pt = call_tool(
+        &mut rpc,
+        31,
+        "tex_recreate",
+        json!({
+            "project_dir": pdir,
+            "mode": "tier1_rust",
+            "layout_key": tm2_layout_key,
+            "target_lang": "pt-BR",
+            "text_override": "NOVO JOGO"
+        }),
+    );
+    assert_eq!(t1_pt["rgba_hygiene"]["valid"], true);
+    assert_ne!(t1_en["translated_png"], t1_pt["translated_png"]);
+
+    // Phase 3 Tier 3 (Antigravity Nano Banana MCP job bridge + RGBA recovery!) on tiled title
+    let t3_job = call_tool(
+        &mut rpc,
+        4,
+        "tex_recreate",
+        json!({
+            "project_dir": pdir,
+            "mode": "tier3_next_job",
+            "layout_key": tile_layout_key,
+            "target_lang": "en",
+            "text_override": "JACK HUNTER"
+        }),
+    );
+    assert_eq!(t3_job["has_job"], true);
+    let fake_nb_out = tmp.path().join("nano_banana_out.png");
+    RgbaImage::from_pixel(96, 32, Rgba([220, 180, 70, 255]))
+        .save(&fake_nb_out)
+        .unwrap();
+    let t3_sub = call_tool(
+        &mut rpc,
+        5,
+        "tex_recreate",
+        json!({
+            "project_dir": pdir,
+            "mode": "tier3_submit",
+            "layout_key": tile_layout_key,
+            "target_lang": "en",
+            "text_override": "JACK HUNTER",
+            "submitted_png_path": fake_nb_out.to_str().unwrap()
+        }),
+    );
+    assert!(std::path::Path::new(t3_sub["cleaned_png"].as_str().unwrap()).exists());
+    // Tiled layouts must NOT corrupt slices via CLUT propagation!
+    assert_eq!(t3_sub["propagated_variants"], 0);
+
+    // Phase 3: Conference HTML + per-language TSV round import (EN approved, PT-BR approved independently)
+    let conf = call_tool(
+        &mut rpc,
+        6,
+        "tex_review_html",
+        json!({ "project_dir": pdir, "target_lang": "en", "round": 1 }),
+    );
+    assert_eq!(conf["layouts_included"], 3);
+    let html_str = fs::read_to_string(conf["html_path"].as_str().unwrap()).unwrap();
+    assert!(html_str.contains("Montada (2 peças)"));
+    assert!(html_str.contains("RGBA Transparente (PS2 0..128)"));
+    assert!(html_str.contains("/en/"));
+
+    let tsv_path = tmp.path().join("r1.tsv");
+    fs::write(
+        &tsv_path,
+        format!(
+            "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\n1\t{tm2_layout_key}\trep\t1\taprovado\t\n2\t{tile_layout_key}\trep\t2\taprovado\t\n"
+        ),
+    )
+    .unwrap();
+    let imp_en = call_tool(
+        &mut rpc,
+        7,
+        "tex_review_import_tsv",
+        json!({ "project_dir": pdir, "target_lang": "en", "tsv_path": tsv_path.to_str().unwrap() }),
+    );
+    assert_eq!(imp_en["approved_count"], 2);
+
+    let imp_pt = call_tool(
+        &mut rpc,
+        71,
+        "tex_review_import_tsv",
+        json!({ "project_dir": pdir, "target_lang": "pt-BR", "tsv_path": tsv_path.to_str().unwrap() }),
+    );
+    assert_eq!(imp_pt["approved_count"], 2);
+
+    // Phase 3: Lightweight Colab upload zip export + audit_hd check via MCP
+    let colab = call_tool(
+        &mut rpc,
+        8,
+        "tex_colab_pack",
+        json!({ "project_dir": pdir, "action": "export_upload" }),
+    );
+    assert!(std::path::Path::new(colab["zip_path"].as_str().unwrap()).exists());
+    let bad_audit = call_tool(
+        &mut rpc,
+        81,
+        "tex_colab_pack",
+        json!({ "project_dir": pdir, "action": "audit_hd", "colab_hd_path": colab["zip_path"].as_str().unwrap() }),
+    );
+    assert_eq!(bad_audit["passed"], false);
+
+    // Phase 4: Dual-Track (/inserir-iso Trilha A 1x 4bpp TIM/TM2/resliced + Trilha B 4x HD) for BOTH EN and PT-BR + Prisma backup!
+    let exp = call_tool(
+        &mut rpc,
+        9,
+        "tex_export_pack",
+        json!({ "project_dir": pdir, "require_approved": true, "auto_backup_prisma": true }),
+    );
+    assert_eq!(exp["dual_track_by_lang"]["en"]["layouts_exported"], 2);
+    assert_eq!(exp["dual_track_by_lang"]["pt-BR"]["layouts_exported"], 1);
+    // Verify Trilha A preserved 4bpp `.tm2` alongside `.png` and re-sliced the 2 tiles!
+    let a_files: Vec<&str> = exp["dual_track_by_lang"]["en"]["track_a_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let tm2_out = a_files
+        .iter()
+        .find(|p| p.ends_with(".tm2"))
+        .expect("missing native 1x .tm2 in Trilha A");
+    let redecoded_tm2 = gt_tex::decode_tm2(&fs::read(tm2_out).unwrap()).unwrap();
+    assert_eq!(redecoded_tm2[0].bpp, 4, "Trilha A must preserve 4bpp TM2!");
     assert_eq!(exp["prisma_backup"]["skipped_unchanged"], false);
     assert!(
         std::path::Path::new(exp["prisma_backup"]["receipt"]["pack_path"].as_str().unwrap())

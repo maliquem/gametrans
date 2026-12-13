@@ -1,6 +1,8 @@
 use crate::config::{ApiProvider, CliTool, RoleTarget};
 use crate::prompts::BuiltPrompt;
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -421,5 +423,328 @@ pub fn build_batch_jsonl_line(
                 ]
             }
         }),
+    }
+}
+
+/// Multimodal Vision OCR call (Stage 2 escalation -> Qwen VL local/API, Gemini Vision, OpenAI, Anthropic, or CLI).
+pub async fn invoke_vision_ocr(
+    client: &Client,
+    target: &RoleTarget,
+    png_bytes: &[u8],
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<LlmResponse> {
+    let img_b64 = B64.encode(png_bytes);
+    match target {
+        RoleTarget::Api {
+            provider,
+            model,
+            api_key_env,
+            base_url,
+            temperature,
+            is_local,
+            ..
+        } => {
+            let api_key = if *is_local {
+                std::env::var(api_key_env).unwrap_or_else(|_| "local-no-key".into())
+            } else {
+                std::env::var(api_key_env).with_context(|| {
+                    format!(
+                        "missing environment variable '{api_key_env}' for vision_ocr {provider:?} ({model})"
+                    )
+                })?
+            };
+
+            match provider {
+                ApiProvider::Gemini => {
+                    let root = base_url
+                        .as_deref()
+                        .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
+                        .trim_end_matches('/');
+                    let url = format!("{root}/models/{model}:generateContent");
+                    let mut gen_cfg = json!({
+                        "responseMimeType": "application/json",
+                        "maxOutputTokens": max_tokens,
+                    });
+                    if let Some(t) = temperature {
+                        gen_cfg["temperature"] = json!(t);
+                    }
+                    let body = json!({
+                        "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                        "contents": [{
+                            "role": "user",
+                            "parts": [
+                                { "text": user_prompt },
+                                { "inlineData": { "mimeType": "image/png", "data": img_b64 } }
+                            ]
+                        }],
+                        "generationConfig": gen_cfg
+                    });
+                    let resp = client
+                        .post(&url)
+                        .header("x-goog-api-key", &api_key)
+                        .json(&body)
+                        .send()
+                        .await
+                        .context("Gemini Vision OCR request failed")?;
+                    let status = resp.status();
+                    let val: Value = resp.json().await.context("decoding Gemini Vision JSON")?;
+                    if !status.is_success() {
+                        return Err(anyhow!("Gemini Vision HTTP {status}: {val}"));
+                    }
+                    let text = val["candidates"][0]["content"]["parts"][0]["text"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Gemini Vision returned no text part: {val}"))?
+                        .to_string();
+                    Ok(LlmResponse {
+                        text,
+                        model_used: model.clone(),
+                        input_tokens: val["usageMetadata"]["promptTokenCount"].as_u64(),
+                        output_tokens: val["usageMetadata"]["candidatesTokenCount"].as_u64(),
+                    })
+                }
+                ApiProvider::OpenAi | ApiProvider::OpenAiCompat => {
+                    let root = base_url
+                        .as_deref()
+                        .unwrap_or("https://api.openai.com/v1")
+                        .trim_end_matches('/');
+                    let url = format!("{root}/chat/completions");
+                    let data_uri = format!("data:image/png;base64,{img_b64}");
+                    let mut body = json!({
+                        "model": model,
+                        "max_tokens": max_tokens,
+                        "messages": [
+                            { "role": "system", "content": system_prompt },
+                            {
+                                "role": "user",
+                                "content": [
+                                    { "type": "text", "text": user_prompt },
+                                    { "type": "image_url", "image_url": { "url": data_uri } }
+                                ]
+                            }
+                        ]
+                    });
+                    if let Some(t) = temperature {
+                        body["temperature"] = json!(t);
+                    }
+                    let resp = client
+                        .post(&url)
+                        .bearer_auth(&api_key)
+                        .json(&body)
+                        .send()
+                        .await
+                        .with_context(|| format!("Vision OCR request to {url} failed"))?;
+                    let status = resp.status();
+                    let val: Value = resp.json().await.context("decoding Vision OCR JSON")?;
+                    if !status.is_success() {
+                        return Err(anyhow!("Vision OCR HTTP {status}: {val}"));
+                    }
+                    let text = val["choices"][0]["message"]["content"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Vision OCR returned no content: {val}"))?
+                        .to_string();
+                    Ok(LlmResponse {
+                        text,
+                        model_used: model.clone(),
+                        input_tokens: val["usage"]["prompt_tokens"].as_u64(),
+                        output_tokens: val["usage"]["completion_tokens"].as_u64(),
+                    })
+                }
+                ApiProvider::Anthropic => {
+                    let root = base_url
+                        .as_deref()
+                        .unwrap_or("https://api.anthropic.com/v1")
+                        .trim_end_matches('/');
+                    let url = format!("{root}/messages");
+                    let body = json!({
+                        "model": model,
+                        "max_tokens": max_tokens,
+                        "system": system_prompt,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": img_b64
+                                    }
+                                },
+                                { "type": "text", "text": user_prompt }
+                            ]
+                        }]
+                    });
+                    let resp = client
+                        .post(&url)
+                        .header("x-api-key", &api_key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&body)
+                        .send()
+                        .await
+                        .context("Anthropic Vision OCR request failed")?;
+                    let status = resp.status();
+                    let val: Value = resp.json().await.context("decoding Anthropic Vision JSON")?;
+                    if !status.is_success() {
+                        return Err(anyhow!("Anthropic Vision HTTP {status}: {val}"));
+                    }
+                    let text = val["content"][0]["text"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Anthropic Vision returned no text: {val}"))?
+                        .to_string();
+                    Ok(LlmResponse {
+                        text,
+                        model_used: model.clone(),
+                        input_tokens: val["usage"]["input_tokens"].as_u64(),
+                        output_tokens: val["usage"]["output_tokens"].as_u64(),
+                    })
+                }
+            }
+        }
+        RoleTarget::Cli {
+            tool,
+            model,
+            command,
+            extra_args,
+            timeout_secs,
+        } => {
+            // Write PNG to temp file so headless CLI agents with file access can inspect it.
+            let tmp = std::env::temp_dir().join(format!(
+                "gametrans_ocr_{}.png",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            std::fs::write(&tmp, png_bytes)?;
+            let prompt = BuiltPrompt {
+                system_cacheable: system_prompt.to_string(),
+                user_prompt: format!(
+                    "{user_prompt}\n\nImage file path to inspect: {}",
+                    tmp.display()
+                ),
+            };
+            let res = call_cli(
+                *tool,
+                model.as_deref(),
+                command.as_deref(),
+                extra_args,
+                *timeout_secs,
+                &prompt,
+            )
+            .await;
+            let _ = std::fs::remove_file(&tmp);
+            res
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageEditResponse {
+    pub image_bytes: Vec<u8>,
+    pub mime_type: String,
+    pub model_used: String,
+    pub notes: Option<String>,
+}
+
+/// Tier 2 AI Studio / Gemini Image Editing API (Nano Banana via `GEMINI_API_KEY`).
+pub async fn invoke_image_edit(
+    client: &Client,
+    target: &RoleTarget,
+    reference_png: &[u8],
+    edit_prompt: &str,
+) -> Result<ImageEditResponse> {
+    let RoleTarget::Api {
+        provider,
+        model,
+        api_key_env,
+        base_url,
+        is_local,
+        ..
+    } = target
+    else {
+        return Err(anyhow!(
+            "Tier 2 invoke_image_edit requires an API RoleTarget (for Antigravity native Nano Banana, use Tier 3 MCP job queue)"
+        ));
+    };
+
+    let api_key = if *is_local {
+        std::env::var(api_key_env).unwrap_or_else(|_| "local-no-key".into())
+    } else {
+        std::env::var(api_key_env).with_context(|| {
+            format!(
+                "missing environment variable '{api_key_env}' for image_edit {provider:?} ({model})"
+            )
+        })?
+    };
+
+    let img_b64 = B64.encode(reference_png);
+    match provider {
+        ApiProvider::Gemini => {
+            let root = base_url
+                .as_deref()
+                .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
+                .trim_end_matches('/');
+            let url = format!("{root}/models/{model}:generateContent");
+            let body = json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        { "text": edit_prompt },
+                        { "inlineData": { "mimeType": "image/png", "data": img_b64 } }
+                    ]
+                }],
+                "generationConfig": {
+                    "responseModalities": ["IMAGE", "TEXT"]
+                }
+            });
+
+            let resp = client
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .json(&body)
+                .send()
+                .await
+                .context("AI Studio Image Edit (Nano Banana) request failed")?;
+            let status = resp.status();
+            let val: Value = resp.json().await.context("decoding AI Studio image response")?;
+            if !status.is_success() {
+                return Err(anyhow!("AI Studio Image API HTTP {status}: {val}"));
+            }
+
+            let parts = val["candidates"][0]["content"]["parts"]
+                .as_array()
+                .ok_or_else(|| anyhow!("AI Studio response missing parts: {val}"))?;
+            let mut img_bytes: Option<(Vec<u8>, String)> = None;
+            let mut notes = None;
+            for part in parts {
+                if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
+                    notes = Some(txt.to_string());
+                }
+                if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data"))
+                    && let Some(data_str) = inline.get("data").and_then(|d| d.as_str())
+                {
+                    let mime = inline
+                        .get("mimeType")
+                        .or_else(|| inline.get("mime_type"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("image/png")
+                        .to_string();
+                    let decoded = B64
+                        .decode(data_str.trim())
+                        .context("decoding base64 image from AI Studio")?;
+                    img_bytes = Some((decoded, mime));
+                }
+            }
+            let (bytes, mime) = img_bytes
+                .ok_or_else(|| anyhow!("AI Studio response did not contain an output image: {val}"))?;
+            Ok(ImageEditResponse {
+                image_bytes: bytes,
+                mime_type: mime,
+                model_used: model.clone(),
+                notes,
+            })
+        }
+        other => Err(anyhow!(
+            "direct image_edit API currently supports ApiProvider::Gemini (AI Studio Nano Banana), got {other:?}"
+        )),
     }
 }

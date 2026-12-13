@@ -1,0 +1,21 @@
+[package]
+name = "gt-ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gt-core = { workspace = true }
+gt-llm = { workspace = true }
+anyhow = { workspace = true }
+image = { workspace = true }
+libloading = { workspace = true }
+ort = { workspace = true }
+rayon = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+gt-tex = { workspace = true }
+tempfile = { workspace = true }

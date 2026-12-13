@@ -1,0 +1,468 @@
+pub mod formats;
+pub mod manifest;
+pub mod media;
+pub mod postproc;
+pub mod render;
+pub mod review_html;
+
+pub use formats::{
+    DecodedTexture, decode_any_texture, decode_tim, decode_tm2, encode_tim, encode_tm2,
+    ps1_5551_to_rgba, ps2_alpha_to_u8, ps2_csm1_toggle, ps2_unswizzle_8bpp, rgba_to_ps1_5551,
+    u8_to_ps2_alpha,
+};
+pub use manifest::{
+    ExtractOptions, ExtractReport, Outpaint169Manifest, TextureManifestFile, TilesConfig,
+    cluster_textures_to_layouts, compute_silhouette_hash, extract_textures,
+    import_legacy_ete_manifest, reslice_tiles,
+};
+pub use media::{
+    CarvedTexture, ContainerProfile, DiscFileEntry, DiscImageReader, SectorGeometry,
+    carve_textures_from_bytes, compress_and_verify_roundtrip, decompress_by_name, lzss_compress,
+    lzss_decompress, rle_compress, rle_decompress,
+};
+pub use postproc::{
+    ColabAuditItem, ColabAuditReport, DualTrackExportReport, RgbaValidation, audit_colab_hd_pack,
+    bleed_alpha_rgb, export_colab_upload_zip, export_dual_track, propagate_clut_variant,
+    recover_rgba_from_reference, validate_rgba_hygiene,
+};
+pub use render::{ClearMode, TypographySpec, render_typography_tier1};
+pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gt_core::{LayoutReviewStatus, TargetLang, TextureFormat};
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn tim_and_tm2_roundtrip_preserve_dimensions_and_ps2_alpha() {
+        let mut img = RgbaImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let px = if x < 4 {
+                    Rgba([0, 0, 0, 0])
+                } else if y < 8 {
+                    Rgba([220, 180, 40, 255])
+                } else {
+                    Rgba([40, 120, 240, 128])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+
+        // PS1 TIM 8bpp round-trip
+        let tim_bytes = encode_tim(&img, 8).unwrap();
+        let tim_dec = decode_tim(&tim_bytes).unwrap();
+        assert_eq!(tim_dec.len(), 1);
+        assert_eq!(tim_dec[0].image.dimensions(), (16, 16));
+        assert_eq!(tim_dec[0].image.get_pixel(0, 0)[3], 0);
+        assert!(tim_dec[0].image.get_pixel(8, 2)[3] > 200);
+
+        // PS2 TM2 4bpp IDTEX4 round-trip
+        let tm2_4 = encode_tm2(&img, 4).unwrap();
+        let dec4 = decode_tm2(&tm2_4).unwrap();
+        assert_eq!(dec4[0].bpp, 4);
+        assert_eq!(dec4[0].image.dimensions(), (16, 16));
+        assert_eq!(dec4[0].image.get_pixel(0, 0)[3], 0);
+        assert_eq!(dec4[0].image.get_pixel(8, 2)[3], 255);
+
+        // PS2 TM2 8bpp CSM1 + 32bpp PS2 0..128 alpha round-trip
+        let tm2_8 = encode_tm2(&img, 8).unwrap();
+        let dec8 = decode_tm2(&tm2_8).unwrap();
+        assert_eq!(dec8[0].image.dimensions(), (16, 16));
+        assert!(dec8[0].ps2_alpha);
+        assert_eq!(dec8[0].image.get_pixel(0, 0)[3], 0);
+        assert_eq!(dec8[0].image.get_pixel(8, 2)[3], 255);
+
+        let tm2_32 = encode_tm2(&img, 32).unwrap();
+        let dec32 = decode_tm2(&tm2_32).unwrap();
+        assert_eq!(dec32[0].image.get_pixel(8, 12)[3], 128);
+        assert_eq!(ps2_alpha_to_u8(u8_to_ps2_alpha(255)), 255);
+        assert_eq!(ps2_alpha_to_u8(u8_to_ps2_alpha(0)), 0);
+    }
+
+    #[test]
+    fn carver_extracts_embedded_tim2_odd_png_and_aligned_tim_without_losing_alignment() {
+        let mut img = RgbaImage::from_pixel(8, 8, Rgba([200, 50, 50, 255]));
+        img.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
+        let tm2 = encode_tm2(&img, 32).unwrap();
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let tim = encode_tim(&img, 16).unwrap();
+
+        let mut blob = vec![0xAAu8; 32];
+        blob.extend_from_slice(&tm2);
+        // Place PNG at an odd offset so its end is NOT 4-byte aligned, then pad to 4-byte boundary for TIM!
+        blob.push(0x33);
+        blob.extend_from_slice(&png_bytes);
+        while blob.len() % 4 != 0 {
+            blob.push(0x77);
+        }
+        blob.extend_from_slice(&tim);
+
+        let carved = carve_textures_from_bytes(&blob);
+        assert_eq!(carved.len(), 3, "expected TM2 + PNG + aligned TIM after odd PNG");
+        assert_eq!(carved[0].decoded.format, TextureFormat::Tm2);
+        assert_eq!(carved[1].decoded.format, TextureFormat::Png);
+        assert_eq!(carved[2].decoded.format, TextureFormat::Tim);
+    }
+
+    #[test]
+    fn disc_reader_iso9660_bin_cue_mode2_and_udf_extract_embedded_textures() {
+        let dir = tempdir().unwrap();
+        let img = RgbaImage::from_pixel(8, 8, Rgba([240, 200, 50, 255]));
+        let tim = encode_tim(&img, 16).unwrap();
+        let tm2 = encode_tm2(&img, 8).unwrap();
+
+        // 1) Synthetic ISO9660 `.iso` (2048 bytes/sector) with `MENU.TIM` at LBA 20
+        let mut iso = vec![0u8; 25 * 2048];
+        let pvd = 16 * 2048;
+        iso[pvd] = 1;
+        iso[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        iso[pvd + 158..pvd + 162].copy_from_slice(&18u32.to_le_bytes()); // root LBA 18
+        iso[pvd + 166..pvd + 170].copy_from_slice(&2048u32.to_le_bytes()); // root size
+        let root = 18 * 2048;
+        let name = b"MENU.TIM;1";
+        let rec_len = (33 + name.len() + ((33 + name.len()) % 2)) as u8;
+        iso[root] = rec_len;
+        iso[root + 2..root + 6].copy_from_slice(&20u32.to_le_bytes());
+        iso[root + 10..root + 14].copy_from_slice(&(tim.len() as u32).to_le_bytes());
+        iso[root + 25] = 0; // regular file
+        iso[root + 32] = name.len() as u8;
+        iso[root + 33..root + 33 + name.len()].copy_from_slice(name);
+        iso[20 * 2048..20 * 2048 + tim.len()].copy_from_slice(&tim);
+
+        let iso_path = dir.path().join("ps2_iso9660.iso");
+        fs::write(&iso_path, &iso).unwrap();
+        let mut r_iso = DiscImageReader::open(&iso_path).unwrap();
+        assert_eq!(r_iso.geometry, SectorGeometry::ISO_2048);
+        let iso_files = r_iso.list_files().unwrap();
+        assert_eq!(iso_files.len(), 1);
+        assert_eq!(iso_files[0].path, "MENU.TIM");
+        let ext_iso = extract_textures(&iso_path, &dir.path().join("out_iso"), &ExtractOptions::default()).unwrap();
+        assert_eq!(ext_iso.textures.len(), 1);
+        assert_eq!(ext_iso.textures[0].format, TextureFormat::Tim);
+
+        // 2) Synthetic PS1 Mode 2 / 2352 `.bin` + `.cue` wrapping the same ISO9660 sectors at offset +24
+        let mut bin2352 = vec![0u8; 25 * 2352];
+        for s in 0..25 {
+            bin2352[s * 2352 + 24..s * 2352 + 24 + 2048]
+                .copy_from_slice(&iso[s * 2048..(s + 1) * 2048]);
+        }
+        let bin_path = dir.path().join("ps1_disc.bin");
+        let cue_path = dir.path().join("ps1_disc.cue");
+        fs::write(&bin_path, &bin2352).unwrap();
+        fs::write(
+            &cue_path,
+            "FILE \"ps1_disc.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let mut r_cue = DiscImageReader::open(&cue_path).unwrap();
+        assert_eq!(r_cue.geometry, SectorGeometry::MODE2_2352);
+        assert_eq!(r_cue.list_files().unwrap()[0].path, "MENU.TIM");
+
+        // 3) Synthetic Pure ECMA-167 UDF `.iso` (no ISO9660 PVD at sector 16; AVDP at sector 256) with `HUD.TM2`
+        let mut udf = vec![0u8; 270 * 2048];
+        // Sector 256: AVDP (tag 2), VDS at sector 32 (len 4096)
+        let avdp = 256 * 2048;
+        udf[avdp..avdp + 2].copy_from_slice(&2u16.to_le_bytes());
+        udf[avdp + 16..avdp + 20].copy_from_slice(&4096u32.to_le_bytes());
+        udf[avdp + 20..avdp + 24].copy_from_slice(&32u32.to_le_bytes());
+        // Sector 32: Partition Descriptor (tag 5), partition start = sector 260
+        let pd = 32 * 2048;
+        udf[pd..pd + 2].copy_from_slice(&5u16.to_le_bytes());
+        udf[pd + 188..pd + 192].copy_from_slice(&260u32.to_le_bytes());
+        // Sector 33: Logical Volume Descriptor (tag 6), FSD at partition-relative block 0
+        let lvd = 33 * 2048;
+        udf[lvd..lvd + 2].copy_from_slice(&6u16.to_le_bytes());
+        udf[lvd + 252..lvd + 256].copy_from_slice(&0u32.to_le_bytes());
+        // Sector 260 (part+0): File Set Descriptor (tag 256), root ICB at part+1
+        let fsd = 260 * 2048;
+        udf[fsd..fsd + 2].copy_from_slice(&256u16.to_le_bytes());
+        udf[fsd + 404..fsd + 408].copy_from_slice(&1u32.to_le_bytes());
+        // Sector 261 (part+1): Root Dir File Entry (tag 261, file_type=4, short_ad -> dir data at part+2)
+        let root_fe = 261 * 2048;
+        udf[root_fe..root_fe + 2].copy_from_slice(&261u16.to_le_bytes());
+        udf[root_fe + 27] = 4; // dir
+        udf[root_fe + 56..root_fe + 64].copy_from_slice(&64u64.to_le_bytes()); // dir len
+        udf[root_fe + 172..root_fe + 176].copy_from_slice(&8u32.to_le_bytes()); // l_ad
+        udf[root_fe + 176..root_fe + 180].copy_from_slice(&64u32.to_le_bytes()); // short_ad len
+        udf[root_fe + 180..root_fe + 184].copy_from_slice(&2u32.to_le_bytes()); // short_ad loc = part+2
+        // Sector 262 (part+2): FID (tag 257) for `HUD.TM2`, child ICB = part+3
+        let fid = 262 * 2048;
+        udf[fid..fid + 2].copy_from_slice(&257u16.to_le_bytes());
+        udf[fid + 18] = 0; // regular file
+        let udf_name = b"\x08HUD.TM2"; // CS0 compression id 8 + ASCII
+        udf[fid + 19] = udf_name.len() as u8;
+        udf[fid + 24..fid + 28].copy_from_slice(&3u32.to_le_bytes()); // child ICB = part+3
+        udf[fid + 38..fid + 38 + udf_name.len()].copy_from_slice(udf_name);
+        // Sector 263 (part+3): Child File Entry (tag 261, file_type=5, data at part+4)
+        let f_fe = 263 * 2048;
+        udf[f_fe..f_fe + 2].copy_from_slice(&261u16.to_le_bytes());
+        udf[f_fe + 27] = 5; // regular file
+        udf[f_fe + 56..f_fe + 64].copy_from_slice(&(tm2.len() as u64).to_le_bytes());
+        udf[f_fe + 172..f_fe + 176].copy_from_slice(&8u32.to_le_bytes());
+        udf[f_fe + 176..f_fe + 180].copy_from_slice(&(tm2.len() as u32).to_le_bytes());
+        udf[f_fe + 180..f_fe + 184].copy_from_slice(&4u32.to_le_bytes()); // data = part+4 (sector 264)
+        udf[264 * 2048..264 * 2048 + tm2.len()].copy_from_slice(&tm2);
+
+        let udf_path = dir.path().join("ps2_pure_udf.iso");
+        fs::write(&udf_path, &udf).unwrap();
+        let mut r_udf = DiscImageReader::open(&udf_path).unwrap();
+        let udf_files = r_udf.list_files().unwrap();
+        assert_eq!(udf_files.len(), 1);
+        assert_eq!(udf_files[0].path, "HUD.TM2");
+        let ext_udf = extract_textures(&udf_path, &dir.path().join("out_udf"), &ExtractOptions::default()).unwrap();
+        assert_eq!(ext_udf.textures.len(), 1);
+        assert_eq!(ext_udf.textures[0].format, TextureFormat::Tm2);
+    }
+
+    #[test]
+    fn container_profile_dds_and_legacy_ete_import_work() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        // 1) Declarative `game.toml` with LZSS-compressed TIM inside `pack.arc`
+        let img = RgbaImage::from_pixel(8, 8, Rgba([100, 220, 120, 255]));
+        let tim = encode_tim(&img, 8).unwrap();
+        let tim_lzss = compress_and_verify_roundtrip("lzss", &tim).unwrap();
+        let mut arc = vec![0x00u8; 16];
+        arc.extend_from_slice(&tim_lzss);
+        fs::write(src.join("pack.arc"), &arc).unwrap();
+        let prof_path = dir.path().join("game.toml");
+        fs::write(
+            &prof_path,
+            format!(
+                "game_slug = \"jh1\"\n[[entries]]\nname = \"hud_lzss.tim\"\ncontainer_file = \"pack.arc\"\noffset = 16\nsize = {}\ncompression = \"lzss\"\nformat_hint = \"tim\"\n",
+                tim_lzss.len()
+            ),
+        )
+        .unwrap();
+
+        // 2) Uncompressed BGRA8 `.dds` file
+        let mut dds = vec![0u8; 128 + 4 * 4 * 4];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&4u32.to_le_bytes()); // height
+        dds[16..20].copy_from_slice(&4u32.to_le_bytes()); // width
+        dds[80..84].copy_from_slice(&0x41u32.to_le_bytes()); // DDPF_RGB | DDPF_ALPHAPIXELS
+        dds[88..92].copy_from_slice(&32u32.to_le_bytes()); // 32bpp
+        dds[92..96].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // BGRA R mask
+        for px in dds[128..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 20, 230, 255]); // BGRA -> RGBA [230, 20, 10, 255]
+        }
+        fs::write(src.join("icon.dds"), &dds).unwrap();
+
+        let ext = extract_textures(
+            &src,
+            &dir.path().join("out"),
+            &ExtractOptions {
+                game_slug: "jh1".into(),
+                carve_unknown_binaries: false,
+                container_profile: Some(prof_path),
+                tiles_config: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ext.textures.len(), 2);
+        assert!(ext.textures.iter().any(|t| t.format == TextureFormat::Tim));
+        assert!(ext.textures.iter().any(|t| t.format == TextureFormat::Dds));
+
+        // 3) Legacy ETE `manifest.json` import
+        let sample_png = dir.path().join("ete_tex.png");
+        img.save(&sample_png).unwrap();
+        let ete_mf = dir.path().join("ete_manifest.json");
+        fs::write(
+            &ete_mf,
+            serde_json::json!({"textures": [{"path": sample_png.to_string_lossy()}]}).to_string(),
+        )
+        .unwrap();
+        let imported = import_legacy_ete_manifest(&ete_mf).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].width, 8);
+    }
+
+    #[test]
+    fn colab_audit_catches_missing_169_drifted_center_non_rgba_and_alpha_loss() {
+        let dir = tempdir().unwrap();
+        let orig_dir = dir.path().join("orig");
+        fs::create_dir_all(&orig_dir).unwrap();
+
+        // 4:3 opaque CG candidate (256x192 -> 4x = 1024x768, 16:9 target = 1365x768)
+        let cg_orig = RgbaImage::from_pixel(256, 192, Rgba([60, 110, 180, 255]));
+        // Transparent HUD texture (16x16 -> 4x = 64x64)
+        let mut hud_orig = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        for y in 4..12 {
+            for x in 4..12 {
+                hud_orig.put_pixel(x, y, Rgba([240, 220, 100, 255]));
+            }
+        }
+        cg_orig.save(orig_dir.join("bg.png")).unwrap();
+        hud_orig.save(orig_dir.join("hud.png")).unwrap();
+
+        let ext = extract_textures(&orig_dir, &dir.path().join("work"), &ExtractOptions::default()).unwrap();
+        assert_eq!(ext.outpaint_169_count, 1);
+
+        // Passing Colab HD folder (valid 16:9 outpaint matching 4x center + valid 4x RGBA transparent HUD)
+        let good_dir = dir.path().join("colab_good");
+        fs::create_dir_all(&good_dir).unwrap();
+        for t in &ext.textures {
+            if t.is_169_candidate {
+                let mut wide = RgbaImage::from_pixel(1366, 768, Rgba([30, 60, 100, 255]));
+                let center = image::imageops::resize(&cg_orig, 1024, 768, image::imageops::FilterType::Lanczos3);
+                image::imageops::replace(&mut wide, &center, (1366 - 1024) / 2, 0);
+                wide.save(good_dir.join(format!("{}.png", t.id))).unwrap();
+            } else {
+                let mut up = image::imageops::resize(&hud_orig, 64, 64, image::imageops::FilterType::Lanczos3);
+                bleed_alpha_rgb(&mut up, 6);
+                up.save(good_dir.join(format!("{}.png", t.id))).unwrap();
+            }
+        }
+        let ok_rep = audit_colab_hd_pack(&good_dir, &ext.textures).unwrap();
+        assert!(ok_rep.passed, "expected good Colab pack to pass: {:?}", ok_rep.failing_items);
+
+        // Failing Colab HD folder: 16:9 candidate missing expansion (only 1024x768) + HUD saved as opaque RGB8 (alpha lost!)
+        let bad_dir = dir.path().join("colab_bad");
+        fs::create_dir_all(&bad_dir).unwrap();
+        for t in &ext.textures {
+            if t.is_169_candidate {
+                let not_wide = RgbaImage::from_pixel(1024, 768, Rgba([250, 10, 10, 255]));
+                not_wide.save(bad_dir.join(format!("{}.png", t.id))).unwrap();
+            } else {
+                let rgb_only = RgbImage::from_pixel(64, 64, Rgb([240, 220, 100]));
+                rgb_only.save(bad_dir.join(format!("{}.png", t.id))).unwrap();
+            }
+        }
+        let bad_rep = audit_colab_hd_pack(&bad_dir, &ext.textures).unwrap();
+        assert!(!bad_rep.passed);
+        assert_eq!(bad_rep.failing_items.len(), 2);
+    }
+
+    #[test]
+    fn lzss_rle_and_zlib_roundtrip_verified() {
+        let sample = b"JACK HUNTER PS1 TEXTURE HEADER AAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBB TEST 1234567890 JACK HUNTER!";
+        for codec in ["lzss", "rle", "zlib"] {
+            let enc = compress_and_verify_roundtrip(codec, sample).unwrap();
+            let dec = decompress_by_name(codec, &enc).unwrap();
+            assert_eq!(dec.as_slice(), sample, "codec {codec} failed roundtrip");
+        }
+    }
+
+    #[test]
+    fn clut_clustering_tiles_assembly_tier1_render_and_tsv_rounds_work() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        // Create two color variants (same silhouette: transparent bg + white/gold rectangle)
+        let mut v1 = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+        let mut v2 = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+        for y in 8..24 {
+            for x in 10..54 {
+                v1.put_pixel(x, y, Rgba([240, 240, 240, 255]));
+                v2.put_pixel(x, y, Rgba([240, 190, 60, 255]));
+            }
+        }
+        v1.save(src.join("btn_normal.png")).unwrap();
+        v2.save(src.join("btn_hover.png")).unwrap();
+
+        // Create 2x1 tiled screen (`title_r0_c0.png`, `title_r0_c1.png`)
+        let t0 = RgbaImage::from_pixel(32, 32, Rgba([30, 40, 90, 255]));
+        let t1 = RgbaImage::from_pixel(32, 32, Rgba([90, 40, 30, 255]));
+        t0.save(src.join("title_r0_c0.png")).unwrap();
+        t1.save(src.join("title_r0_c1.png")).unwrap();
+
+        let out_dir = dir.path().join("out");
+        let rep = extract_textures(
+            &src,
+            &out_dir,
+            &ExtractOptions {
+                game_slug: "jh1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.textures.len(), 4);
+        assert_eq!(rep.tile_assemblies.len(), 1);
+        assert_eq!(rep.tile_assemblies[0].width, 64);
+        assert_eq!(rep.tile_assemblies[0].height, 32);
+        // 2 color variants collapsed into 1 layout + 1 tiled layout = 2 total layouts!
+        assert_eq!(rep.layouts.len(), 2);
+
+        // Tier 1 pure-Rust render + RGBA hygiene + bleed_alpha_rgb
+        let rendered = render_typography_tier1(
+            &v1,
+            &TypographySpec {
+                text: "START".into(),
+                clear_mode: ClearMode::Transparent,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hyg = validate_rgba_hygiene(&rendered, true, true);
+        assert!(hyg.valid, "hygiene issues: {:?}", hyg.issues);
+        assert!(hyg.transparent_pixels > 0);
+        assert_eq!(hyg.dark_halo_risk_pixels, 0);
+
+        // Conference HTML + TSV round import (per-language isolation EN vs PT-BR)
+        let mut layouts = rep.layouts.clone();
+        let trans_png = out_dir.join("btn_en.png");
+        rendered.save(&trans_png).unwrap();
+        layouts[0].translated_path = Some(trans_png.to_string_lossy().into_owned());
+        layouts[0]
+            .translated_paths
+            .insert(TargetLang::En, trans_png.to_string_lossy().into_owned());
+
+        let html_path = out_dir.join("conferencia_r1.html");
+        let (_, card_cnt) = generate_texture_conference_html(
+            "Jack Hunter 1",
+            "jh1",
+            TargetLang::En,
+            1,
+            &layouts,
+            false,
+            &html_path,
+        )
+        .unwrap();
+        assert_eq!(card_cnt, 2);
+        let html = fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Exportar TSV"));
+        assert!(html.contains("Montada (2 peças)"));
+
+        let tsv_path = out_dir.join("r1.tsv");
+        let tsv = format!(
+            "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\n{}\t{}\trep\t2\taprovado\t\n{}\t{}\trep2\t2\trecusado\tCentralizar título\n",
+            layouts[0].id, layouts[0].key, layouts[1].id, layouts[1].key
+        );
+        fs::write(&tsv_path, tsv).unwrap();
+        let imp = import_review_tsv(&tsv_path, TargetLang::En, &mut layouts).unwrap();
+        assert_eq!(imp.approved_count, 1);
+        assert_eq!(imp.rejected_count, 1);
+        assert_eq!(layouts[0].review_status_for(TargetLang::En), LayoutReviewStatus::Approved);
+        assert_eq!(layouts[1].review_status_for(TargetLang::En), LayoutReviewStatus::Rejected);
+        assert_eq!(
+            layouts[1].previous_feedback_for(TargetLang::En),
+            Some("Centralizar título")
+        );
+
+        // Dual-track export (Trilha A 1x + Trilha B 4x HD)
+        let dual = export_dual_track(
+            &layouts,
+            &rep.textures,
+            TargetLang::En,
+            &out_dir.join("dual"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(dual.layouts_exported, 1);
+        assert_eq!(dual.skipped_unapproved, 1);
+        assert!(!dual.track_a_files.is_empty());
+        assert!(!dual.track_b_files.is_empty());
+    }
+}

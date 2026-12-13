@@ -1,0 +1,24 @@
+[package]
+name = "gt-tex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gt-core = { workspace = true }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true }
+cosmic-text = { workspace = true }
+flate2 = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiny-skia = { workspace = true }
+toml = { workspace = true }
+walkdir = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

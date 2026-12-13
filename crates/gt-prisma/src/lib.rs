@@ -21,10 +21,21 @@ pub struct PackManifest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrismaPipeProbe {
+    pub connected: bool,
+    pub pipe_name: Option<String>,
+    pub has_saves_cap: bool,
+    pub has_backup_pack_cap: bool,
+    pub prisma_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupSyncResult {
     pub skipped_unchanged: bool,
     pub prisma_pipe_detected: bool,
     pub prisma_backup_pack_cap: bool,
+    pub prisma_saves_cap: bool,
+    pub prisma_job_id: Option<u64>,
     pub receipt: BackupReceipt,
 }
 
@@ -40,69 +51,280 @@ pub fn default_prisma_backup_root() -> PathBuf {
     }
 }
 
-/// Detect whether Prisma is currently running and whether its `prisma-link` pipe advertises `backup.pack`.
-/// Wire format matches `maliquem/Prisma/crates/prisma-link/src/frame.rs`: u32 LE length + UTF-8 JSON.
-pub fn probe_prisma_link_pipe() -> (bool, bool) {
+/// Detect whether Prisma is currently running on `\\.\pipe\prisma-link-{SID}` using the EXACT
+/// internally-tagged JSON protocol of `maliquem/Prisma/crates/prisma-link`:
+/// `u32 LE length` + `{"type":"hello","protocol":1,"app_version":"..."}` ->
+/// `{"type":"capabilities","protocol":1,"app_version":"...","caps":[...]}`.
+pub fn probe_prisma_link_pipe() -> PrismaPipeProbe {
+    if pipe_disabled_by_env() {
+        return PrismaPipeProbe {
+            connected: false,
+            pipe_name: None,
+            has_saves_cap: false,
+            has_backup_pack_cap: false,
+            prisma_version: None,
+        };
+    }
     #[cfg(windows)]
     {
-        use std::fs::OpenOptions;
-        use std::io::{Read, Write};
-
-        // Check default pipe names used by Prisma (`\\.\pipe\prisma-link` or per-SID).
-        let candidates = prisma_pipe_candidates();
-        for pipe_name in candidates {
-            let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(&pipe_name) else {
+        for pipe_name in prisma_pipe_candidates() {
+            let Ok(mut pipe) = open_prisma_pipe(&pipe_name) else {
                 continue;
             };
-            let hello = serde_json::json!({
-                "Hello": { "protocol": 1, "app_version": env!("CARGO_PKG_VERSION") }
-            });
-            let Ok(payload) = serde_json::to_vec(&hello) else {
-                return (true, false);
-            };
-            let len = (payload.len() as u32).to_le_bytes();
-            if pipe.write_all(&len).is_err() || pipe.write_all(&payload).is_err() {
-                return (true, false);
-            }
-            let _ = pipe.flush();
-
-            let mut hdr = [0u8; 4];
-            if pipe.read_exact(&mut hdr).is_err() {
-                return (true, false);
-            }
-            let rlen = u32::from_le_bytes(hdr) as usize;
-            if rlen == 0 || rlen > 65_536 {
-                return (true, false);
-            }
-            let mut buf = vec![0u8; rlen];
-            if pipe.read_exact(&mut buf).is_err() {
-                return (true, false);
-            }
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                let has_cap = val
-                    .pointer("/Capabilities/caps")
+            if let Ok(val) = prisma_handshake(&mut pipe) {
+                let caps: Vec<&str> = val
+                    .get("caps")
                     .and_then(|c| c.as_array())
-                    .map(|arr| arr.iter().any(|x| x.as_str() == Some("backup.pack")))
-                    .unwrap_or(false);
-                return (true, has_cap);
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                let ver = val
+                    .get("app_version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                return PrismaPipeProbe {
+                    connected: true,
+                    pipe_name: Some(pipe_name),
+                    has_saves_cap: caps.contains(&"saves"),
+                    has_backup_pack_cap: caps.contains(&"backup.pack"),
+                    prisma_version: ver,
+                };
             }
-            return (true, false);
         }
-        (false, false)
+        PrismaPipeProbe {
+            connected: false,
+            pipe_name: None,
+            has_saves_cap: false,
+            has_backup_pack_cap: false,
+            prisma_version: None,
+        }
     }
     #[cfg(not(windows))]
     {
-        (false, false)
+        PrismaPipeProbe {
+            connected: false,
+            pipe_name: None,
+            has_saves_cap: false,
+            has_backup_pack_cap: false,
+            prisma_version: None,
+        }
     }
 }
 
 #[cfg(windows)]
+fn open_prisma_pipe(pipe_name: &str) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(pipe_name)
+}
+
+#[cfg(windows)]
+fn write_prisma_frame(pipe: &mut File, value: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let payload = serde_json::to_vec(value)?;
+    let len = (payload.len() as u32).to_le_bytes();
+    pipe.write_all(&len)?;
+    pipe.write_all(&payload)?;
+    pipe.flush()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_prisma_frame(pipe: &mut File) -> Result<serde_json::Value> {
+    let mut hdr = [0u8; 4];
+    pipe.read_exact(&mut hdr)?;
+    let rlen = u32::from_le_bytes(hdr) as usize;
+    if rlen == 0 || rlen > 65_536 {
+        anyhow::bail!("invalid prisma-link frame length {rlen}");
+    }
+    let mut buf = vec![0u8; rlen];
+    pipe.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+#[cfg(windows)]
+fn prisma_handshake(pipe: &mut File) -> Result<serde_json::Value> {
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocol": 1,
+        "app_version": format!("gametrans-{}", env!("CARGO_PKG_VERSION"))
+    });
+    write_prisma_frame(pipe, &hello)?;
+    read_prisma_frame(pipe)
+}
+
+/// Resolve current Windows user SID (`S-1-5-21-...`) matching `prisma-link/src/pipe.rs::pipe_name`.
+#[cfg(windows)]
+fn current_windows_sid() -> Option<String> {
+    let out = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // CSV line format: "HOST\user","S-1-5-21-..."
+    for part in text.split(',') {
+        let clean = part.trim().trim_matches('"');
+        if clean.starts_with("S-1-") {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn prisma_pipe_candidates() -> Vec<String> {
-    let mut out = vec![r"\\.\pipe\prisma-link".to_string()];
+    let mut out = Vec::new();
+    if let Some(sid) = current_windows_sid() {
+        out.push(format!(r"\\.\pipe\prisma-link-{sid}"));
+    }
+    out.push(r"\\.\pipe\prisma-link".to_string());
     if let Ok(user) = std::env::var("USERNAME") {
         out.push(format!(r"\\.\pipe\prisma-link-{user}"));
     }
     out
+}
+
+/// Check whether live Prisma pipe calls are explicitly disabled (e.g. automated tests).
+fn pipe_disabled_by_env() -> bool {
+    cfg!(test)
+        || std::env::var("GAMETRANS_DISABLE_PRISMA_PIPE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+}
+
+/// Guard against ever sending ephemeral OS temp directories to the user's live Prisma backup config.
+fn is_ephemeral_temp_dir(path: &Path) -> bool {
+    let tmp = std::env::temp_dir();
+    if path.starts_with(&tmp) {
+        return true;
+    }
+    if let (Ok(cp), Ok(ct)) = (fs::canonicalize(path), fs::canonicalize(&tmp))
+        && cp.starts_with(&ct)
+    {
+        return true;
+    }
+    false
+}
+
+/// Strictly validate a `prisma-link` reply JSON before claiming pipe delivery succeeded.
+pub fn validate_save_job_reply(reply: &serde_json::Value) -> Result<(Option<u64>, String), String> {
+    let rtype = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if rtype != "save_job" {
+        return Err(format!("unexpected prisma-link reply type '{rtype}': {reply}"));
+    }
+    let state = reply
+        .get("state")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing 'state' in save_job reply: {reply}"))?;
+    match state {
+        "done" | "busy" => Ok((reply.get("job").and_then(|v| v.as_u64()), state.to_string())),
+        other => Err(format!("prisma save_job failed/rejected (state='{other}'): {reply}")),
+    }
+}
+
+/// Strictly validate a `backup.pack` reply JSON.
+pub fn validate_backup_pack_reply(reply: &serde_json::Value) -> Result<Option<u64>, String> {
+    let rtype = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match rtype {
+        "done" | "backup_job" => {
+            if reply.get("state").and_then(|v| v.as_str()) == Some("failed") {
+                return Err(format!("prisma backup_job failed: {reply}"));
+            }
+            Ok(reply.get("job").and_then(|v| v.as_u64()))
+        }
+        other => Err(format!("unexpected backup.pack reply type '{other}': {reply}")),
+    }
+}
+
+/// Trigger a live Google Drive upload over `prisma-link` using either `cap::BACKUP_PACK` (future Prisma)
+/// or Prisma's ALREADY-SHIPPED `cap::SAVES` (`Request::SaveBackup` + `Request::SaveStatus` poll)!
+#[cfg(windows)]
+fn upload_via_prisma_pipe(
+    probe: &PrismaPipeProbe,
+    slug: &str,
+    kind_str: &str,
+    target_dir: &Path,
+    final_zip: &Path,
+    digest: &str,
+) -> Option<(Option<u64>, String)> {
+    if pipe_disabled_by_env() || is_ephemeral_temp_dir(target_dir) {
+        return None;
+    }
+    let pipe_name = probe.pipe_name.as_deref()?;
+    let mut pipe = open_prisma_pipe(pipe_name).ok()?;
+    let _caps = prisma_handshake(&mut pipe).ok()?;
+
+    if probe.has_backup_pack_cap {
+        let req = serde_json::json!({
+            "type": "backup_upload_pack",
+            "slug": slug,
+            "kind": kind_str,
+            "pack_path": final_zip.to_string_lossy(),
+            "digest_blake3": digest,
+        });
+        if write_prisma_frame(&mut pipe, &req).is_ok()
+            && let Ok(reply) = read_prisma_frame(&mut pipe)
+            && let Ok(job) = validate_backup_pack_reply(&reply)
+        {
+            return Some((
+                job,
+                format!("Enviado via pipe prisma-link (cap backup.pack) -> Google Drive: {reply}"),
+            ));
+        }
+    }
+
+    if probe.has_saves_cap {
+        // Use Prisma's existing `Request::SaveBackup` (uploads folder to Drive under `Game Saves/Jogos de PC/...`).
+        let req = serde_json::json!({
+            "type": "save_backup",
+            "target": {
+                "kind": "game",
+                "name": format!("GameTranslation - {slug} ({kind_str})"),
+                "paths": [target_dir.to_string_lossy()],
+                "install_dir": "",
+                "steam_appid": 0
+            }
+        });
+        if write_prisma_frame(&mut pipe, &req).is_ok()
+            && let Ok(mut reply) = read_prisma_frame(&mut pipe)
+        {
+            let Ok((job_id, mut st)) = validate_save_job_reply(&reply) else {
+                return None;
+            };
+            // Poll briefly up to 10s so fast uploads confirm immediately without blocking forever.
+            if let Some(jid) = job_id {
+                for _ in 0..20 {
+                    if st != "busy" {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let poll = serde_json::json!({ "type": "save_status", "job": jid });
+                    if write_prisma_frame(&mut pipe, &poll).is_err() {
+                        break;
+                    }
+                    match read_prisma_frame(&mut pipe) {
+                        Ok(next) => {
+                            reply = next;
+                            match validate_save_job_reply(&reply) {
+                                Ok((_, next_st)) => st = next_st,
+                                Err(_) => return None,
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if st == "done" || st == "busy" {
+                return Some((
+                    job_id,
+                    format!(
+                        "Upload disparado no Prisma via prisma-link (cap saves, job={job_id:?}, estado={st}) -> Google Drive."
+                    ),
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Package files deterministically into a `.zip` and deliver to Prisma (safe when DB handles are closed).
@@ -173,7 +395,7 @@ pub fn create_and_deliver_backup_pack(
     }
     let digest = hasher.finalize().to_hex().to_string();
 
-    let (pipe_detected, has_backup_cap) = probe_prisma_link_pipe();
+    let probe = probe_prisma_link_pipe();
 
     if !force
         && let Some(prev) = prev_same_kind
@@ -181,8 +403,10 @@ pub fn create_and_deliver_backup_pack(
     {
         return Ok(BackupSyncResult {
             skipped_unchanged: true,
-            prisma_pipe_detected: pipe_detected,
-            prisma_backup_pack_cap: has_backup_cap,
+            prisma_pipe_detected: probe.connected,
+            prisma_backup_pack_cap: probe.has_backup_pack_cap,
+            prisma_saves_cap: probe.has_saves_cap,
+            prisma_job_id: None,
             receipt: prev,
         });
     }
@@ -217,16 +441,27 @@ pub fn create_and_deliver_backup_pack(
     let meta_path = final_zip.with_extension("meta.json");
     fs::write(&meta_path, serde_json::to_string_pretty(&manifest)?)?;
 
-    let (channel, status, note) = if pipe_detected && has_backup_cap {
+    #[cfg(windows)]
+    let pipe_delivery = if probe.connected && (probe.has_backup_pack_cap || probe.has_saves_cap) {
+        upload_via_prisma_pipe(&probe, slug, kind_str, &target_dir, &final_zip, &digest)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let pipe_delivery: Option<(Option<u64>, String)> = None;
+
+    let (channel, status, prisma_job_id, note) = if let Some((jid, msg)) = pipe_delivery {
         (
             BackupChannel::PrismaPipe,
             "enviado_prisma_pipe".into(),
-            Some("Enviado pelo pipe prisma-link (cap backup.pack) para o Google Drive.".into()),
+            jid,
+            Some(msg),
         )
     } else {
         (
             BackupChannel::PrismaWatchedFolder,
             "gravado_pasta_prisma".into(),
+            None,
             Some(format!(
                 "Pack gravado atomicamente em {} para subida automática no Google Drive pelo Backup do Prisma (modo 'sempre que tiver algo novo').",
                 target_dir.display()
@@ -248,8 +483,10 @@ pub fn create_and_deliver_backup_pack(
 
     Ok(BackupSyncResult {
         skipped_unchanged: false,
-        prisma_pipe_detected: pipe_detected,
-        prisma_backup_pack_cap: has_backup_cap,
+        prisma_pipe_detected: probe.connected,
+        prisma_backup_pack_cap: probe.has_backup_pack_cap,
+        prisma_saves_cap: probe.has_saves_cap,
+        prisma_job_id,
         receipt,
     })
 }
@@ -338,5 +575,21 @@ mod tests {
         .unwrap();
         assert!(r2.skipped_unchanged);
         assert_eq!(r1.receipt.digest_blake3, r2.receipt.digest_blake3);
+    }
+
+    #[test]
+    fn prisma_pipe_reply_validator_rejects_errors_and_accepts_valid_jobs() {
+        assert!(validate_save_job_reply(&serde_json::json!({"type": "error", "reason": "bad"})).is_err());
+        assert!(validate_save_job_reply(&serde_json::json!({"type": "failed", "code": "no_login"})).is_err());
+        assert!(validate_save_job_reply(&serde_json::json!({"type": "save_job", "job": 7, "state": "failed"})).is_err());
+        assert!(validate_save_job_reply(&serde_json::json!({"type": "save_job", "job": 7})).is_err());
+        let ok = validate_save_job_reply(&serde_json::json!({"type": "save_job", "job": 7, "state": "done"})).unwrap();
+        assert_eq!(ok, (Some(7), "done".to_string()));
+
+        assert!(validate_backup_pack_reply(&serde_json::json!({"type": "failed", "code": "invalid"})).is_err());
+        assert_eq!(
+            validate_backup_pack_reply(&serde_json::json!({"type": "backup_job", "job": 9, "state": "busy"})).unwrap(),
+            Some(9)
+        );
     }
 }

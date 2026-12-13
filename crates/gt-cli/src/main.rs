@@ -1,6 +1,7 @@
 mod editorial_html;
 mod mcp;
 mod ops;
+mod tex_ops;
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -147,6 +148,102 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Native pure-Rust texture extraction (ISO, BIN+CUE, TIM, TM2, DDS, carver, CLUT dedup, tiles).
+    TexExtract {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        carve: bool,
+        #[arg(long)]
+        container_profile: Option<PathBuf>,
+        #[arg(long)]
+        tiles_config: Option<PathBuf>,
+        #[arg(long)]
+        legacy_ete_manifest: Option<PathBuf>,
+    },
+    /// Run 2-stage CJK OCR (0-token pre-filter -> PaddleOCR -> Qwen VL / Gemini Vision crops) and ingest to redb.
+    TexOcr {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value_t = true)]
+        stage2_vision: bool,
+        #[arg(long, default_value_t = 0.82)]
+        min_confidence: f32,
+        #[arg(long, default_value_t = 200)]
+        max_stage2: usize,
+        #[arg(long, default_value_t = true)]
+        ingest_scenes: bool,
+    },
+    /// Recreate texture layouts via 3-tier hybrid engine (tier1_rust | tier2_aistudio | tier3_next_job | tier3_submit).
+    TexRecreate {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "tier1_rust")]
+        mode: String,
+        #[arg(long)]
+        layout_key: Option<String>,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        style_hint: Option<String>,
+        #[arg(long)]
+        submitted_png: Option<PathBuf>,
+    },
+    /// Generate standalone dark-theme texture conference HTML (/ocr checkerboard, assembled tiles, TSV export).
+    TexReviewHtml {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = 1)]
+        round: u32,
+        #[arg(long)]
+        only_pending_or_rejected: bool,
+    },
+    /// Import conference TSV: freeze approved layouts, re-queue only rejected ones with feedback.
+    TexImportTsv {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        tsv: PathBuf,
+    },
+    /// Export lightweight Colab upload zip OR run 0-token post-Colab HD/16:9 audit.
+    TexColab {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "export_upload")]
+        action: String,
+        #[arg(long)]
+        hd_path: Option<PathBuf>,
+    },
+    /// Export Dual-Track (/inserir-iso Trilha A 1x native TIM/TM2 + Trilha B 4x HD) and auto-backup via Prisma!
+    TexExport {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        require_approved: bool,
+        #[arg(long, default_value_t = true)]
+        auto_backup: bool,
+    },
+    /// /inserir-iso VWF overflow auto-shortening loop (rewrites ONLY overflowing lines via role.writer).
+    VwfShorten {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = 3)]
+        max_rounds: u32,
+    },
 }
 
 #[tokio::main]
@@ -270,6 +367,109 @@ async fn main() -> Result<()> {
                 _ => BackupKind::Translation,
             };
             ops::op_backup_sync(&project_dir, k, &[], dest_dir.as_deref(), force)?
+        }
+        Cmd::TexExtract {
+            project_dir,
+            source,
+            carve,
+            container_profile,
+            tiles_config,
+            legacy_ete_manifest,
+        } => tex_ops::op_tex_extract(
+            &project_dir,
+            source.as_deref(),
+            carve,
+            container_profile.as_deref(),
+            tiles_config.as_deref(),
+            legacy_ete_manifest.as_deref(),
+        )?,
+        Cmd::TexOcr {
+            project_dir,
+            stage2_vision,
+            min_confidence,
+            max_stage2,
+            ingest_scenes,
+        } => {
+            tex_ops::op_tex_ocr_run(
+                &project_dir,
+                stage2_vision,
+                min_confidence,
+                max_stage2,
+                ingest_scenes,
+            )
+            .await?
+        }
+        Cmd::TexRecreate {
+            project_dir,
+            mode,
+            layout_key,
+            lang,
+            text,
+            style_hint,
+            submitted_png,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            tex_ops::op_tex_recreate(
+                &project_dir,
+                &mode,
+                layout_key.as_deref(),
+                tl,
+                text.as_deref(),
+                None,
+                style_hint.as_deref(),
+                submitted_png.as_deref(),
+            )
+            .await?
+        }
+        Cmd::TexReviewHtml {
+            project_dir,
+            lang,
+            round,
+            only_pending_or_rejected,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            tex_ops::op_tex_review_html(&project_dir, tl, round, only_pending_or_rejected)?
+        }
+        Cmd::TexImportTsv {
+            project_dir,
+            lang,
+            tsv,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            tex_ops::op_tex_review_import_tsv(&project_dir, tl, &tsv)?
+        }
+        Cmd::TexColab {
+            project_dir,
+            action,
+            hd_path,
+        } => tex_ops::op_tex_colab_pack(&project_dir, &action, hd_path.as_deref())?,
+        Cmd::TexExport {
+            project_dir,
+            lang,
+            out_dir,
+            require_approved,
+            auto_backup,
+        } => {
+            let tl = lang.as_deref().and_then(TargetLang::parse);
+            tex_ops::op_tex_export_pack(
+                &project_dir,
+                tl,
+                out_dir.as_deref(),
+                require_approved,
+                auto_backup,
+            )?
+        }
+        Cmd::VwfShorten {
+            project_dir,
+            lang,
+            max_rounds,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            tex_ops::op_vwf_shorten(&project_dir, tl, max_rounds).await?
         }
     };
 
