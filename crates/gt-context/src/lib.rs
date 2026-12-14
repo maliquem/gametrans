@@ -334,5 +334,21 @@ mod tests {
         assert!(!rep_f1.passed);
         let (rep_f2, _) = lint_scene(&multipage, TargetLang::En, &mp_fail, &kg, &BTreeMap::new(), &no_font_cfg);
         assert!(!rep_f2.passed);
+
+        // 5. Katakana boundary guard: ファルシオン (Falchion) != ルシオ (Lucian); ロング・フレイル (Long Flail) != フレイ (Freya)
+        kg.glossary.push(GlossaryEntry {
+            source: "ルシオ".into(),
+            en: "Lucian".into(),
+            pt_br: "Lucian".into(),
+            category: "character".into(),
+            notes: "".into(),
+            aliases: vec![],
+            scope: KnowledgeScope::Series,
+            locked_by_user: true,
+        });
+        assert!(match_glossary("ファルシオン", &kg.glossary).is_empty());
+        assert!(match_glossary("ロング・フレイル", &kg.glossary).is_empty());
+        assert_eq!(match_glossary("ルシオ・レナス", &kg.glossary).len(), 1);
+        assert_eq!(match_glossary("フレイ様", &kg.glossary)[0].en, "Freya");
     }
 }

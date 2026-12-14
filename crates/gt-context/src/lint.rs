@@ -402,9 +402,14 @@ pub fn lint_scene(
             }
         }
 
-        // 5. Anti-AI-slop & forbidden anachronisms (0-token).
+        // 5. Anti-AI-slop & forbidden anachronisms (0-token, whole-word boundary).
         if let Some(ac) = &slop_ac {
             for m in ac.find_iter(target) {
+                let prev_alnum = target[..m.start()].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+                let next_alnum = target[m.end()..].chars().next().is_some_and(|c| c.is_alphanumeric());
+                if prev_alnum || next_alnum {
+                    continue;
+                }
                 let pat = &slop_patterns[m.pattern().as_usize()];
                 let issue = LintIssue {
                     line_id: line.line_id.clone(),

@@ -162,6 +162,27 @@ pub fn compile_surgical_context(
     }
 }
 
+fn is_katakana_word_char(c: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&c) || c == '\u{30FC}'
+}
+
+fn valid_term_boundary(text: &str, start: usize, end: usize, pat: &str) -> bool {
+    if pat.chars().all(is_katakana_word_char) {
+        let prev_kata = text[..start].chars().next_back().is_some_and(is_katakana_word_char);
+        let next_kata = text[end..].chars().next().is_some_and(is_katakana_word_char);
+        if prev_kata || next_kata {
+            return false;
+        }
+    } else if pat.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '\'') {
+        let prev_alnum = text[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        let next_alnum = text[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        if prev_alnum || next_alnum {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn match_glossary(text: &str, glossary: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
     if glossary.is_empty() || text.is_empty() {
         return vec![];
@@ -183,7 +204,7 @@ pub fn match_glossary(text: &str, glossary: &[GlossaryEntry]) -> Vec<GlossaryEnt
     if patterns.is_empty() {
         return vec![];
     }
-    // LeftmostLongest ensures a shorter prefix term (e.g. フレイ=Freya) never false-matches inside a longer term (e.g. フレイア=Frei).
+    // LeftmostLongest + katakana/ASCII boundary guard prevents Falchion (ファルシオン) matching Lucian (ルシオ) or Long Flail (ロング・フレイル) matching Freya (フレイ).
     let Ok(ac) = AhoCorasick::builder()
         .match_kind(aho_corasick::MatchKind::LeftmostLongest)
         .build(&patterns)
@@ -192,7 +213,10 @@ pub fn match_glossary(text: &str, glossary: &[GlossaryEntry]) -> Vec<GlossaryEnt
     };
     let mut hit_indices = BTreeSet::new();
     for m in ac.find_iter(text) {
-        hit_indices.insert(owner[m.pattern().as_usize()]);
+        let pat = &patterns[m.pattern().as_usize()];
+        if valid_term_boundary(text, m.start(), m.end(), pat) {
+            hit_indices.insert(owner[m.pattern().as_usize()]);
+        }
     }
     hit_indices.into_iter().map(|i| glossary[i].clone()).collect()
 }
