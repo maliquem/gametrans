@@ -294,8 +294,8 @@ pub fn classify_layout_auto(
         .unwrap_or(&lower_name);
     let is_sprite_hint = [
         "sprite", "char_", "battle_char", "enemy", "npc_", "chr_", "spr_", "tag_100110",
-        "tag_100120", "tag_100121", "tag_100122", "tag_100100", "tag_0x100110", "tag_0x100120",
-        "tag_0x100100", "/0x100110", "/0x100120", "/0x100100",
+        "tag_100120", "tag_100121", "tag_100122", "tag_0x100110", "tag_0x100120",
+        "/0x100110", "/0x100120",
     ]
     .iter()
     .any(|kw| base_desc.contains(kw));
