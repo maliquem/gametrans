@@ -325,6 +325,22 @@ pub fn lint_scene(
                     });
                     failing_ids.insert(line.line_id.clone());
                 }
+            } else if let Some(max_lines) = line.max_lines {
+                let max_page_lines: usize = split_pages(target)
+                    .into_iter()
+                    .map(|p| p.split('\n').count())
+                    .max()
+                    .unwrap_or(0);
+                if max_page_lines > max_lines as usize {
+                    hard_errors.push(LintIssue {
+                        line_id: line.line_id.clone(),
+                        code: "LINE_COUNT_OVERFLOW".into(),
+                        severity: IssueSeverity::Error,
+                        message: format!("Explicit newlines exceed max_lines ({max_page_lines} > {max_lines} per page)"),
+                        suggestion: None,
+                    });
+                    failing_ids.insert(line.line_id.clone());
+                }
             }
         } else if let Some(max_lines) = line.max_lines {
             let max_page_lines: usize = split_pages(target)

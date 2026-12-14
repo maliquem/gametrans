@@ -322,5 +322,17 @@ mod tests {
         )]);
         let (rep_mp, _) = lint_scene(&multipage, TargetLang::En, &mp_tr, &kg, &BTreeMap::new(), &font_cfg);
         assert!(rep_mp.passed, "expected per-page & LeftmostLongest pass, got: {:?}", rep_mp.hard_errors);
+        let (rep_mp_nf, _) = lint_scene(&multipage, TargetLang::En, &mp_tr, &kg, &BTreeMap::new(), &no_font_cfg);
+        assert!(rep_mp_nf.passed, "expected no-font per-page pass, got: {:?}", rep_mp_nf.hard_errors);
+
+        // One page exceeding max_lines=3 must still fail in both font and no-font modes
+        let mp_fail = BTreeMap::from([(
+            "MP1".into(),
+            "Conversation with Frei.\nL2\nL3\nL4\n{PAGE}\nOk\n{PAGE}\nOk".into(),
+        )]);
+        let (rep_f1, _) = lint_scene(&multipage, TargetLang::En, &mp_fail, &kg, &BTreeMap::new(), &font_cfg);
+        assert!(!rep_f1.passed);
+        let (rep_f2, _) = lint_scene(&multipage, TargetLang::En, &mp_fail, &kg, &BTreeMap::new(), &no_font_cfg);
+        assert!(!rep_f2.passed);
     }
 }
