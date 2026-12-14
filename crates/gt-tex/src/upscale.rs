@@ -309,7 +309,7 @@ pub fn classify_layout_auto(
         && layout.variantes.len() >= 4
         && ![
             "ui", "menu", "frame", "border", "window", "icon", "cursor", "btn", "button",
-            "title", "logo", "portrait", "face",
+            "title", "logo", "portrait", "face", "background", "stage", "bg_",
         ]
         .iter()
         .any(|kw| lower_name.contains(kw));
