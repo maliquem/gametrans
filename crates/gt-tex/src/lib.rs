@@ -904,6 +904,10 @@ mod tests {
 
         // 4) Carved UI texture at hex offset `@0x100120` must NOT be misclassified as a sprite!
         RgbaImage::from_pixel(64, 64, Rgba([20, 40, 80, 0])).save(src.join("ui_panel@0x100120.png")).unwrap();
+        // 5) Folder named `backgrounds/` must NOT false-match `"ground"` in 3D heuristic!
+        let bg_dir = src.join("backgrounds");
+        fs::create_dir_all(&bg_dir).unwrap();
+        RgbaImage::from_pixel(64, 64, Rgba([120, 90, 60, 255])).save(bg_dir.join("room_01.png")).unwrap();
 
         let work = dir.path().join("work");
         let ext = extract_textures(
@@ -941,6 +945,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cls_before.sprites_separated, 0, "@0x100120 carved UI must not match sprite tag heuristic");
+        assert_eq!(cls_before.skipped_3d_layouts, 0, "backgrounds/ folder must not false-match ground 3D heuristic");
 
         // Lock classification via tex_classify override and ensure build_upscale_plan preserves it!
         let mut tov = BTreeMap::new();

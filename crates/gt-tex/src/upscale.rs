@@ -323,13 +323,15 @@ pub fn classify_layout_auto(
     }
 
     // 3D repetitive textures -> Skip NB3, route to Local/Colab upscaler!
+    // Strip "background" first so folder names like `backgrounds/` never false-match `"ground"`.
+    let name_no_bg = lower_name.replace("background", "");
     let is_3d_hint = [
         "wall", "floor", "ground", "terrain", "grass", "rock", "stone", "bark", "dirt", "sand",
         "water", "skybox", "monster", "weapon", "sword", "armor", "particle", "3d_",
         "env_", "tile3d",
     ]
     .iter()
-    .any(|kw| lower_name.contains(kw));
+    .any(|kw| name_no_bg.contains(kw));
     if !has_text && !is_169 && is_3d_hint {
         return (
             TextureTypeId::Skip3d,
