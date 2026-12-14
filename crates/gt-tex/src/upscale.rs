@@ -1084,6 +1084,12 @@ fn pack_grid_1024(
 
 /// Build a 16:9 widescreen outpainting input canvas preserving the exact 4:3 center at `anchor_x`
 /// and softly mirrored edge bands for seamless Nano Banana 3 side-margin extension.
+///
+/// Gameplay-space invariant for pre-rendered scenarios (`T1-Wide`):
+/// Side-margin outpainting is strictly visual framing and MUST respect the character's original
+/// walkable space — exits, entrances, paths, doorways, and dead-ends must never become wider,
+/// larger, or look farther away than in the original `4:3` composition (extend only closed walls,
+/// cliffside/rocks, foliage, pillars, or ambient scenery into the extra wings).
 fn pack_widescreen_169(
     lyt: &TextureLayout,
     src: &RgbaImage,
@@ -1204,12 +1210,13 @@ Strict grid-packing rules:\n\
 
     let lyt = &layouts[chunk[0]];
     match tex_type {
-        // B. T1-Wide — 16:9 Outpainting preserving exact 4:3 center
+        // B. T1-Wide — 16:9 Outpainting preserving exact 4:3 center and playable walkable space
         TextureTypeId::T1Wide169 => format!(
             "Edit/outpaint and upscale the reference game scene for '{game_name}' at: {in_str}\n\
 Task: Faithfully 4x HD remaster the central 4:3 artwork AND seamlessly outpaint ONLY the left and right side margins to produce a complete 16:9 widescreen background.\n\
 Strict rules:\n\
 - CRITICAL: Keep everything inside the original central 4:3 region 100% pixel-aligned in the exact same position, scale, and framing — do NOT shift, zoom, crop, or alter characters, horizon line, or focal elements in the center.\n\
+- GAMEPLAY & WALKABLE SPACE (PRE-RENDERED SCENARIOS): Strictly respect the exact walkable area where the character can move in the original scene. Do NOT make exits, entrances, doorways, paths, or dead-ends wider, larger, or look more distant than the original — outpainted left/right wings must NEVER extend walkable floor/paths or invent fake exits, doors, or corridors (continue ONLY closed non-walkable walls, cliffs, foliage, pillars, or solid boundary scenery).\n\
 - Extend the left and right margins naturally continuing the exact environment, architecture, lighting, brushwork, color grading ({anchors}), and grain of the original art.\n\
 - Zero visible seams at the left/right boundaries, zero black bars, zero invented text or UI.{feedback_block}"
         ),

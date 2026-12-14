@@ -1061,5 +1061,22 @@ mod tests {
             std::path::Path::new("ui.png"),
         );
         assert!(!ui_prompt.contains("CHROMA"), "opaque T2 prompt must not demand chroma extraction");
+
+        let wide_prompt = build_upscale_prompt(
+            "Test",
+            TextureTypeId::T1Wide169,
+            1,
+            1,
+            gt_core::ChromaMode::Opaque,
+            TargetLang::En,
+            &[],
+            &[0],
+            &[lyt_bg],
+            std::path::Path::new("scene_169.png"),
+        );
+        assert!(
+            wide_prompt.contains("walkable area") && wide_prompt.contains("dead-ends"),
+            "16:9 outpainting prompt must enforce original walkable space and exit/dead-end bounds"
+        );
     }
 }

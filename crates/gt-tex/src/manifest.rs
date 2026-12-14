@@ -31,7 +31,9 @@ pub struct TextureManifestFile {
     pub layouts: Vec<TextureLayout>,
 }
 
-/// Companion `manifest_outpaint_169.json` for 4:3 backgrounds/CGs queued for 16:9 Colab outpainting.
+/// Companion `manifest_outpaint_169.json` for 4:3 backgrounds/CGs queued for 16:9 Colab/NB3 outpainting.
+/// Pre-rendered scenario constraint: outpainted side wings must strictly preserve the original walkable space
+/// (exits, entrances, paths, and dead-ends must keep original size/distance; extend only non-walkable boundary scenery).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outpaint169Manifest {
     pub game_slug: String,
