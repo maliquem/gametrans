@@ -98,6 +98,29 @@ pub fn image_has_alpha(img: &RgbaImage) -> bool {
     img.pixels().any(|p| p[3] < 255)
 }
 
+fn parse_tim_cluts_at(data: &[u8], off: usize) -> Result<(usize, Vec<Vec<[u8; 4]>>)> {
+    let bnum = r_u32(data, off).ok_or_else(|| anyhow!("truncated TIM CLUT header"))? as usize;
+    if bnum < 12 || off + bnum > data.len() {
+        bail!("invalid TIM CLUT block size {bnum}");
+    }
+    let cw = r_u16(data, off + 8).unwrap_or(0) as usize;
+    let ch = r_u16(data, off + 10).unwrap_or(0) as usize;
+    if cw == 0 || ch == 0 || cw > 1024 || ch > 256 || 12 + cw * ch * 2 > bnum {
+        bail!("invalid TIM CLUT dims {cw}x{ch}");
+    }
+    let mut cluts = Vec::with_capacity(ch);
+    let mut p = off + 12;
+    for _ in 0..ch {
+        let mut pal = Vec::with_capacity(cw);
+        for _ in 0..cw {
+            pal.push(ps1_5551_to_rgba(r_u16(data, p).unwrap_or(0)));
+            p += 2;
+        }
+        cluts.push(pal);
+    }
+    Ok((bnum, cluts))
+}
+
 /// Extract `(bpp, CLUT rows)` from a `.TIM` buffer if it carries an embedded CLUT block.
 pub fn extract_tim_cluts(data: &[u8]) -> Option<(u8, Vec<Vec<[u8; 4]>>)> {
     if data.len() < 20 || r_u32(data, 0) != Some(0x0000_0010) {
@@ -107,33 +130,14 @@ pub fn extract_tim_cluts(data: &[u8]) -> Option<(u8, Vec<Vec<[u8; 4]>>)> {
     if (flags & !0x0F) != 0 || (flags & 0x08) == 0 {
         return None;
     }
-    let bpp_mode = flags & 0x03;
-    let bpp = match bpp_mode {
+    let bpp = match flags & 0x03 {
         0 => 4u8,
         1 => 8u8,
         2 => 16u8,
         3 => 24u8,
         _ => return None,
     };
-    let bnum = r_u32(data, 8)? as usize;
-    if bnum < 12 || 8 + bnum > data.len() {
-        return None;
-    }
-    let cw = r_u16(data, 16)? as usize;
-    let ch = r_u16(data, 18)? as usize;
-    if cw == 0 || ch == 0 || cw > 1024 || ch > 256 || 12 + cw * ch * 2 > bnum {
-        return None;
-    }
-    let mut cluts = Vec::with_capacity(ch);
-    let mut p = 20usize;
-    for _ in 0..ch {
-        let mut pal = Vec::with_capacity(cw);
-        for _ in 0..cw {
-            pal.push(ps1_5551_to_rgba(r_u16(data, p).unwrap_or(0)));
-            p += 2;
-        }
-        cluts.push(pal);
-    }
+    let (_, cluts) = parse_tim_cluts_at(data, 8).ok()?;
     Some((bpp, cluts))
 }
 
@@ -165,29 +169,15 @@ pub fn decode_tim_with_cluts(
 
     let mut cluts: Vec<Vec<[u8; 4]>> = Vec::new();
     if has_clut {
-        let bnum = r_u32(data, off).ok_or_else(|| anyhow!("truncated TIM CLUT header"))? as usize;
-        if bnum < 12 || off + bnum > data.len() {
-            bail!("invalid TIM CLUT block size {bnum}");
-        }
-        let cw = r_u16(data, off + 8).unwrap_or(0) as usize;
-        let ch = r_u16(data, off + 10).unwrap_or(0) as usize;
-        if cw == 0 || ch == 0 || cw > 1024 || ch > 256 || 12 + cw * ch * 2 > bnum {
-            bail!("invalid TIM CLUT dims {cw}x{ch}");
-        }
-        let mut p = off + 12;
-        for _ in 0..ch {
-            let mut pal = Vec::with_capacity(cw);
-            for _ in 0..cw {
-                let raw = r_u16(data, p).unwrap_or(0);
-                pal.push(ps1_5551_to_rgba(raw));
-                p += 2;
-            }
-            cluts.push(pal);
-        }
+        let (bnum, parsed) = parse_tim_cluts_at(data, off)?;
+        cluts = parsed;
         off += bnum;
     }
 
     let img_bnum = r_u32(data, off).ok_or_else(|| anyhow!("truncated TIM image header"))? as usize;
+    if img_bnum < 12 || off + img_bnum > data.len() {
+        bail!("invalid TIM image block size {img_bnum}");
+    }
     let img_x = r_u16(data, off + 4).unwrap_or(0);
     let img_y = r_u16(data, off + 6).unwrap_or(0);
     let raw_w = r_u16(data, off + 8).unwrap_or(0) as u32;
@@ -196,12 +186,11 @@ pub fn decode_tim_with_cluts(
         bail!("invalid TIM image dims raw_w={raw_w} h={h}");
     }
     let expected_bytes = (raw_w as usize) * (h as usize) * 2;
-    let effective_bnum = img_bnum.max(12 + expected_bytes);
-    if off + 12 + expected_bytes > data.len() {
-        bail!("TIM pixel payload truncated relative to dims ({}x{})", raw_w, h);
+    if 12 + expected_bytes > img_bnum {
+        bail!("TIM pixel payload smaller than dimensions");
     }
     let px_data = &data[off + 12..off + 12 + expected_bytes];
-    let total_len = (off + effective_bnum).min(data.len());
+    let total_len = off + img_bnum;
 
     let (width, bpp) = match bpp_mode {
         0 => (raw_w * 4, 4u8),

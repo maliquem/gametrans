@@ -1,4 +1,6 @@
-use crate::formats::{DecodedTexture, decode_any_texture, decode_tim, decode_tm2};
+use crate::formats::{
+    DecodedTexture, decode_any_texture, decode_tim_with_cluts, decode_tm2, extract_tim_cluts,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -603,10 +605,13 @@ pub struct CarvedTexture {
 }
 
 /// Scan an arbitrary binary buffer for embedded `TIM2`, `TIM`, `PNG`, or `DDS` textures.
+/// Also shares previously seen CLUT palettes (same bpp) inside the container with CLUT-less sibling TIMs.
 pub fn carve_textures_from_bytes(data: &[u8]) -> Vec<CarvedTexture> {
     let mut results = Vec::new();
     let mut off = 0usize;
     let png_sig: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let mut container_cluts: std::collections::BTreeMap<u8, Vec<Vec<[u8; 4]>>> =
+        std::collections::BTreeMap::new();
 
     while off + 16 <= data.len() {
         let b0 = data[off];
@@ -669,18 +674,31 @@ pub fn carve_textures_from_bytes(data: &[u8]) -> Vec<CarvedTexture> {
             && slice[0..4] == [0x10, 0x00, 0x00, 0x00]
             && slice[5..8] == [0x00, 0x00, 0x00]
             && (slice[4] & !0x0F) == 0
-            && let Ok(list) = decode_tim(slice)
         {
-            let advance = list.first().map(|d| d.byte_len).unwrap_or(20).max(20);
-            for d in list {
-                results.push(CarvedTexture {
-                    offset: off as u64,
-                    byte_len: advance,
-                    decoded: d,
-                });
+            if let Some((bpp, cluts)) = extract_tim_cluts(slice)
+                && !cluts.is_empty()
+            {
+                container_cluts.entry(bpp).or_insert(cluts);
             }
-            off += advance;
-            continue;
+            let bpp_hint = match slice[4] & 0x03 {
+                0 => 4u8,
+                1 => 8u8,
+                2 => 16u8,
+                _ => 24u8,
+            };
+            let fb = container_cluts.get(&bpp_hint).map(Vec::as_slice);
+            if let Ok(list) = decode_tim_with_cluts(slice, fb) {
+                let advance = list.first().map(|d| d.byte_len).unwrap_or(20).max(20);
+                for d in list {
+                    results.push(CarvedTexture {
+                        offset: off as u64,
+                        byte_len: advance,
+                        decoded: d,
+                    });
+                }
+                off += advance;
+                continue;
+            }
         }
         off += 1;
     }

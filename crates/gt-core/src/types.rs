@@ -523,8 +523,8 @@ pub enum TextureTypeId {
     T6LogoWord,
     T7ProseCalligraphy,
     T8BitmapFont,
-    Sprite,
     Skip3d,
+    Sprite,
 }
 
 impl TextureTypeId {
@@ -539,8 +539,8 @@ impl TextureTypeId {
             Self::T6LogoWord => "T6",
             Self::T7ProseCalligraphy => "T7",
             Self::T8BitmapFont => "T8",
-            Self::Sprite => "Sprite",
             Self::Skip3d => "3D",
+            Self::Sprite => "Sprite",
         }
     }
 
@@ -557,8 +557,8 @@ impl TextureTypeId {
             "t6" | "t6_logo_word" | "logo" => Some(Self::T6LogoWord),
             "t7" | "t7_prose_calligraphy" | "prose" | "credits" => Some(Self::T7ProseCalligraphy),
             "t8" | "t8_bitmap_font" | "font" => Some(Self::T8BitmapFont),
-            "sprite" | "sprites" | "skip_sprite" | "char_sprite" => Some(Self::Sprite),
             "3d" | "skip3d" | "skip_3d" => Some(Self::Skip3d),
+            "sprite" | "sprites" | "skip_sprite" | "char_sprite" => Some(Self::Sprite),
             _ => None,
         }
     }
@@ -572,8 +572,8 @@ impl TextureTypeId {
             Self::T5DenseHud | Self::T7ProseCalligraphy | Self::T8BitmapFont => {
                 UpscaleEngine::TrueType
             }
-            Self::Sprite => UpscaleEngine::SkipSprite,
             Self::Skip3d => UpscaleEngine::Skip3d,
+            Self::Sprite => UpscaleEngine::SkipSprite,
         }
     }
 }
@@ -585,8 +585,8 @@ pub enum UpscaleEngine {
     Nb3,
     Nb3Translated,
     TrueType,
-    SkipSprite,
     Skip3d,
+    SkipSprite,
 }
 
 impl UpscaleEngine {
@@ -595,8 +595,8 @@ impl UpscaleEngine {
             Self::Nb3 => "nb3",
             Self::Nb3Translated => "nb3_translated",
             Self::TrueType => "truetype",
-            Self::SkipSprite => "skip_sprite",
             Self::Skip3d => "skip_3d",
+            Self::SkipSprite => "skip_sprite",
         }
     }
 
@@ -605,8 +605,8 @@ impl UpscaleEngine {
             "nb3" => Some(Self::Nb3),
             "nb3_translated" | "hybrid" => Some(Self::Nb3Translated),
             "truetype" | "tier1_rust" | "rust" => Some(Self::TrueType),
-            "skip_sprite" | "sprite" | "sprites" => Some(Self::SkipSprite),
             "skip_3d" | "skip3d" | "colab" | "local" => Some(Self::Skip3d),
+            "skip_sprite" | "sprite" | "sprites" => Some(Self::SkipSprite),
             _ => None,
         }
     }
@@ -817,6 +817,10 @@ pub struct TextureLayout {
     pub font_used: String,
     #[serde(default)]
     pub tile_assembly: Option<TileAssemblySpec>,
+    #[serde(default)]
+    pub extra_tile_assemblies: Vec<TileAssemblySpec>,
+    #[serde(default)]
+    pub classification_locked: bool,
     #[serde(default)]
     pub source_text: String,
     #[serde(default)]

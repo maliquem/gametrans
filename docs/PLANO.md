@@ -1,7 +1,7 @@
 # Plano — gametrans (c:\src\GameTranslation)
 
-Serve: binário único puro Rust (`gametrans.exe`, 12,74 MB release) com servidor MCP (31 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`: dedup + atlas `1024×1024` + ondas `run_workflow` + despill/ATST + UV IoU), exportação `/inserir-iso` e backup automático no Google Drive via Prisma.
-Estado: Fases 0, 1, 2, 3, 4 e integração `/upscale-nanobanana` concluídas e validadas (22/22 testes verdes em 14 suítes, 0 warnings, `gametrans.exe` release 12,74 MB, UI HTML validada visualmente, Watcher aplicado, MCP + skills `/traducao`, `/ocr`, `/inserir-iso` e `/upscale-nanobanana` integradas).
+Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (32 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM/sub-retângulos), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`: dedup + atlas `1024×1024` + ondas `run_workflow` + despill/ATST + UV IoU), exportação `/inserir-iso` e backup automático no Google Drive via Prisma.
+Estado: Fases 0, 1, 2, 3, 4 e integração `/upscale-nanobanana` + montagem multi-partes/VRAM e separação de sprites (`Sprite`/`SkipSprite`) concluídas e validadas (`cargo test --workspace` verde em 14 suítes).
 Próximo passo: validar num jogo real da usuária (ex.: PS1 *Jack Hunter* ou título CJK atual) e, opcionalmente, adicionar `cap::BACKUP_PACK` dedicado em `maliquem/Prisma` caso queira pasta separada de `Game Saves/Jogos de PC/`.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
@@ -27,7 +27,7 @@ Próximo passo: validar num jogo real da usuária (ex.: PS1 *Jack Hunter* ou tí
 | `crates/gt-prisma` | Zip determinístico + BLAKE3 dedup, cliente Named Pipe `prisma-link-{SID}` (`cap::BACKUP_PACK` + `cap::SAVES` live Drive upload) e fallback atômico na pasta monitorada do Prisma. |
 | `crates/gt-tex` | Decodificadores/codificadores `TIM`/`TM2`/`DDS`/PC, ISO9660/UDF + BIN+CUE Mode 2, `LZSS`/`RLE`/`Zlib`, carver, dedup CLUT (maior contraste), tiles, `cosmic-text`+`tiny-skia`, módulo `/upscale-nanobanana` (`T1..T8`, chroma zero-conflito, atlas `1024×1024`, ondas `run_workflow`, despill/ATST `<20`, `UV IoU`+`uv_diff.png`, propagação CLUT YCbCr/afim), conferência HTML/TSV, auditoria Colab HD e exportação Dual-Track 1×(4:3)/4×(16:9). |
 | `crates/gt-ocr` | Pré-filtro 0-token (bordas/componentes), runtime dinâmico `onnxruntime.dll` (`libloading`) + CTC/rotação vertical CJK, escalonamento cirúrgico Estágio 2 (Qwen VL / Gemini Vision) e ingestão em `project.redb`. |
-| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (31 ferramentas) + `templates/revisao_editorial.html` + `templates/conferencia.html`. |
+| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (32 ferramentas) + `templates/revisao_editorial.html` + `templates/conferencia.html`. |
 
 ## 3. Fases e Estado
 
@@ -37,10 +37,10 @@ Próximo passo: validar num jogo real da usuária (ex.: PS1 *Jack Hunter* ou tí
 - **Fase 3 — Recriação Híbrida + Conferência + Colab + Backup [pronta]:** `tex_recreate` (Tier 1/2/3), `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack` (upload leve + auditoria pós-Colab 0-token), skills `/ocr` e `/traducao` integradas.
 - **Fase 4 — Prisma `prisma-link` Live + `/inserir-iso` Dual-Track & VWF [pronta]:** `gt-prisma` conectado ao pipe exato `\\.\pipe\prisma-link-{SID}` (usando `cap::SAVES` ao vivo hoje + `cap::BACKUP_PACK` futuro), `tex_export_pack` (Trilha A 1× fatiada/`TIM`/`TM2` + Trilha B 4× HD + backup automático Prisma), `vwf_shorten_overflows` e skill `/inserir-iso` integrada.
 
-## 4. Contrato MCP (31 ferramentas)
+## 4. Contrato MCP (32 ferramentas)
 
 - Projeto/Config (7): `series_init`, `project_init`, `project_scan`, `project_sample`, `project_status`, `cost_estimate`, `providers_config`.
 - Conhecimento/Contexto (5): `bible_sync`, `glossary_upsert`, `glossary_promote_to_series`, `gold_samples_manage`, `scene_context_pack`.
 - Tradução/Qualidade (5): `scene_next`, `scene_submit_step`, `text_lint`, `vitality_report`, `batch_run`.
-- Texturas/OCR/Upscale NB3/Colab (9): `tex_extract`, `tex_ocr_run`, `tex_recreate`, `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
+- Texturas/OCR/Upscale NB3/Colab (10): `tex_extract`, `tex_classify`, `tex_ocr_run`, `tex_recreate`, `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
 - Revisão/Export/Inserir-ISO/Backup (5): `review_editorial_html`, `export_translation_pack`, `tex_export_pack`, `vwf_shorten_overflows`, `backup_sync`.

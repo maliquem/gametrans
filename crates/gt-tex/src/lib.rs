@@ -859,4 +859,130 @@ mod tests {
         assert_eq!(inc_plan.sprites_layouts, 0);
         assert_eq!(inc_plan.nb3_layouts, 3);
     }
+
+    #[test]
+    fn horizontal_vram_named_strips_multi_group_subrects_and_locked_classification_work() {
+        use gt_core::{LayoutReviewStatus, TargetLang, TextureTypeId, UpscaleEngine};
+        use std::collections::BTreeMap;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let hz_dir = src.join("stage_hz");
+        let menu_dir = src.join("menu");
+        let battle_dir = src.join("battle");
+        fs::create_dir_all(&hz_dir).unwrap();
+        fs::create_dir_all(&menu_dir).unwrap();
+        fs::create_dir_all(&battle_dir).unwrap();
+
+        // 1) Horizontal contiguous VRAM 8bpp pair (width=16 -> stride = 8 VRAM words: x=0 and x=8 at y=0)
+        let mut pal = vec![0u16; 256];
+        pal[1] = 0x7C00; // bright blue ABGR1555
+        fs::write(hz_dir.join("00_left.tim"), make_raw_tim_8bpp(0, 0, 16, 16, 1, Some(&pal))).unwrap();
+        fs::write(hz_dir.join("01_right.tim"), make_raw_tim_8bpp(8, 0, 16, 16, 1, None)).unwrap();
+
+        // 2) Named strips with colliding filenames in different subdirs (`menu/bg_top/bot`, `battle/bg_L/R`)
+        RgbaImage::from_pixel(16, 8, Rgba([200, 40, 40, 255])).save(menu_dir.join("bg_top.png")).unwrap();
+        RgbaImage::from_pixel(16, 8, Rgba([220, 60, 60, 255])).save(menu_dir.join("bg_bot.png")).unwrap();
+        RgbaImage::from_pixel(8, 16, Rgba([40, 200, 40, 255])).save(battle_dir.join("bg_L.png")).unwrap();
+        RgbaImage::from_pixel(8, 16, Rgba([60, 220, 60, 255])).save(battle_dir.join("bg_R.png")).unwrap();
+
+        // 3) Multiple `[[groups]]` slicing different subrects of the SAME sheet
+        let mut sheet = RgbaImage::from_pixel(32, 32, Rgba([10, 10, 10, 255]));
+        for y in 0..16 {
+            for x in 0..16 {
+                sheet.put_pixel(x, y, Rgba([240, 200, 50, 255]));
+                sheet.put_pixel(x + 16, y + 16, Rgba([50, 200, 240, 255]));
+            }
+        }
+        sheet.save(src.join("shared_sheet.png")).unwrap();
+        let tiles_toml = dir.path().join("tiles_multi.toml");
+        fs::write(
+            &tiles_toml,
+            "[[groups]]\ngroup_id = \"grp_a\"\nwidth = 16\nheight = 16\n[[groups.slices]]\npattern = \"shared_sheet.png\"\nsrc_x = 0\nsrc_y = 0\nsrc_w = 16\nsrc_h = 16\nx = 0\ny = 0\n[[groups.slices]]\npattern = \"shared_sheet.png\"\nsrc_x = 0\nsrc_y = 0\nsrc_w = 16\nsrc_h = 16\nx = 0\ny = 0\n[[groups]]\ngroup_id = \"grp_b\"\nwidth = 16\nheight = 16\n[[groups.slices]]\npattern = \"shared_sheet.png\"\nsrc_x = 16\nsrc_y = 16\nsrc_w = 16\nsrc_h = 16\nx = 0\ny = 0\n[[groups.slices]]\npattern = \"shared_sheet.png\"\nsrc_x = 16\nsrc_y = 16\nsrc_w = 16\nsrc_h = 16\nx = 0\ny = 0\n",
+        )
+        .unwrap();
+
+        // 4) Carved UI texture at hex offset `@0x100120` must NOT be misclassified as a sprite!
+        RgbaImage::from_pixel(64, 64, Rgba([20, 40, 80, 0])).save(src.join("ui_panel@0x100120.png")).unwrap();
+
+        let work = dir.path().join("work");
+        let ext = extract_textures(
+            &src,
+            &work,
+            &ExtractOptions {
+                game_slug: "test".into(),
+                tiles_config: Some(tiles_toml),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Expect: 1 horizontal VRAM (32x16), 2 separate folder named strips (16x16 & 16x16), and BOTH grp_a + grp_b!
+        assert_eq!(ext.tile_assemblies.len(), 5);
+        assert!(ext.tile_assemblies.iter().any(|a| a.group_id.contains("stage_hz") && a.width == 32 && a.height == 16));
+        assert!(ext.tile_assemblies.iter().any(|a| a.group_id.contains("menu_v_bg") && a.width == 16 && a.height == 16));
+        assert!(ext.tile_assemblies.iter().any(|a| a.group_id.contains("battle_h_bg") && a.width == 16 && a.height == 16));
+        assert!(ext.layouts.iter().any(|l| l.tile_assembly.as_ref().map(|t| t.group_id == "grp_a").unwrap_or(false)));
+        assert!(ext.layouts.iter().any(|l| l.tile_assembly.as_ref().map(|t| t.group_id == "grp_b").unwrap_or(false)));
+
+        let mut layouts = ext.layouts.clone();
+        let ui_key = layouts
+            .iter()
+            .find(|l| l.description.contains("ui_panel@0x100120"))
+            .unwrap()
+            .key
+            .clone();
+        let cls_before = classify_and_separate_textures(
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &work.join("cls1"),
+        )
+        .unwrap();
+        assert_eq!(cls_before.sprites_separated, 0, "@0x100120 carved UI must not match sprite tag heuristic");
+
+        // Lock classification via tex_classify override and ensure build_upscale_plan preserves it!
+        let mut tov = BTreeMap::new();
+        tov.insert(ui_key.clone(), TextureTypeId::T2UiFrame);
+        let mut eov = BTreeMap::new();
+        eov.insert(ui_key.clone(), UpscaleEngine::SkipSprite);
+        classify_and_separate_textures(&ext.textures, &mut layouts, &tov, &eov, &work.join("cls2")).unwrap();
+        assert_eq!(layouts.iter().find(|l| l.key == ui_key).unwrap().upscale_engine, UpscaleEngine::SkipSprite);
+
+        build_upscale_plan(
+            "Test",
+            "test",
+            &[],
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &work.join("up"),
+            &UpscalePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            layouts.iter().find(|l| l.key == ui_key).unwrap().upscale_engine,
+            UpscaleEngine::SkipSprite,
+            "locked tex_classify override must persist through build_upscale_plan"
+        );
+
+        // Dual-track export over both sub-rect groups on `shared_sheet.png` merges both rectangles cleanly!
+        for l in &mut layouts {
+            if let Some(ref ts) = l.tile_assembly
+                && (ts.group_id == "grp_a" || ts.group_id == "grp_b")
+            {
+                let outp = work.join(format!("{}.png", ts.group_id));
+                let fill = if ts.group_id == "grp_a" { Rgba([255, 0, 0, 255]) } else { Rgba([0, 255, 0, 255]) };
+                RgbaImage::from_pixel(16, 16, fill).save(&outp).unwrap();
+                l.translated_paths.insert(TargetLang::En, outp.to_string_lossy().into_owned());
+                l.review_status_by_lang.insert(TargetLang::En, LayoutReviewStatus::Approved);
+            }
+        }
+        let dual = export_dual_track(&layouts, &ext.textures, TargetLang::En, &work.join("dual"), true).unwrap();
+        assert_eq!(dual.layouts_exported, 2);
+        let sheet_out = image::open(dual.track_a_files.iter().find(|p| p.contains("shared_sheet")).unwrap()).unwrap().to_rgba8();
+        assert_eq!(*sheet_out.get_pixel(4, 4), Rgba([255, 0, 0, 255]));
+        assert_eq!(*sheet_out.get_pixel(20, 20), Rgba([0, 255, 0, 255]));
+    }
 }

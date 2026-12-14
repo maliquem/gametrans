@@ -122,7 +122,7 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     assert_eq!(init_r["result"]["serverInfo"]["name"], "gametrans");
 
     let list_r = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 31);
+    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 32);
 
     let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
         let r = rpc_fn(json!({
@@ -661,6 +661,11 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     let ext = call_tool(&mut rpc, 1, "tex_extract", json!({ "project_dir": pdir }));
     assert_eq!(ext["textures_extracted"], 7);
     assert_eq!(ext["unique_layouts"], 6); // cursor_0 + cursor_0_blue_clut collapsed!
+
+    // Classify into separated category folders (01..05) before planning upscale!
+    let cls = call_tool(&mut rpc, 101, "tex_classify", json!({ "project_dir": pdir }));
+    assert_eq!(cls["total_layouts"], 6);
+    assert!(std::path::Path::new(cls["folders"]["05_sprites_separados"].as_str().unwrap()).exists());
 
     // 1. Pilot sample (Step 1): only 1 per type (1x T3 + 1x T1-Wide)
     let pilot = call_tool(

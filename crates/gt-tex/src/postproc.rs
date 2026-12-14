@@ -435,22 +435,65 @@ pub fn export_dual_track(
             .to_rgba8();
         bleed_alpha_rgb(&mut trans_img, 6);
 
-        // If layout was assembled from split-screen tiles, re-slice back into individual tiles!
+        // If layout was assembled from multi-part/VRAM tiles, re-slice primary AND any extra CLUT assemblies!
         if let Some(ref ts) = lyt.tile_assembly {
-            let slices_1x = reslice_tiles(&trans_img, ts, 1)?;
-            let slices_4x = reslice_tiles(&trans_img, ts, 4)?;
-            for (tid, img1x) in slices_1x {
-                let p_png = track_a.join(format!("{tid}.png"));
-                img1x.save(&p_png)?;
-                a_files.push(p_png.to_string_lossy().into_owned());
-                if let Some(trec) = tex_by_id.get(tid.as_str()) {
-                    write_console_native(&img1x, trec, &track_a, &mut a_files)?;
-                }
+            let orig_rep = image::open(&ts.assembled_orig_path)
+                .map(|im| im.to_rgba8())
+                .ok();
+            let mut all_specs = Vec::with_capacity(1 + lyt.extra_tile_assemblies.len());
+            all_specs.push(ts);
+            for extra in &lyt.extra_tile_assemblies {
+                all_specs.push(extra);
             }
-            for (tid, img4x) in slices_4x {
-                let p_hd = track_b.join(format!("{tid}_4x.png"));
-                img4x.save(&p_hd)?;
-                b_files.push(p_hd.to_string_lossy().into_owned());
+
+            let is_subrect_mode = |s: &gt_core::TileAssemblySpec| -> bool {
+                s.slices
+                    .iter()
+                    .any(|sl| sl.src_w > 0 || sl.src_h > 0 || sl.flip_x || sl.flip_y)
+            };
+
+            for (spec_idx, spec) in all_specs.into_iter().enumerate() {
+                let spec_trans_img = if spec_idx == 0 {
+                    trans_img.clone()
+                } else if let (Some(rep_orig), Ok(var_orig)) =
+                    (&orig_rep, image::open(&spec.assembled_orig_path))
+                {
+                    propagate_clut_variant(rep_orig, &var_orig.to_rgba8(), &trans_img)
+                } else {
+                    trans_img.clone()
+                };
+
+                let slices_1x = reslice_tiles(&spec_trans_img, spec, 1)?;
+                let slices_4x = reslice_tiles(&spec_trans_img, spec, 4)?;
+                let subrects = is_subrect_mode(spec);
+
+                for (tid, img1x) in slices_1x {
+                    let p_png = track_a.join(format!("{tid}.png"));
+                    let final_1x = if subrects && p_png.exists() {
+                        merge_subrects_onto_existing(&p_png, &img1x, &spec.slices, &tid, 1)?
+                    } else {
+                        img1x
+                    };
+                    final_1x.save(&p_png)?;
+                    if !a_files.iter().any(|x| x == &p_png.to_string_lossy()) {
+                        a_files.push(p_png.to_string_lossy().into_owned());
+                    }
+                    if let Some(trec) = tex_by_id.get(tid.as_str()) {
+                        write_console_native(&final_1x, trec, &track_a, &mut a_files)?;
+                    }
+                }
+                for (tid, img4x) in slices_4x {
+                    let p_hd = track_b.join(format!("{tid}_4x.png"));
+                    let final_4x = if subrects && p_hd.exists() {
+                        merge_subrects_onto_existing(&p_hd, &img4x, &spec.slices, &tid, 4)?
+                    } else {
+                        img4x
+                    };
+                    final_4x.save(&p_hd)?;
+                    if !b_files.iter().any(|x| x == &p_hd.to_string_lossy()) {
+                        b_files.push(p_hd.to_string_lossy().into_owned());
+                    }
+                }
             }
             exported += 1;
             continue;
@@ -534,6 +577,38 @@ pub fn export_dual_track(
         track_b_files: b_files,
         skipped_unapproved: skipped,
     })
+}
+
+fn merge_subrects_onto_existing(
+    existing_path: &Path,
+    new_sheet: &RgbaImage,
+    slices: &[gt_core::TileSlice],
+    tid: &str,
+    scale: u32,
+) -> Result<RgbaImage> {
+    let mut base = image::open(existing_path)?.to_rgba8();
+    if base.dimensions() != new_sheet.dimensions() {
+        return Ok(new_sheet.clone());
+    }
+    for sl in slices {
+        if sl.texture_id == tid && sl.src_w > 0 && sl.src_h > 0 {
+            let crop = imageops::crop_imm(
+                new_sheet,
+                sl.src_x * scale,
+                sl.src_y * scale,
+                sl.src_w * scale,
+                sl.src_h * scale,
+            )
+            .to_image();
+            imageops::replace(
+                &mut base,
+                &crop,
+                (sl.src_x * scale) as i64,
+                (sl.src_y * scale) as i64,
+            );
+        }
+    }
+    Ok(base)
 }
 
 fn write_console_native(

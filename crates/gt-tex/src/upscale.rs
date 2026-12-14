@@ -287,12 +287,18 @@ pub fn classify_layout_auto(
     }
 
     // Sprites (characters, enemies, NPCs, field sprites, animation sheets) -> separate & skip upscale unless explicitly enabled!
+    // Strip `@0x...` carved container offsets before checking explicit tag names so UI at `@0x100120` never collides.
+    let base_desc = lower_name
+        .split("@0x")
+        .next()
+        .unwrap_or(&lower_name);
     let is_sprite_hint = [
-        "sprite", "char_", "battle_char", "enemy", "npc_", "chr_", "spr_", "0x100110",
-        "0x100120", "0x100121", "0x100122", "0x100100", "tag_100110", "tag_100120",
+        "sprite", "char_", "battle_char", "enemy", "npc_", "chr_", "spr_", "tag_100110",
+        "tag_100120", "tag_100121", "tag_100122", "tag_100100", "tag_0x100110", "tag_0x100120",
+        "tag_0x100100", "/0x100110", "/0x100120", "/0x100100",
     ]
     .iter()
-    .any(|kw| lower_name.contains(kw));
+    .any(|kw| base_desc.contains(kw));
     let looks_like_palette_sprite_sheet = !has_text
         && !is_169
         && layout.tile_assembly.is_none()
@@ -319,7 +325,7 @@ pub fn classify_layout_auto(
     // 3D repetitive textures -> Skip NB3, route to Local/Colab upscaler!
     let is_3d_hint = [
         "wall", "floor", "ground", "terrain", "grass", "rock", "stone", "bark", "dirt", "sand",
-        "water", "skybox", "monster", "enemy", "weapon", "sword", "armor", "particle", "3d_",
+        "water", "skybox", "monster", "weapon", "sword", "armor", "particle", "3d_",
         "env_", "tile3d",
     ]
     .iter()
@@ -586,11 +592,20 @@ pub fn build_upscale_plan(
         let rep_tex = tex_by_id.get(lyt.rep_texture_id.as_str()).copied();
         let (auto_type, auto_engine, auto_reason) = classify_layout_auto(lyt, rep_tex);
 
+        let has_type_ov = opts.type_overrides.contains_key(&lyt.key);
         let tex_type = opts
             .type_overrides
             .get(&lyt.key)
             .copied()
-            .unwrap_or(auto_type);
+            .unwrap_or_else(|| {
+                if lyt.classification_locked {
+                    lyt.texture_type
+                } else {
+                    auto_type
+                }
+            });
+        let has_engine_ov = opts.engine_overrides.contains_key(&lyt.key)
+            || opts.engine_overrides.contains_key(tex_type.as_code());
         let engine = opts
             .engine_overrides
             .get(&lyt.key)
@@ -601,12 +616,17 @@ pub fn build_upscale_plan(
                     UpscaleEngine::Nb3
                 } else if opts.include_sprites && tex_type == TextureTypeId::Sprite {
                     UpscaleEngine::Nb3
+                } else if lyt.classification_locked && !has_type_ov {
+                    lyt.upscale_engine
                 } else if tex_type == auto_type {
                     auto_engine
                 } else {
                     tex_type.default_engine()
                 }
             });
+        if has_type_ov || has_engine_ov {
+            lyt.classification_locked = true;
+        }
 
         let is_wide = tex_type == TextureTypeId::T1Wide169;
         let wide_w = if is_wide {
@@ -1631,10 +1651,10 @@ pub struct ClassifyReport {
 
 fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
     if !src.exists() {
-        return Ok(());
+        anyhow::bail!("missing source texture for classification bucket: {}", src.display());
     }
     if dst.exists() {
-        let _ = fs::remove_file(dst);
+        fs::remove_file(dst)?;
     }
     if fs::hard_link(src, dst).is_err() {
         fs::copy(src, dst)?;
@@ -1663,7 +1683,7 @@ pub fn classify_and_separate_textures(
     ];
     for (_, dir) in &buckets {
         if dir.exists() {
-            let _ = fs::remove_dir_all(dir);
+            fs::remove_dir_all(dir)?;
         }
         fs::create_dir_all(dir)?;
     }
@@ -1682,13 +1702,27 @@ pub fn classify_and_separate_textures(
     for lyt in layouts.iter_mut() {
         let rep_tex = tex_by_id.get(lyt.rep_texture_id.as_str()).copied();
         let (auto_type, auto_engine, reason) = classify_layout_auto(lyt, rep_tex);
-        let tex_type = type_overrides.get(&lyt.key).copied().unwrap_or(auto_type);
+        let has_type_ov = type_overrides.contains_key(&lyt.key);
+        let tex_type = type_overrides
+            .get(&lyt.key)
+            .copied()
+            .unwrap_or_else(|| {
+                if lyt.classification_locked {
+                    lyt.texture_type
+                } else {
+                    auto_type
+                }
+            });
+        let has_engine_ov = engine_overrides.contains_key(&lyt.key)
+            || engine_overrides.contains_key(tex_type.as_code());
         let engine = engine_overrides
             .get(&lyt.key)
             .or_else(|| engine_overrides.get(tex_type.as_code()))
             .copied()
             .unwrap_or_else(|| {
-                if tex_type == auto_type {
+                if lyt.classification_locked && !has_type_ov {
+                    lyt.upscale_engine
+                } else if tex_type == auto_type {
                     auto_engine
                 } else {
                     tex_type.default_engine()
@@ -1697,6 +1731,9 @@ pub fn classify_and_separate_textures(
 
         lyt.texture_type = tex_type;
         lyt.upscale_engine = engine;
+        if has_type_ov || has_engine_ov {
+            lyt.classification_locked = true;
+        }
         *counts_by_type
             .entry(tex_type.as_code().to_string())
             .or_insert(0) += 1;
@@ -1705,17 +1742,14 @@ pub fn classify_and_separate_textures(
             assembled_layouts += 1;
         }
 
-        let bucket_name = match tex_type {
-            TextureTypeId::T1Art | TextureTypeId::T1Wide169 => "01_upscale_art_backgrounds",
-            TextureTypeId::T2UiFrame
-            | TextureTypeId::T3SmallIcon
-            | TextureTypeId::T4UiButtonsText
-            | TextureTypeId::T6LogoWord => "02_upscale_ui_logos",
-            TextureTypeId::T5DenseHud
-            | TextureTypeId::T7ProseCalligraphy
-            | TextureTypeId::T8BitmapFont => "03_truetype_hud_fonts",
-            TextureTypeId::Skip3d => "04_3d_local",
-            TextureTypeId::Sprite => "05_sprites_separados",
+        let bucket_name = match engine {
+            UpscaleEngine::SkipSprite => "05_sprites_separados",
+            UpscaleEngine::Skip3d => "04_3d_local",
+            UpscaleEngine::TrueType => "03_truetype_hud_fonts",
+            UpscaleEngine::Nb3 | UpscaleEngine::Nb3Translated => match tex_type {
+                TextureTypeId::T1Art | TextureTypeId::T1Wide169 => "01_upscale_art_backgrounds",
+                _ => "02_upscale_ui_logos",
+            },
         };
 
         match engine {

@@ -82,6 +82,190 @@ fn read_all<T: DeserializeOwned>(
     Ok(out)
 }
 
+#[derive(serde::Deserialize)]
+struct LegacyTextureRecord {
+    id: String,
+    source_path: String,
+    extracted_png: String,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    bpp: u8,
+    has_alpha: bool,
+    ps2_alpha: bool,
+    clut_index: u16,
+    container_path: Option<String>,
+    container_offset: Option<u64>,
+    container_len: Option<u64>,
+    blake3: String,
+    silhouette_hash: String,
+    layout_key: String,
+    tile_group_id: Option<String>,
+    is_169_candidate: bool,
+    ocr_has_text: Option<bool>,
+    ocr_stage: OcrStage,
+    ocr_confidence: f32,
+    ocr_boxes: Vec<TextBBox>,
+    ocr_full_text: String,
+    scene_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTileSlice {
+    texture_id: String,
+    file_path: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTileAssemblySpec {
+    group_id: String,
+    width: u32,
+    height: u32,
+    assembled_orig_path: String,
+    assembled_trans_path: Option<String>,
+    slices: Vec<LegacyTileSlice>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTextureLayout {
+    id: u32,
+    key: String,
+    description: String,
+    rep_texture_id: String,
+    arquivo_rep: String,
+    variantes: Vec<String>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    ps2_alpha: bool,
+    font_used: String,
+    tile_assembly: Option<LegacyTileAssemblySpec>,
+    source_text: String,
+    translated_en: Option<String>,
+    translated_pt_br: Option<String>,
+    translated_path: Option<String>,
+    translated_paths: BTreeMap<TargetLang, String>,
+    recreation_tier: RecreationTier,
+    review_status: LayoutReviewStatus,
+    review_status_by_lang: BTreeMap<TargetLang, LayoutReviewStatus>,
+    round: u32,
+    round_by_lang: BTreeMap<TargetLang, u32>,
+    previous_feedback: Option<String>,
+    previous_feedback_by_lang: BTreeMap<TargetLang, String>,
+    latest_feedback: Option<String>,
+    propagated_variants: Vec<String>,
+    propagated_variants_by_lang: BTreeMap<TargetLang, Vec<String>>,
+    texture_type: TextureTypeId,
+    upscale_engine: UpscaleEngine,
+    is_169_outpaint: bool,
+    anchor_x: u32,
+    wide_w: u32,
+    uv_qa_by_lang: BTreeMap<TargetLang, UvQaMetrics>,
+}
+
+fn dec_texture_compat(bytes: &[u8]) -> CoreResult<TextureRecord> {
+    if let Ok(rec) = dec::<TextureRecord>(bytes) {
+        return Ok(rec);
+    }
+    let old: LegacyTextureRecord = dec(bytes)?;
+    Ok(TextureRecord {
+        id: old.id,
+        source_path: old.source_path,
+        extracted_png: old.extracted_png,
+        format: old.format,
+        width: old.width,
+        height: old.height,
+        bpp: old.bpp,
+        has_alpha: old.has_alpha,
+        ps2_alpha: old.ps2_alpha,
+        clut_index: old.clut_index,
+        vram_x: None,
+        vram_y: None,
+        container_group: None,
+        container_path: old.container_path,
+        container_offset: old.container_offset,
+        container_len: old.container_len,
+        blake3: old.blake3,
+        silhouette_hash: old.silhouette_hash,
+        layout_key: old.layout_key,
+        tile_group_id: old.tile_group_id,
+        is_169_candidate: old.is_169_candidate,
+        ocr_has_text: old.ocr_has_text,
+        ocr_stage: old.ocr_stage,
+        ocr_confidence: old.ocr_confidence,
+        ocr_boxes: old.ocr_boxes,
+        ocr_full_text: old.ocr_full_text,
+        scene_id: old.scene_id,
+    })
+}
+
+fn dec_layout_compat(bytes: &[u8]) -> CoreResult<TextureLayout> {
+    if let Ok(lyt) = dec::<TextureLayout>(bytes) {
+        return Ok(lyt);
+    }
+    let old: LegacyTextureLayout = dec(bytes)?;
+    Ok(TextureLayout {
+        id: old.id,
+        key: old.key,
+        description: old.description,
+        rep_texture_id: old.rep_texture_id,
+        arquivo_rep: old.arquivo_rep,
+        variantes: old.variantes,
+        width: old.width,
+        height: old.height,
+        has_alpha: old.has_alpha,
+        ps2_alpha: old.ps2_alpha,
+        font_used: old.font_used,
+        tile_assembly: old.tile_assembly.map(|ts| TileAssemblySpec {
+            group_id: ts.group_id,
+            width: ts.width,
+            height: ts.height,
+            assembled_orig_path: ts.assembled_orig_path,
+            assembled_trans_path: ts.assembled_trans_path,
+            slices: ts
+                .slices
+                .into_iter()
+                .map(|s| TileSlice {
+                    texture_id: s.texture_id,
+                    file_path: s.file_path,
+                    x: s.x,
+                    y: s.y,
+                    w: s.w,
+                    h: s.h,
+                    ..Default::default()
+                })
+                .collect(),
+        }),
+        extra_tile_assemblies: Vec::new(),
+        classification_locked: false,
+        source_text: old.source_text,
+        translated_en: old.translated_en,
+        translated_pt_br: old.translated_pt_br,
+        translated_path: old.translated_path,
+        translated_paths: old.translated_paths,
+        recreation_tier: old.recreation_tier,
+        review_status: old.review_status,
+        review_status_by_lang: old.review_status_by_lang,
+        round: old.round,
+        round_by_lang: old.round_by_lang,
+        previous_feedback: old.previous_feedback,
+        previous_feedback_by_lang: old.previous_feedback_by_lang,
+        latest_feedback: old.latest_feedback,
+        propagated_variants: old.propagated_variants,
+        propagated_variants_by_lang: old.propagated_variants_by_lang,
+        texture_type: old.texture_type,
+        upscale_engine: old.upscale_engine,
+        is_169_outpaint: old.is_169_outpaint,
+        anchor_x: old.anchor_x,
+        wide_w: old.wide_w,
+        uv_qa_by_lang: old.uv_qa_by_lang,
+    })
+}
+
 /// Shared franchise/universe knowledge store (`series.redb`).
 pub struct SeriesDb {
     path: PathBuf,
@@ -930,13 +1114,24 @@ impl ProjectDb {
     }
 
     pub fn list_textures(&self) -> CoreResult<Vec<TextureRecord>> {
-        let mut items: Vec<TextureRecord> = read_all(&self.db, T_TEXTURES)?;
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_TEXTURES)?;
+        let mut items = Vec::new();
+        for entry in table.iter()? {
+            let (_, v) = entry?;
+            items.push(dec_texture_compat(v.value())?);
+        }
         items.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(items)
     }
 
     pub fn get_texture(&self, id: &str) -> CoreResult<Option<TextureRecord>> {
-        read_one(&self.db, T_TEXTURES, id)
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_TEXTURES)?;
+        match table.get(id)? {
+            Some(v) => Ok(Some(dec_texture_compat(v.value())?)),
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_layout(&self, layout: &TextureLayout) -> CoreResult<()> {
@@ -964,13 +1159,24 @@ impl ProjectDb {
     }
 
     pub fn list_layouts(&self) -> CoreResult<Vec<TextureLayout>> {
-        let mut items: Vec<TextureLayout> = read_all(&self.db, T_TEX_LAYOUTS)?;
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_TEX_LAYOUTS)?;
+        let mut items = Vec::new();
+        for entry in table.iter()? {
+            let (_, v) = entry?;
+            items.push(dec_layout_compat(v.value())?);
+        }
         items.sort_by_key(|l| l.id);
         Ok(items)
     }
 
     pub fn get_layout(&self, key: &str) -> CoreResult<Option<TextureLayout>> {
-        read_one(&self.db, T_TEX_LAYOUTS, key)
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_TEX_LAYOUTS)?;
+        match table.get(key)? {
+            Some(v) => Ok(Some(dec_layout_compat(v.value())?)),
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_tex_job(&self, job: &TextureJob) -> CoreResult<()> {
