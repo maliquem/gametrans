@@ -994,10 +994,10 @@ mod tests {
         // battle_stages/field_tile_atlases route to Skip3d, credits route to TrueType,
         // and opaque UI plates stay T2UiFrame.
         let mut tex_bg = ext.textures[0].clone();
-        tex_bg.source_path = "backgrounds/field_scenes/slot_3727.png".into();
+        tex_bg.source_path = "backgrounds/field_scenes/castle_window.png".into();
         let mut lyt_bg = layouts[0].clone();
         lyt_bg.key = "lyt_bg".into();
-        lyt_bg.description = "backgrounds/field_scenes/slot_3727.png".into();
+        lyt_bg.description = tex_bg.source_path.clone();
         lyt_bg.has_alpha = true;
         lyt_bg.is_169_outpaint = false;
         lyt_bg.source_text.clear();
@@ -1006,23 +1006,60 @@ mod tests {
         lyt_bg.height = 240;
         assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_bg)).0, TextureTypeId::T1Art);
 
+        // Opaque 256x192 portrait (`is_169_candidate=true`) must stay T1Art (no fake 16:9 wings).
         let mut tex_port = tex_bg.clone();
-        tex_port.source_path = "art/portraits/slot_4808.tim".into();
-        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_port)).0, TextureTypeId::T1Art);
+        tex_port.source_path = "art/portraits/slot_4805.tim".into();
+        tex_port.is_169_candidate = true;
+        let mut lyt_port = lyt_bg.clone();
+        lyt_port.has_alpha = false;
+        lyt_port.is_169_outpaint = true;
+        lyt_port.description = tex_port.source_path.clone();
+        assert_eq!(classify_layout_auto(&lyt_port, Some(&tex_port)).0, TextureTypeId::T1Art);
 
         let mut tex_stage = tex_bg.clone();
         tex_stage.source_path = "stages_3d/battle_stages/slot_1100.tim".into();
-        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_stage)).0, TextureTypeId::Skip3d);
+        let mut lyt_stage = lyt_bg.clone();
+        lyt_stage.description = tex_stage.source_path.clone();
+        assert_eq!(classify_layout_auto(&lyt_stage, Some(&tex_stage)).0, TextureTypeId::Skip3d);
+
+        // Sword icon inside `ui/icons/` must NOT hit generic 3D `sword` filter.
+        let mut tex_sword_ui = tex_bg.clone();
+        tex_sword_ui.source_path = "ui/icons/sword_01.tim".into();
+        let mut lyt_sword_ui = lyt_bg.clone();
+        lyt_sword_ui.description = tex_sword_ui.source_path.clone();
+        lyt_sword_ui.width = 32;
+        lyt_sword_ui.height = 32;
+        assert_eq!(classify_layout_auto(&lyt_sword_ui, Some(&tex_sword_ui)).0, TextureTypeId::T3SmallIcon);
 
         let mut tex_cred = tex_bg.clone();
-        tex_cred.source_path = "ui/credits/slot_3633.tim".into();
-        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_cred)).0, TextureTypeId::T7ProseCalligraphy);
+        tex_cred.source_path = "ui\\credits\\slot_3633.tim".into();
+        let mut lyt_cred = lyt_bg.clone();
+        lyt_cred.description = tex_cred.source_path.clone();
+        assert_eq!(classify_layout_auto(&lyt_cred, Some(&tex_cred)).0, TextureTypeId::T7ProseCalligraphy);
 
+        // Opaque 4:3 UI plate (`is_169_outpaint=true`) must stay T2UiFrame, not T1Wide169,
+        // and its NB3 prompt must not ask for flat chroma extraction when opaque.
         let mut tex_ui_opaque = tex_bg.clone();
-        tex_ui_opaque.source_path = "ui/system_menus/slot_0006.tim".into();
+        tex_ui_opaque.source_path = "ui/interface/start_menu_panel.tim".into();
+        tex_ui_opaque.is_169_candidate = true;
         let mut lyt_ui_opaque = lyt_bg.clone();
         lyt_ui_opaque.has_alpha = false;
-        lyt_ui_opaque.description = "ui/system_menus/slot_0006.tim".into();
+        lyt_ui_opaque.is_169_outpaint = true;
+        lyt_ui_opaque.texture_type = TextureTypeId::T2UiFrame;
+        lyt_ui_opaque.description = tex_ui_opaque.source_path.clone();
         assert_eq!(classify_layout_auto(&lyt_ui_opaque, Some(&tex_ui_opaque)).0, TextureTypeId::T2UiFrame);
+        let ui_prompt = build_upscale_prompt(
+            "Test",
+            TextureTypeId::T2UiFrame,
+            1,
+            1,
+            gt_core::ChromaMode::Opaque,
+            TargetLang::En,
+            &[],
+            &[0],
+            &[lyt_ui_opaque],
+            std::path::Path::new("ui.png"),
+        );
+        assert!(!ui_prompt.contains("CHROMA"), "opaque T2 prompt must not demand chroma extraction");
     }
 }

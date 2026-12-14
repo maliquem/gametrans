@@ -260,7 +260,19 @@ pub fn classify_layout_auto(
         rep_tex
             .map(|t| t.source_path.to_ascii_lowercase())
             .unwrap_or_default()
-    );
+    )
+    .replace('\\', "/");
+
+    let tokens: Vec<&str> = lower_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_tok = |kw: &str| tokens.contains(&kw);
+    let has_seg = |kw: &str| {
+        lower_name
+            .split(['/', ' ', '\t', '\n', ':'])
+            .any(|seg| seg == kw)
+    };
 
     let is_169 = layout.is_169_outpaint || rep_tex.map(|t| t.is_169_candidate).unwrap_or(false);
     let has_text = !layout.source_text.trim().is_empty()
@@ -274,10 +286,9 @@ pub fn classify_layout_auto(
         .count();
 
     // T8: Bitmap font sheets (always TrueType by script so accents & glyph grid stay pixel-aligned)
-    if lower_name.contains("font")
-        || lower_name.contains("fnt")
-        || lower_name.contains("kanji")
-        || lower_name.contains("glyph")
+    if ["font", "fnt", "kanji", "glyph"].iter().any(|kw| has_tok(kw))
+        || lower_name.contains("font_")
+        || lower_name.contains("_font")
     {
         return (
             TextureTypeId::T8BitmapFont,
@@ -286,12 +297,43 @@ pub fn classify_layout_auto(
         );
     }
 
+    // Explicit semantic bucket precedence (`ui/` vs `backgrounds/` / `art/` / `portraits`)
+    // using clean path segments & delimiter tokens so `"art/"` never hits `"start/"` and `"face"` never hits `"interface"`.
+    let folder_ui = has_seg("ui") || has_seg("hud") || has_seg("menus") || has_seg("minimaps");
+    let folder_art_bg =
+        has_seg("backgrounds") || has_seg("art") || has_seg("portraits") || has_seg("cg");
+
+    let token_ui_hint = [
+        "ui", "menu", "menus", "hud", "overlay", "overlays", "frame", "border", "window",
+        "dialog", "button", "buttons", "btn", "cursor", "gauge", "meter", "icon", "icons",
+        "logo", "title", "badge", "emblem", "minimap", "minimaps", "disc_prompt", "location_title",
+    ]
+    .iter()
+    .any(|kw| has_tok(kw) || has_seg(kw))
+        || lower_name.contains("title_logo");
+    let token_art_bg_hint = [
+        "background", "backgrounds", "field_scene", "field_scenes", "field_extra", "field_extras",
+        "field_room", "backdrop", "scenery", "world_map", "world_maps", "worldmap", "map",
+        "portrait", "portraits", "mini_portraits", "face", "cutin", "ending", "ending_cg",
+        "disc_change", "disc_change_cg", "illustration", "artwork", "cg", "event_cg", "event_cgs",
+        "panorama", "sky",
+    ]
+    .iter()
+    .any(|kw| has_tok(kw) || has_seg(kw));
+
+    let (is_ui_hint, is_art_bg_hint) = if folder_ui && !folder_art_bg {
+        (true, false)
+    } else if folder_art_bg && !folder_ui {
+        (false, true)
+    } else {
+        (token_ui_hint, token_art_bg_hint)
+    };
+    let is_portrait_hint =
+        has_tok("portrait") || has_tok("portraits") || has_tok("face") || has_tok("cutin");
+
     // Sprites (characters, enemies, NPCs, field sprites, animation sheets) -> separate & skip upscale unless explicitly enabled!
     // Strip `@0x...` carved container offsets before checking explicit tag names so UI at `@0x100120` never collides.
-    let base_desc = lower_name
-        .split("@0x")
-        .next()
-        .unwrap_or(&lower_name);
+    let base_desc = lower_name.split("@0x").next().unwrap_or(&lower_name);
     let is_sprite_hint = [
         "sprite", "char_", "battle_char", "enemy", "npc_", "chr_", "spr_", "tag_100110",
         "tag_100120", "tag_100121", "tag_100122", "tag_0x100110", "tag_0x100120",
@@ -301,18 +343,16 @@ pub fn classify_layout_auto(
     .any(|kw| base_desc.contains(kw));
     let looks_like_palette_sprite_sheet = !has_text
         && !is_169
+        && !is_ui_hint
+        && !is_art_bg_hint
+        && !has_tok("stage")
+        && !has_tok("stages")
         && layout.tile_assembly.is_none()
         && layout.has_alpha
         && rep_tex.map(|t| t.bpp <= 8).unwrap_or(false)
         && layout.width <= 256
         && layout.height <= 256
-        && layout.variantes.len() >= 4
-        && ![
-            "ui", "menu", "frame", "border", "window", "icon", "cursor", "btn", "button",
-            "title", "logo", "portrait", "face", "background", "stage", "bg_",
-        ]
-        .iter()
-        .any(|kw| lower_name.contains(kw));
+        && layout.variantes.len() >= 4;
     if !has_text && !is_169 && (is_sprite_hint || looks_like_palette_sprite_sheet) {
         return (
             TextureTypeId::Sprite,
@@ -323,40 +363,21 @@ pub fn classify_layout_auto(
     }
 
     // 3D repetitive textures & VRAM stage atlases -> Skip NB3, route to Local/Colab upscaler!
-    // Strip "background" first so folder names like `backgrounds/` never false-match `"ground"`.
+    // Explicit 3D hints always win; generic terrain/equipment hints only fire outside UI/2D art buckets.
     let name_no_bg = lower_name.replace("background", "");
-    let is_3d_hint = [
-        "wall",
-        "floor",
-        "ground",
-        "terrain",
-        "grass",
-        "rock",
-        "stone",
-        "bark",
-        "dirt",
-        "sand",
-        "water",
-        "skybox",
-        "monster",
-        "weapon",
-        "sword",
-        "armor",
-        "particle",
-        "3d_",
-        "_3d",
-        "stages_3d",
-        "battle_stage",
-        "stage_atlas",
-        "field_tile_atlas",
-        "uv_atlas",
-        "terrain_atlas",
-        "env_",
-        "tile3d",
+    let is_explicit_3d_hint = [
+        "3d_", "_3d", "stages_3d", "battle_stage", "battle_stages", "stage_atlas",
+        "field_tile_atlas", "field_tile_atlases", "uv_atlas", "terrain_atlas", "skybox", "tile3d",
     ]
     .iter()
     .any(|kw| name_no_bg.contains(kw));
-    if !has_text && !is_169 && is_3d_hint {
+    let is_generic_3d_hint = [
+        "wall", "floor", "ground", "terrain", "grass", "rock", "stone", "bark", "dirt", "sand",
+        "water", "monster", "weapon", "sword", "armor", "particle", "env_",
+    ]
+    .iter()
+    .any(|kw| name_no_bg.contains(kw));
+    if !has_text && !is_169 && (is_explicit_3d_hint || (!is_ui_hint && !is_art_bg_hint && is_generic_3d_hint)) {
         return (
             TextureTypeId::Skip3d,
             UpscaleEngine::Skip3d,
@@ -364,7 +385,10 @@ pub fn classify_layout_auto(
         );
     }
 
-    if (lower_name.contains("credit") || lower_name.contains("staff_roll")) && !is_sprite_hint {
+    if (has_tok("credit") || has_tok("credits") || has_tok("staff_roll"))
+        && !is_sprite_hint
+        && !is_art_bg_hint
+    {
         return (
             TextureTypeId::T7ProseCalligraphy,
             UpscaleEngine::TrueType,
@@ -373,7 +397,8 @@ pub fn classify_layout_auto(
         );
     }
 
-    if is_169 && !has_text {
+    // 16:9 outpainting only for 2D scenes/CGs (never invent 16:9 wings around UI panels or portraits)
+    if is_169 && !has_text && !is_ui_hint && !is_portrait_hint {
         return (
             TextureTypeId::T1Wide169,
             UpscaleEngine::Nb3,
@@ -413,48 +438,12 @@ pub fn classify_layout_auto(
         );
     }
 
-    // Non-text 2D / UI / Icons / Art: honor explicit Art/Background vs UI semantic hints
-    // so transparent 2D scenarios, cutouts, and character portraits never misroute to UI (`T2`).
-    let is_ui_hint = [
-        "ui/", "ui_", "/menu", "menu_", "menus", "hud", "overlay", "frame", "border", "window",
-        "dialog", "button", "btn_", "cursor", "gauge", "meter", "icon", "logo", "title", "badge",
-        "emblem", "minimap", "disc_prompt", "location_title",
-    ]
-    .iter()
-    .any(|kw| lower_name.contains(kw));
-    let is_art_bg_hint = [
-        "background",
-        "field_scene",
-        "field_extra",
-        "field_room",
-        "backdrop",
-        "scenery",
-        "world_map",
-        "worldmap",
-        "/map",
-        "map_",
-        "portrait",
-        "face",
-        "cutin",
-        "ending",
-        "disc_change",
-        "illustration",
-        "art/",
-        "artwork",
-        "/cg",
-        "_cg",
-        "event_cg",
-        "panorama",
-        "sky",
-    ]
-    .iter()
-    .any(|kw| lower_name.contains(kw));
-
+    // Non-text 2D / UI / Icons / Art
     if is_art_bg_hint && !is_ui_hint {
         return (
             TextureTypeId::T1Art,
             UpscaleEngine::Nb3,
-            "2D background/art/portrait/CG (alpha-aware) -> NB3 pure 4x remaster".into(),
+            "2D background/art/portrait/CG -> NB3 pure 4x remaster".into(),
         );
     }
     if is_ui_hint && !is_art_bg_hint {
@@ -466,11 +455,12 @@ pub fn classify_layout_auto(
                     .into(),
             );
         }
-        return (
-            TextureTypeId::T2UiFrame,
-            UpscaleEngine::Nb3,
-            "UI frame/ornament with transparency -> NB3 + adaptive chroma-key + ATST".into(),
-        );
+        let reason = if layout.has_alpha {
+            "UI frame/ornament with transparency -> NB3 + adaptive chroma-key + ATST"
+        } else {
+            "Opaque UI panel/plate -> NB3 4x remaster"
+        };
+        return (TextureTypeId::T2UiFrame, UpscaleEngine::Nb3, reason.into());
     }
 
     if layout.has_alpha {
@@ -1264,15 +1254,25 @@ Strict game-texture rules:\n\
                 mappings = mapping_lines.join("\n")
             )
         }
-        // C. T2 / T3 — UI Frames, Ornaments, Icons (Chroma-key)
-        TextureTypeId::T2UiFrame | TextureTypeId::T3SmallIcon => format!(
-            "Edit/upscale the reference game UI sprite for '{game_name}' at: {in_str}\n\
+        // C. T2 / T3 — UI Frames, Ornaments, Icons (Chroma-key or opaque plate)
+        TextureTypeId::T2UiFrame | TextureTypeId::T3SmallIcon => {
+            let chroma_line = if chroma == ChromaMode::Opaque {
+                "Full-bleed framing preserving the exact original opaque UI background texture."
+                    .to_string()
+            } else {
+                format!(
+                    "Keep the background SOLID, PURE, FLAT CHROMA {chroma_name} everywhere it appears in the reference — NO drop shadows, NO glow, NO fog, NO color spill onto the chroma background, with razor-sharp clean edges for alpha extraction."
+                )
+            };
+            format!(
+                "Edit/upscale the reference game UI sprite for '{game_name}' at: {in_str}\n\
 Task: Faithfully remaster and 4x HD upscale this game UI frame / icon sprite (square 1:1).\n\
 Strict game-texture rules:\n\
 - Preserve 100% of the EXACT UV position, bounding box, silhouette, symmetry, and proportions of every piece. Zero shifting, zero resizing, zero extra elements.\n\
-- Keep the background SOLID, PURE, FLAT CHROMA {chroma_name} everywhere it appears in the reference — NO drop shadows, NO glow, NO fog, NO color spill onto the chroma background, with razor-sharp clean edges for alpha extraction.\n\
+- {chroma_line}\n\
 - Enhance material detail (engraved metal, wood, stone, parchment, bevels; {anchors}) matching the original shading and palette.{feedback_block}"
-        ),
+            )
+        }
         // A. T1 / T6 — Opaque Art, Map, Portrait, 4:3 Scene, or Isolated Logo
         _ => {
             let chroma_extra = if chroma != ChromaMode::Opaque {

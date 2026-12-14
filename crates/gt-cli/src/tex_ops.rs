@@ -63,8 +63,7 @@ pub fn op_tex_extract(
         tiles_config: tiles_config.map(PathBuf::from),
     };
     let report = extract_textures(&src, &work_dir, &opts)?;
-    db.upsert_textures(&report.textures)?;
-    db.upsert_layouts(&report.layouts)?;
+    db.replace_textures_and_layouts(&report.textures, &report.layouts)?;
 
     Ok(json!({
         "source": src.to_string_lossy(),

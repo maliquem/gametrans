@@ -1158,6 +1158,67 @@ impl ProjectDb {
         Ok(layouts.len())
     }
 
+    /// Atomically replace extracted textures and layouts for a fresh source scan while
+    /// preserving any existing user edits (`translations`, `review_status_by_lang`,
+    /// `translated_paths`, `source_text`, `classification_locked`) on surviving layout keys.
+    pub fn replace_textures_and_layouts(
+        &self,
+        items: &[TextureRecord],
+        layouts: &[TextureLayout],
+    ) -> CoreResult<()> {
+        let existing_layouts: std::collections::BTreeMap<String, TextureLayout> = self
+            .list_layouts()?
+            .into_iter()
+            .map(|l| (l.key.clone(), l))
+            .collect();
+
+        let wtx = self.db.begin_write()?;
+        {
+            wtx.delete_table(T_TEXTURES)?;
+            wtx.delete_table(T_TEX_LAYOUTS)?;
+            let mut t_tex = wtx.open_table(T_TEXTURES)?;
+            for item in items {
+                let bytes = enc(item)?;
+                t_tex.insert(item.id.as_str(), bytes.as_slice())?;
+            }
+            let mut t_lyt = wtx.open_table(T_TEX_LAYOUTS)?;
+            for l in layouts {
+                let mut merged = l.clone();
+                if let Some(prev) = existing_layouts.get(&l.key) {
+                    if !prev.source_text.is_empty() && merged.source_text.is_empty() {
+                        merged.source_text = prev.source_text.clone();
+                    }
+                    if prev.translated_en.is_some() && merged.translated_en.is_none() {
+                        merged.translated_en = prev.translated_en.clone();
+                    }
+                    if prev.translated_pt_br.is_some() && merged.translated_pt_br.is_none() {
+                        merged.translated_pt_br = prev.translated_pt_br.clone();
+                    }
+                    if prev.translated_path.is_some() && merged.translated_path.is_none() {
+                        merged.translated_path = prev.translated_path.clone();
+                    }
+                    if !prev.translated_paths.is_empty() && merged.translated_paths.is_empty() {
+                        merged.translated_paths = prev.translated_paths.clone();
+                    }
+                    if !prev.review_status_by_lang.is_empty()
+                        && merged.review_status_by_lang.is_empty()
+                    {
+                        merged.review_status_by_lang = prev.review_status_by_lang.clone();
+                    }
+                    if prev.classification_locked {
+                        merged.texture_type = prev.texture_type;
+                        merged.upscale_engine = prev.upscale_engine;
+                        merged.classification_locked = true;
+                    }
+                }
+                let bytes = enc(&merged)?;
+                t_lyt.insert(merged.key.as_str(), bytes.as_slice())?;
+            }
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
     pub fn list_layouts(&self) -> CoreResult<Vec<TextureLayout>> {
         let rtx = self.db.begin_read()?;
         let table = rtx.open_table(T_TEX_LAYOUTS)?;
