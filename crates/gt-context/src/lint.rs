@@ -288,11 +288,11 @@ pub fn lint_scene(
                 }
             }
             if let Some(max_px) = line.max_px {
-                let mut total_wrapped_lines = 0usize;
+                let mut max_page_lines = 0usize;
                 let mut width_overflow_found = false;
                 for page in split_pages(target) {
                     let wrapped = font.auto_wrap(page, max_px);
-                    total_wrapped_lines += wrapped.len();
+                    max_page_lines = max_page_lines.max(wrapped.len());
                     if !width_overflow_found {
                         for wline in &wrapped {
                             let px = font.measure_line_px(wline);
@@ -312,32 +312,32 @@ pub fn lint_scene(
                     }
                 }
                 if let Some(max_lines) = line.max_lines
-                    && total_wrapped_lines > max_lines as usize
+                    && max_page_lines > max_lines as usize
                 {
                     hard_errors.push(LintIssue {
                         line_id: line.line_id.clone(),
                         code: "VWF_LINE_OVERFLOW".into(),
                         severity: IssueSeverity::Error,
                         message: format!(
-                            "Wrapped text uses {} lines (max {max_lines} at {max_px}px)",
-                            total_wrapped_lines
+                            "Wrapped page uses {max_page_lines} lines (max {max_lines} per page at {max_px}px)"
                         ),
-                        suggestion: Some("Tighten phrasing to fit box without losing tone.".into()),
+                        suggestion: Some("Tighten phrasing or split with {PAGE} to fit box.".into()),
                     });
                     failing_ids.insert(line.line_id.clone());
                 }
             }
         } else if let Some(max_lines) = line.max_lines {
-            let line_count: usize = split_pages(target)
+            let max_page_lines: usize = split_pages(target)
                 .into_iter()
                 .map(|p| p.split('\n').count())
-                .sum();
-            if line_count > max_lines as usize {
+                .max()
+                .unwrap_or(0);
+            if max_page_lines > max_lines as usize {
                 hard_errors.push(LintIssue {
                     line_id: line.line_id.clone(),
                     code: "LINE_COUNT_OVERFLOW".into(),
                     severity: IssueSeverity::Error,
-                    message: format!("Explicit newlines exceed max_lines ({line_count} > {max_lines})"),
+                    message: format!("Explicit newlines exceed max_lines ({max_page_lines} > {max_lines} per page)"),
                     suggestion: None,
                 });
                 failing_ids.insert(line.line_id.clone());

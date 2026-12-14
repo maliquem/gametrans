@@ -267,5 +267,60 @@ mod tests {
             r#"{"scene_id":"s1","target_lang":"en","lines":{"L1":"hi"},"model_used":"m"}"#
         ).unwrap();
         assert_eq!(s2.attempt, 1);
+
+        // 4. LeftmostLongest prevents prefix term (フレイ=Freya) from false-matching longer term (フレイア=Frei),
+        //    and max_lines is evaluated per {PAGE} rather than summed across all pages.
+        let mut kg = MergedKnowledge::default();
+        kg.glossary.push(GlossaryEntry {
+            source: "フレイ".into(),
+            en: "Freya".into(),
+            pt_br: "Freya".into(),
+            category: "character".into(),
+            notes: "".into(),
+            aliases: vec![],
+            scope: KnowledgeScope::Series,
+            locked_by_user: true,
+        });
+        kg.glossary.push(GlossaryEntry {
+            source: "フレイア".into(),
+            en: "Frei".into(),
+            pt_br: "Frei".into(),
+            category: "character".into(),
+            notes: "".into(),
+            aliases: vec![],
+            scope: KnowledgeScope::Series,
+            locked_by_user: true,
+        });
+        let hits = match_glossary("フレイアとの会話", &kg.glossary);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].en, "Frei");
+
+        let multipage = Scene {
+            id: "s_mp".into(),
+            file_path: "mp.json".into(),
+            order_index: 1,
+            arc_id: None,
+            category: SceneCategory::Cutscene,
+            is_key_scene: false,
+            lines: vec![SceneLine {
+                line_id: "MP1".into(),
+                speaker_id: None,
+                source: "フレイアとの会話\n{PAGE}\n次\n{PAGE}\n終".into(),
+                box_index: 0,
+                max_px: Some(200),
+                max_lines: Some(3),
+                tags: vec!["{PAGE}".into(), "{PAGE}".into()],
+                notes: None,
+                locked_by_user: false,
+            }],
+            source_blake3: blake3_hex("mp"),
+            state_by_lang: BTreeMap::new(),
+        };
+        let mp_tr = BTreeMap::from([(
+            "MP1".into(),
+            "Conversation with Frei.\nLine 2\n{PAGE}\nPage 2 line 1\nPage 2 line 2\n{PAGE}\nPage 3 line 1\nPage 3 line 2".into(),
+        )]);
+        let (rep_mp, _) = lint_scene(&multipage, TargetLang::En, &mp_tr, &kg, &BTreeMap::new(), &font_cfg);
+        assert!(rep_mp.passed, "expected per-page & LeftmostLongest pass, got: {:?}", rep_mp.hard_errors);
     }
 }

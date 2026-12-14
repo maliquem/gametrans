@@ -183,7 +183,11 @@ pub fn match_glossary(text: &str, glossary: &[GlossaryEntry]) -> Vec<GlossaryEnt
     if patterns.is_empty() {
         return vec![];
     }
-    let Ok(ac) = AhoCorasick::new(&patterns) else {
+    // LeftmostLongest ensures a shorter prefix term (e.g. フレイ=Freya) never false-matches inside a longer term (e.g. フレイア=Frei).
+    let Ok(ac) = AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&patterns)
+    else {
         return vec![];
     };
     let mut hit_indices = BTreeSet::new();
@@ -210,7 +214,10 @@ fn match_callbacks(text: &str, callbacks: &[CallbackEntry]) -> Vec<CallbackEntry
     if patterns.is_empty() {
         return vec![];
     }
-    let Ok(ac) = AhoCorasick::new(&patterns) else {
+    let Ok(ac) = AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&patterns)
+    else {
         return vec![];
     };
     let mut hit_indices = BTreeSet::new();
