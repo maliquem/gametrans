@@ -163,22 +163,31 @@ pub fn compile_surgical_context(
 }
 
 fn is_katakana_word_char(c: char) -> bool {
-    ('\u{30A1}'..='\u{30FA}').contains(&c) || c == '\u{30FC}'
+    ('\u{30A1}'..='\u{30FA}').contains(&c)
+        || c == '\u{30FC}'
+        || ('\u{FF66}'..='\u{FF9F}').contains(&c)
 }
 
 fn valid_term_boundary(text: &str, start: usize, end: usize, pat: &str) -> bool {
-    if pat.chars().all(is_katakana_word_char) {
-        let prev_kata = text[..start].chars().next_back().is_some_and(is_katakana_word_char);
-        let next_kata = text[end..].chars().next().is_some_and(is_katakana_word_char);
-        if prev_kata || next_kata {
-            return false;
-        }
-    } else if pat.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '\'') {
-        let prev_alnum = text[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
-        let next_alnum = text[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-        if prev_alnum || next_alnum {
-            return false;
-        }
+    let Some(first) = pat.chars().next() else {
+        return false;
+    };
+    let Some(last) = pat.chars().next_back() else {
+        return false;
+    };
+    let prev = text[..start].chars().next_back();
+    let next = text[end..].chars().next();
+    if is_katakana_word_char(first) && prev.is_some_and(is_katakana_word_char) {
+        return false;
+    }
+    if is_katakana_word_char(last) && next.is_some_and(is_katakana_word_char) {
+        return false;
+    }
+    if first.is_ascii_alphanumeric() && prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if last.is_ascii_alphanumeric() && next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return false;
     }
     true
 }

@@ -166,6 +166,26 @@ fn split_pages(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn word_boundary_ok(target: &str, start: usize, end: usize, pat: &str) -> bool {
+    let Some(first) = pat.chars().next() else {
+        return false;
+    };
+    let Some(last) = pat.chars().next_back() else {
+        return false;
+    };
+    if first.is_alphanumeric()
+        && target[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric())
+    {
+        return false;
+    }
+    if last.is_alphanumeric()
+        && target[end..].chars().next().is_some_and(|c| c.is_alphanumeric())
+    {
+        return false;
+    }
+    true
+}
+
 /// Run 0-token deterministic technical + VWF + glossary + anti-AI-slop + crutch lint.
 pub fn lint_scene(
     scene: &Scene,
@@ -195,11 +215,13 @@ pub fn lint_scene(
             slop_patterns.extend(knowledge.bible.forbidden_anachronisms_pt.iter().cloned());
         }
     }
+    slop_patterns.retain(|s| !s.is_empty());
     let slop_ac = if slop_patterns.is_empty() {
         None
     } else {
         AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(&slop_patterns)
             .ok()
     };
@@ -210,6 +232,7 @@ pub fn lint_scene(
     };
     let crutch_ac = AhoCorasickBuilder::new()
         .ascii_case_insensitive(true)
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
         .build(crutch_list)
         .ok();
 
@@ -405,12 +428,10 @@ pub fn lint_scene(
         // 5. Anti-AI-slop & forbidden anachronisms (0-token, whole-word boundary).
         if let Some(ac) = &slop_ac {
             for m in ac.find_iter(target) {
-                let prev_alnum = target[..m.start()].chars().next_back().is_some_and(|c| c.is_alphanumeric());
-                let next_alnum = target[m.end()..].chars().next().is_some_and(|c| c.is_alphanumeric());
-                if prev_alnum || next_alnum {
+                let pat = &slop_patterns[m.pattern().as_usize()];
+                if !word_boundary_ok(target, m.start(), m.end(), pat) {
                     continue;
                 }
-                let pat = &slop_patterns[m.pattern().as_usize()];
                 let issue = LintIssue {
                     line_id: line.line_id.clone(),
                     code: "AI_SLOP_OR_ANACHRONISM".into(),
@@ -431,10 +452,14 @@ pub fn lint_scene(
             }
         }
 
-        // 6. Sliding-window crutch repetition tracker.
+        // 6. Sliding-window crutch repetition tracker (whole-word boundary so "watch"/"catch" never hit "tch").
         if let Some(ac) = &crutch_ac {
             for m in ac.find_iter(target) {
-                let phrase = crutch_list[m.pattern().as_usize()].to_string();
+                let pat = crutch_list[m.pattern().as_usize()];
+                if !word_boundary_ok(target, m.start(), m.end(), pat) {
+                    continue;
+                }
+                let phrase = pat.to_string();
                 let cur_count = scene_crutches.entry(phrase.clone()).or_insert(0);
                 *cur_count += 1;
                 let prev = recent_crutches.get(&phrase).copied().unwrap_or(0);

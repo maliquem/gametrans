@@ -335,20 +335,98 @@ mod tests {
         let (rep_f2, _) = lint_scene(&multipage, TargetLang::En, &mp_fail, &kg, &BTreeMap::new(), &no_font_cfg);
         assert!(!rep_f2.passed);
 
-        // 5. Katakana boundary guard: ファルシオン (Falchion) != ルシオ (Lucian); ロング・フレイル (Long Flail) != フレイ (Freya)
+        // 5. Katakana & ASCII boundary guards + slop empty-pattern UTF-8 safety & prefix-pair matching
         kg.glossary.push(GlossaryEntry {
             source: "ルシオ".into(),
             en: "Lucian".into(),
             pt_br: "Lucian".into(),
             category: "character".into(),
             notes: "".into(),
-            aliases: vec![],
+            aliases: vec!["ﾙｼｵ".into()],
             scope: KnowledgeScope::Series,
             locked_by_user: true,
         });
+        kg.glossary.push(GlossaryEntry {
+            source: "ホーリー・レイ".into(),
+            en: "Holy Ray".into(),
+            pt_br: "Holy Ray".into(),
+            category: "skill".into(),
+            notes: "".into(),
+            aliases: vec![],
+            scope: KnowledgeScope::Game,
+            locked_by_user: false,
+        });
+        kg.glossary.push(GlossaryEntry {
+            source: "Dr. Cid".into(),
+            en: "Dr. Cid".into(),
+            pt_br: "Dr. Cid".into(),
+            category: "character".into(),
+            notes: "".into(),
+            aliases: vec![],
+            scope: KnowledgeScope::Game,
+            locked_by_user: false,
+        });
         assert!(match_glossary("ファルシオン", &kg.glossary).is_empty());
+        assert!(match_glossary("ﾌｧﾙｼｵﾝ", &kg.glossary).is_empty());
         assert!(match_glossary("ロング・フレイル", &kg.glossary).is_empty());
+        assert!(match_glossary("ホーリー・レイピア", &kg.glossary).is_empty());
+        assert!(match_glossary("Dr. Cider", &kg.glossary).is_empty());
         assert_eq!(match_glossary("ルシオ・レナス", &kg.glossary).len(), 1);
         assert_eq!(match_glossary("フレイ様", &kg.glossary)[0].en, "Freya");
+        assert_eq!(match_glossary("Dr. Cid spoke", &kg.glossary)[0].en, "Dr. Cid");
+
+        // Empty slop pattern on UTF-8 + prefix pair ("ok"/"okay") + whole-word "bro" & "tch"
+        kg.bible.custom_slop_blacklist_en = vec!["".into(), "ok".into(), "okay".into(), "bro".into()];
+        let slop_scene = Scene {
+            id: "s_slop".into(),
+            file_path: "s.json".into(),
+            order_index: 2,
+            arc_id: None,
+            category: SceneCategory::Cutscene,
+            is_key_scene: false,
+            lines: vec![
+                SceneLine {
+                    line_id: "SL1".into(),
+                    speaker_id: None,
+                    source: "test1".into(),
+                    box_index: 0,
+                    max_px: None,
+                    max_lines: None,
+                    tags: vec![],
+                    notes: None,
+                    locked_by_user: false,
+                },
+                SceneLine {
+                    line_id: "SL2".into(),
+                    speaker_id: None,
+                    source: "test2".into(),
+                    box_index: 1,
+                    max_px: None,
+                    max_lines: None,
+                    tags: vec![],
+                    notes: None,
+                    locked_by_user: false,
+                },
+            ],
+            source_blake3: blake3_hex("slop"),
+            state_by_lang: BTreeMap::new(),
+        };
+        let slop_tr = BTreeMap::from([
+            ("SL1".into(), "Bronze watch and catch — É isso.".into()),
+            ("SL2".into(), "That is okay.".into()),
+        ]);
+        let recent_tch = BTreeMap::from([("tch".into(), 5u32)]);
+        let (rep_sl, _) = lint_scene(&slop_scene, TargetLang::En, &slop_tr, &kg, &recent_tch, &no_font_cfg);
+        assert!(rep_sl.passed);
+        assert!(
+            !rep_sl.style_warnings.iter().any(|w| w.line_id == "SL1"),
+            "Bronze/watch/catch should not trigger bro/tch: {:?}",
+            rep_sl.style_warnings
+        );
+        assert!(
+            rep_sl.style_warnings.iter().any(|w| w.line_id == "SL2" && w.message.contains("'okay'")),
+            "Prefix pair should still match 'okay': {:?}",
+            rep_sl.style_warnings
+        );
     }
 }
