@@ -10,6 +10,8 @@ pub struct DecodedTexture {
     pub format: TextureFormat,
     pub bpp: u8,
     pub clut_index: u16,
+    pub vram_x: Option<u16>,
+    pub vram_y: Option<u16>,
     pub has_alpha: bool,
     pub ps2_alpha: bool,
     pub byte_len: usize,
@@ -96,8 +98,55 @@ pub fn image_has_alpha(img: &RgbaImage) -> bool {
     img.pixels().any(|p| p[3] < 255)
 }
 
+/// Extract `(bpp, CLUT rows)` from a `.TIM` buffer if it carries an embedded CLUT block.
+pub fn extract_tim_cluts(data: &[u8]) -> Option<(u8, Vec<Vec<[u8; 4]>>)> {
+    if data.len() < 20 || r_u32(data, 0) != Some(0x0000_0010) {
+        return None;
+    }
+    let flags = r_u32(data, 4)?;
+    if (flags & !0x0F) != 0 || (flags & 0x08) == 0 {
+        return None;
+    }
+    let bpp_mode = flags & 0x03;
+    let bpp = match bpp_mode {
+        0 => 4u8,
+        1 => 8u8,
+        2 => 16u8,
+        3 => 24u8,
+        _ => return None,
+    };
+    let bnum = r_u32(data, 8)? as usize;
+    if bnum < 12 || 8 + bnum > data.len() {
+        return None;
+    }
+    let cw = r_u16(data, 16)? as usize;
+    let ch = r_u16(data, 18)? as usize;
+    if cw == 0 || ch == 0 || cw > 1024 || ch > 256 || 12 + cw * ch * 2 > bnum {
+        return None;
+    }
+    let mut cluts = Vec::with_capacity(ch);
+    let mut p = 20usize;
+    for _ in 0..ch {
+        let mut pal = Vec::with_capacity(cw);
+        for _ in 0..cw {
+            pal.push(ps1_5551_to_rgba(r_u16(data, p).unwrap_or(0)));
+            p += 2;
+        }
+        cluts.push(pal);
+    }
+    Some((bpp, cluts))
+}
+
 /// Decode a PS1 `.TIM` buffer (4bpp, 8bpp, 16bpp, 24bpp), returning one DecodedTexture per CLUT row.
 pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
+    decode_tim_with_cluts(data, None)
+}
+
+/// Decode a PS1 `.TIM` buffer, using optional external sibling CLUT rows when the TIM omits its own CLUT block.
+pub fn decode_tim_with_cluts(
+    data: &[u8],
+    fallback_cluts: Option<&[Vec<[u8; 4]>]>,
+) -> Result<Vec<DecodedTexture>> {
     if data.len() < 20 {
         bail!("TIM too short");
     }
@@ -139,20 +188,20 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
     }
 
     let img_bnum = r_u32(data, off).ok_or_else(|| anyhow!("truncated TIM image header"))? as usize;
-    if img_bnum < 12 || off + img_bnum > data.len() {
-        bail!("invalid TIM image block size {img_bnum}");
-    }
+    let img_x = r_u16(data, off + 4).unwrap_or(0);
+    let img_y = r_u16(data, off + 6).unwrap_or(0);
     let raw_w = r_u16(data, off + 8).unwrap_or(0) as u32;
     let h = r_u16(data, off + 10).unwrap_or(0) as u32;
     if raw_w == 0 || h == 0 || raw_w > 4096 || h > 4096 {
         bail!("invalid TIM image dims raw_w={raw_w} h={h}");
     }
     let expected_bytes = (raw_w as usize) * (h as usize) * 2;
-    if 12 + expected_bytes > img_bnum {
-        bail!("TIM pixel payload smaller than dimensions");
+    let effective_bnum = img_bnum.max(12 + expected_bytes);
+    if off + 12 + expected_bytes > data.len() {
+        bail!("TIM pixel payload truncated relative to dims ({}x{})", raw_w, h);
     }
     let px_data = &data[off + 12..off + 12 + expected_bytes];
-    let total_len = off + img_bnum;
+    let total_len = (off + effective_bnum).min(data.len());
 
     let (width, bpp) = match bpp_mode {
         0 => (raw_w * 4, 4u8),
@@ -168,7 +217,11 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
     let mut out = Vec::new();
     match bpp_mode {
         0 | 1 => {
-            let palette_list: Vec<Vec<[u8; 4]>> = if cluts.is_empty() {
+            let palette_list: Vec<Vec<[u8; 4]>> = if !cluts.is_empty() {
+                cluts
+            } else if let Some(ext) = fallback_cluts.filter(|c| !c.is_empty()) {
+                ext.to_vec()
+            } else {
                 // Generate grayscale fallback palette if CLUT omitted.
                 let n = if bpp_mode == 0 { 16 } else { 256 };
                 vec![
@@ -179,8 +232,6 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                         })
                         .collect(),
                 ]
-            } else {
-                cluts
             };
 
             for (ci, pal) in palette_list.iter().enumerate() {
@@ -208,6 +259,8 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                     format: TextureFormat::Tim,
                     bpp,
                     clut_index: ci as u16,
+                    vram_x: Some(img_x),
+                    vram_y: Some(img_y),
                     has_alpha,
                     ps2_alpha: false,
                     byte_len: total_len,
@@ -230,6 +283,8 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                 format: TextureFormat::Tim,
                 bpp: 16,
                 clut_index: 0,
+                vram_x: Some(img_x),
+                vram_y: Some(img_y),
                 has_alpha,
                 ps2_alpha: false,
                 byte_len: total_len,
@@ -255,6 +310,8 @@ pub fn decode_tim(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                 format: TextureFormat::Tim,
                 bpp: 24,
                 clut_index: 0,
+                vram_x: Some(img_x),
+                vram_y: Some(img_y),
                 has_alpha: false,
                 ps2_alpha: false,
                 byte_len: total_len,
@@ -623,6 +680,8 @@ pub fn decode_tm2(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                 format: TextureFormat::Tm2,
                 bpp,
                 clut_index: ci,
+                vram_x: None,
+                vram_y: None,
                 has_alpha,
                 ps2_alpha: true,
                 byte_len: off + total_size,
@@ -807,6 +866,8 @@ pub fn decode_any_texture(bytes: &[u8], ext_hint: &str) -> Result<Vec<DecodedTex
             format: TextureFormat::Dds,
             bpp: 32,
             clut_index: 0,
+            vram_x: None,
+            vram_y: None,
             has_alpha,
             ps2_alpha: false,
             byte_len: bytes.len(),
@@ -845,6 +906,8 @@ pub fn decode_any_texture(bytes: &[u8], ext_hint: &str) -> Result<Vec<DecodedTex
         format: tex_fmt,
         bpp: 32,
         clut_index: 0,
+        vram_x: None,
+        vram_y: None,
         has_alpha,
         ps2_alpha: false,
         byte_len: bytes.len(),

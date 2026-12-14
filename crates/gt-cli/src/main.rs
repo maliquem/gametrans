@@ -260,6 +260,13 @@ enum Cmd {
         only_rejected: bool,
         #[arg(long)]
         include_3d: bool,
+        #[arg(long)]
+        include_sprites: bool,
+    },
+    /// Classify extracted/assembled textures into T1..T8, Sprite, Skip3D and separate into category folders.
+    TexClassify {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
     },
     /// Execute a planned Nano Banana 3 wave (`antigravity_workflow` or `aistudio_api`).
     TexUpscaleRunWave {
@@ -521,6 +528,7 @@ async fn main() -> Result<()> {
             pilot_only,
             only_rejected,
             include_3d,
+            include_sprites,
         } => {
             let tl = TargetLang::parse(&lang)
                 .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
@@ -532,10 +540,16 @@ async fn main() -> Result<()> {
                 pilot_only,
                 only_rejected,
                 include_3d,
+                include_sprites,
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::new(),
             )?
         }
+        Cmd::TexClassify { project_dir } => tex_ops::op_tex_classify(
+            &project_dir,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )?,
         Cmd::TexUpscaleRunWave {
             project_dir,
             wave_index,

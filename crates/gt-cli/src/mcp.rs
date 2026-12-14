@@ -452,6 +452,10 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("include_3d")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let include_sprites = args
+                .get("include_sprites")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut type_overrides = BTreeMap::new();
             if let Some(obj) = args.get("type_overrides").and_then(|v| v.as_object()) {
                 for (k, v) in obj {
@@ -476,9 +480,30 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 pilot_only,
                 only_rejected,
                 include_3d,
+                include_sprites,
                 type_overrides,
                 engine_overrides,
             )
+        }
+        "tex_classify" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let mut type_overrides = BTreeMap::new();
+            if let Some(obj) = args.get("type_overrides").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(t) = v.as_str().and_then(TextureTypeId::parse) {
+                        type_overrides.insert(k.clone(), t);
+                    }
+                }
+            }
+            let mut engine_overrides = BTreeMap::new();
+            if let Some(obj) = args.get("engine_overrides").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(e) = v.as_str().and_then(UpscaleEngine::parse) {
+                        engine_overrides.insert(k.clone(), e);
+                    }
+                }
+            }
+            tex_ops::op_tex_classify(pdir, type_overrides, engine_overrides)
         }
         "tex_upscale_run_wave" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -896,6 +921,20 @@ fn tool_definitions() -> Value {
                     "pilot_only": {"type":"boolean"},
                     "only_rejected": {"type":"boolean"},
                     "include_3d": {"type":"boolean"},
+                    "include_sprites": {"type":"boolean"},
+                    "type_overrides": {"type":"object"},
+                    "engine_overrides": {"type":"object"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_classify",
+            "description": "Classify extracted/assembled textures into T1..T8, Sprite, or Skip3D and export physically separated category folders (keeping sprites isolated from upscaling).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
                     "type_overrides": {"type":"object"},
                     "engine_overrides": {"type":"object"}
                 },

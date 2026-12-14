@@ -523,6 +523,7 @@ pub enum TextureTypeId {
     T6LogoWord,
     T7ProseCalligraphy,
     T8BitmapFont,
+    Sprite,
     Skip3d,
 }
 
@@ -538,6 +539,7 @@ impl TextureTypeId {
             Self::T6LogoWord => "T6",
             Self::T7ProseCalligraphy => "T7",
             Self::T8BitmapFont => "T8",
+            Self::Sprite => "Sprite",
             Self::Skip3d => "3D",
         }
     }
@@ -555,6 +557,7 @@ impl TextureTypeId {
             "t6" | "t6_logo_word" | "logo" => Some(Self::T6LogoWord),
             "t7" | "t7_prose_calligraphy" | "prose" | "credits" => Some(Self::T7ProseCalligraphy),
             "t8" | "t8_bitmap_font" | "font" => Some(Self::T8BitmapFont),
+            "sprite" | "sprites" | "skip_sprite" | "char_sprite" => Some(Self::Sprite),
             "3d" | "skip3d" | "skip_3d" => Some(Self::Skip3d),
             _ => None,
         }
@@ -569,6 +572,7 @@ impl TextureTypeId {
             Self::T5DenseHud | Self::T7ProseCalligraphy | Self::T8BitmapFont => {
                 UpscaleEngine::TrueType
             }
+            Self::Sprite => UpscaleEngine::SkipSprite,
             Self::Skip3d => UpscaleEngine::Skip3d,
         }
     }
@@ -581,6 +585,7 @@ pub enum UpscaleEngine {
     Nb3,
     Nb3Translated,
     TrueType,
+    SkipSprite,
     Skip3d,
 }
 
@@ -590,6 +595,7 @@ impl UpscaleEngine {
             Self::Nb3 => "nb3",
             Self::Nb3Translated => "nb3_translated",
             Self::TrueType => "truetype",
+            Self::SkipSprite => "skip_sprite",
             Self::Skip3d => "skip_3d",
         }
     }
@@ -599,6 +605,7 @@ impl UpscaleEngine {
             "nb3" => Some(Self::Nb3),
             "nb3_translated" | "hybrid" => Some(Self::Nb3Translated),
             "truetype" | "tier1_rust" | "rust" => Some(Self::TrueType),
+            "skip_sprite" | "sprite" | "sprites" => Some(Self::SkipSprite),
             "skip_3d" | "skip3d" | "colab" | "local" => Some(Self::Skip3d),
             _ => None,
         }
@@ -715,7 +722,7 @@ pub struct TextBBox {
     pub vertical: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TileSlice {
     pub texture_id: String,
     pub file_path: String,
@@ -723,6 +730,18 @@ pub struct TileSlice {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+    #[serde(default)]
+    pub src_x: u32,
+    #[serde(default)]
+    pub src_y: u32,
+    #[serde(default)]
+    pub src_w: u32,
+    #[serde(default)]
+    pub src_h: u32,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -749,6 +768,12 @@ pub struct TextureRecord {
     pub has_alpha: bool,
     pub ps2_alpha: bool,
     pub clut_index: u16,
+    #[serde(default)]
+    pub vram_x: Option<u16>,
+    #[serde(default)]
+    pub vram_y: Option<u16>,
+    #[serde(default)]
+    pub container_group: Option<String>,
     #[serde(default)]
     pub container_path: Option<String>,
     #[serde(default)]

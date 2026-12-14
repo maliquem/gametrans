@@ -29,12 +29,12 @@ pub use postproc::{
 pub use render::{ClearMode, TypographySpec, render_typography_tier1};
 pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv};
 pub use upscale::{
-    ATLAS_CANVAS_SIZE, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
+    ATLAS_CANVAS_SIZE, ClassifyReport, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
     PlanClassificationItem, UpscalePlanOptions, UpscalePlanReport, WaveScriptInfo,
-    build_upscale_plan, build_upscale_prompt, choose_chroma_mode, classify_layout_auto,
-    composite_on_chroma, count_atst_noise, count_chroma_residue, enforce_atst_cutoff,
-    extract_rgba_clean, measure_uv_qa, render_run_workflow_wave_script, score_clut_representative,
-    unpack_and_qa_atlas, write_qa_report,
+    build_upscale_plan, build_upscale_prompt, choose_chroma_mode, classify_and_separate_textures,
+    classify_layout_auto, composite_on_chroma, count_atst_noise, count_chroma_residue,
+    enforce_atst_cutoff, extract_rgba_clean, measure_uv_qa, render_run_workflow_wave_script,
+    score_clut_representative, unpack_and_qa_atlas, write_qa_report,
 };
 
 #[cfg(test)]
@@ -692,5 +692,171 @@ mod tests {
             .find(|p| p.contains("scene_castle"))
             .expect("missing 4:3 Trilha A file");
         assert_eq!(image::image_dimensions(wide_a).unwrap(), (256, 192));
+    }
+
+    fn make_raw_tim_8bpp(
+        vx: u16,
+        vy: u16,
+        w: u16,
+        h: u16,
+        fill_idx: u8,
+        clut_rgb555: Option<&[u16]>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0000_0010u32.to_le_bytes());
+        let has_clut = clut_rgb555.is_some();
+        out.extend_from_slice(&(if has_clut { 0x09u32 } else { 0x01u32 }).to_le_bytes());
+        if let Some(pal) = clut_rgb555 {
+            let bnum = 12u32 + (pal.len() as u32) * 2;
+            out.extend_from_slice(&bnum.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&480u16.to_le_bytes());
+            out.extend_from_slice(&(pal.len() as u16).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            for &c in pal {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let raw_w = w / 2;
+        let img_bnum = 12u32 + (raw_w as u32) * (h as u32) * 2;
+        out.extend_from_slice(&img_bnum.to_le_bytes());
+        out.extend_from_slice(&vx.to_le_bytes());
+        out.extend_from_slice(&vy.to_le_bytes());
+        out.extend_from_slice(&raw_w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.resize(out.len() + (raw_w as usize) * (h as usize) * 2, fill_idx);
+        out
+    }
+
+    #[test]
+    fn vram_strip_assembly_sibling_clut_subrect_flip_and_sprite_separation_work() {
+        use gt_core::{TextureTypeId, UpscaleEngine};
+        use std::collections::BTreeMap;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let slot_dir = src.join("slot_3610");
+        let spr_dir = src.join("sprites");
+        fs::create_dir_all(&slot_dir).unwrap();
+        fs::create_dir_all(&spr_dir).unwrap();
+
+        // 1) Multi-part TIM VRAM vertical stack inside `slot_3610`: top has CLUT (index 1 -> pure red 0x001F),
+        //    bottom omits its CLUT block (flags=0x01) and stacks right below at y=16!
+        let mut pal = vec![0u16; 256];
+        pal[1] = 0x001F; // bright red ABGR1555
+        let tim_top = make_raw_tim_8bpp(384, 0, 16, 16, 1, Some(&pal));
+        let tim_bot = make_raw_tim_8bpp(384, 16, 16, 8, 1, None);
+        fs::write(slot_dir.join("00_bg.tim"), &tim_top).unwrap();
+        fs::write(slot_dir.join("01_bg.tim"), &tim_bot).unwrap();
+
+        // 2) Sub-rect & flipped piece assembly via `tiles.toml` (symmetrical portrait sheet -> full head)
+        let mut sheet = RgbaImage::from_pixel(32, 16, Rgba([0, 0, 0, 0]));
+        for y in 0..16 {
+            for x in 0..16 {
+                sheet.put_pixel(x, y, Rgba([40, 180, 240, 255]));
+            }
+        }
+        sheet.save(src.join("portrait_parts.png")).unwrap();
+        let tiles_toml = dir.path().join("tiles.toml");
+        fs::write(
+            &tiles_toml,
+            "[[groups]]\ngroup_id = \"portrait_full\"\nwidth = 32\nheight = 16\n[[groups.slices]]\npattern = \"portrait_parts.png\"\nsrc_x = 0\nsrc_y = 0\nsrc_w = 16\nsrc_h = 16\nx = 0\ny = 0\n[[groups.slices]]\npattern = \"portrait_parts.png\"\nsrc_x = 0\nsrc_y = 0\nsrc_w = 16\nsrc_h = 16\nx = 16\ny = 0\nflip_x = true\n",
+        )
+        .unwrap();
+
+        // 3) Sprite isolated cleanly from upscale
+        let mut spr = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 4..28 {
+            for x in 8..24 {
+                spr.put_pixel(x, y, Rgba([240, 220, 40, 255]));
+            }
+        }
+        spr.save(spr_dir.join("hero_battle.png")).unwrap();
+
+        let work = dir.path().join("work");
+        let ext = extract_textures(
+            &src,
+            &work,
+            &ExtractOptions {
+                game_slug: "vp".into(),
+                tiles_config: Some(tiles_toml),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(ext.tile_assemblies.len(), 2);
+        let vram_asm = ext
+            .tile_assemblies
+            .iter()
+            .find(|a| a.group_id.contains("vram_slot_3610"))
+            .expect("expected VRAM stack assembly");
+        assert_eq!((vram_asm.width, vram_asm.height), (16, 24));
+        let assembled_img = image::open(&vram_asm.assembled_orig_path).unwrap().to_rgba8();
+        // Bottom half (y=20) inherited sibling CLUT red instead of grayscale!
+        assert!(assembled_img.get_pixel(4, 20)[0] > 230 && assembled_img.get_pixel(4, 20)[1] < 20);
+
+        let port_asm = ext
+            .tile_assemblies
+            .iter()
+            .find(|a| a.group_id == "portrait_full")
+            .expect("expected subrect portrait assembly");
+        let resliced = reslice_tiles(
+            &image::open(&port_asm.assembled_orig_path).unwrap().to_rgba8(),
+            port_asm,
+            2,
+        )
+        .unwrap();
+        assert_eq!(resliced.len(), 1);
+        assert_eq!(resliced[0].1.dimensions(), (64, 32));
+
+        let mut layouts = ext.layouts.clone();
+        let cls_rep = classify_and_separate_textures(
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &work.join("classified"),
+        )
+        .unwrap();
+        assert_eq!(cls_rep.sprites_separated, 1);
+        assert_eq!(cls_rep.upscale_candidates, 2);
+        assert!(layouts.iter().any(|l| {
+            l.texture_type == TextureTypeId::Sprite && l.upscale_engine == UpscaleEngine::SkipSprite
+        }));
+        let spr_folder = std::path::Path::new(&cls_rep.folders["05_sprites_separados"]);
+        assert_eq!(fs::read_dir(spr_folder).unwrap().count(), 1);
+
+        // Upscale plan skips sprites by default, includes them only when `include_sprites: true`.
+        let skip_plan = build_upscale_plan(
+            "VP",
+            "vp",
+            &[],
+            &ext.textures,
+            &mut layouts.clone(),
+            &BTreeMap::new(),
+            &work.join("up_no_spr"),
+            &UpscalePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(skip_plan.sprites_layouts, 1);
+        assert_eq!(skip_plan.nb3_layouts, 2);
+
+        let inc_plan = build_upscale_plan(
+            "VP",
+            "vp",
+            &[],
+            &ext.textures,
+            &mut layouts,
+            &BTreeMap::new(),
+            &work.join("up_with_spr"),
+            &UpscalePlanOptions {
+                include_sprites: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(inc_plan.sprites_layouts, 0);
+        assert_eq!(inc_plan.nb3_layouts, 3);
     }
 }

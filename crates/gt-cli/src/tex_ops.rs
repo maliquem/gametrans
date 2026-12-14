@@ -10,11 +10,11 @@ use gt_ocr::{OcrRunOptions, run_ocr_pipeline};
 use gt_prisma::{BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root};
 use gt_tex::{
     DEFAULT_ATST_CUTOFF, ExtractOptions, TypographySpec, UpscalePlanOptions, audit_colab_hd_pack,
-    bleed_alpha_rgb, build_upscale_plan, cluster_textures_to_layouts, enforce_atst_cutoff,
-    export_colab_upload_zip, export_dual_track, extract_textures, generate_texture_conference_html,
-    import_legacy_ete_manifest, import_review_tsv, measure_uv_qa, propagate_clut_variant,
-    recover_rgba_from_reference, render_typography_tier1, unpack_and_qa_atlas,
-    validate_rgba_hygiene, write_qa_report,
+    bleed_alpha_rgb, build_upscale_plan, classify_and_separate_textures,
+    cluster_textures_to_layouts, enforce_atst_cutoff, export_colab_upload_zip, export_dual_track,
+    extract_textures, generate_texture_conference_html, import_legacy_ete_manifest,
+    import_review_tsv, measure_uv_qa, propagate_clut_variant, recover_rgba_from_reference,
+    render_typography_tier1, unpack_and_qa_atlas, validate_rgba_hygiene, write_qa_report,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -561,8 +561,30 @@ pub async fn op_vwf_shorten(
     Ok(serde_json::to_value(rep)?)
 }
 
+/// Classify extracted/assembled textures into T1..T8 / Sprite / Skip3D and separate into category folders.
+pub fn op_tex_classify(
+    project_dir: &Path,
+    type_overrides: BTreeMap<String, TextureTypeId>,
+    engine_overrides: BTreeMap<String, UpscaleEngine>,
+) -> Result<Value> {
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let textures = db.list_textures()?;
+    let mut layouts = db.list_layouts()?;
+    let out_dir = textures_work_dir(project_dir).join("classified");
+
+    let report = classify_and_separate_textures(
+        &textures,
+        &mut layouts,
+        &type_overrides,
+        &engine_overrides,
+        &out_dir,
+    )?;
+    db.upsert_layouts(&layouts)?;
+    Ok(serde_json::to_value(report)?)
+}
+
 /// Economical Nano Banana 3 Upscale Planner (`/upscale-nanobanana`):
-/// Classifies unique layouts (T1..T8 / Skip3D), deduplicates exact + CLUT variants, picks zero-conflict
+/// Classifies unique layouts (T1..T8 / Sprite / Skip3D), deduplicates exact + CLUT variants, picks zero-conflict
 /// adaptive chroma-key, packs compatible sprites into 1024x1024 grids (4x4 / 3x3 / 2x2 / 2-up / 1x1 / 16:9),
 /// checks immutable BLAKE3 cache, and generates quota-safe `run_workflow` wave scripts (8..12 calls/wave).
 #[allow(clippy::too_many_arguments)]
@@ -574,6 +596,7 @@ pub fn op_tex_upscale_plan(
     pilot_only: bool,
     only_rejected: bool,
     include_3d: bool,
+    include_sprites: bool,
     type_overrides: BTreeMap<String, TextureTypeId>,
     engine_overrides: BTreeMap<String, UpscaleEngine>,
 ) -> Result<Value> {
@@ -600,6 +623,7 @@ pub fn op_tex_upscale_plan(
         pilot_only,
         only_rejected,
         include_3d,
+        include_sprites,
         type_overrides,
         engine_overrides,
     };
@@ -626,6 +650,7 @@ pub fn op_tex_upscale_plan(
         "unique_layouts": report.unique_layouts,
         "nb3_layouts": report.nb3_layouts,
         "truetype_layouts": report.truetype_layouts,
+        "sprites_layouts": report.sprites_layouts,
         "skipped_3d_layouts": report.skipped_3d_layouts,
         "exact_hash_dedup_saved": report.exact_hash_dedup_saved,
         "clut_variants_saved": report.clut_variants_saved,

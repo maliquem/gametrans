@@ -286,6 +286,36 @@ pub fn classify_layout_auto(
         );
     }
 
+    // Sprites (characters, enemies, NPCs, field sprites, animation sheets) -> separate & skip upscale unless explicitly enabled!
+    let is_sprite_hint = [
+        "sprite", "char_", "battle_char", "enemy", "npc_", "chr_", "spr_", "0x100110",
+        "0x100120", "0x100121", "0x100122", "0x100100", "tag_100110", "tag_100120",
+    ]
+    .iter()
+    .any(|kw| lower_name.contains(kw));
+    let looks_like_palette_sprite_sheet = !has_text
+        && !is_169
+        && layout.tile_assembly.is_none()
+        && layout.has_alpha
+        && rep_tex.map(|t| t.bpp <= 8).unwrap_or(false)
+        && layout.width <= 256
+        && layout.height <= 256
+        && layout.variantes.len() >= 4
+        && ![
+            "ui", "menu", "frame", "border", "window", "icon", "cursor", "btn", "button",
+            "title", "logo", "portrait", "face",
+        ]
+        .iter()
+        .any(|kw| lower_name.contains(kw));
+    if !has_text && !is_169 && (is_sprite_hint || looks_like_palette_sprite_sheet) {
+        return (
+            TextureTypeId::Sprite,
+            UpscaleEngine::SkipSprite,
+            "Character/enemy/object sprite -> skip upscale and place in separate sprites/ folder"
+                .into(),
+        );
+    }
+
     // 3D repetitive textures -> Skip NB3, route to Local/Colab upscaler!
     let is_3d_hint = [
         "wall", "floor", "ground", "terrain", "grass", "rock", "stone", "bark", "dirt", "sand",
@@ -435,6 +465,8 @@ pub struct UpscalePlanOptions {
     pub pilot_only: bool,
     pub only_rejected: bool,
     pub include_3d: bool,
+    #[serde(default)]
+    pub include_sprites: bool,
     pub type_overrides: BTreeMap<String, TextureTypeId>,
     pub engine_overrides: BTreeMap<String, UpscaleEngine>,
 }
@@ -448,6 +480,7 @@ impl Default for UpscalePlanOptions {
             pilot_only: false,
             only_rejected: false,
             include_3d: false,
+            include_sprites: false,
             type_overrides: BTreeMap::new(),
             engine_overrides: BTreeMap::new(),
         }
@@ -484,6 +517,8 @@ pub struct UpscalePlanReport {
     pub unique_layouts: usize,
     pub nb3_layouts: usize,
     pub truetype_layouts: usize,
+    #[serde(default)]
+    pub sprites_layouts: usize,
     pub skipped_3d_layouts: usize,
     pub exact_hash_dedup_saved: usize,
     pub clut_variants_saved: usize,
@@ -541,6 +576,7 @@ pub fn build_upscale_plan(
     let mut exact_dedup_saved = 0usize;
     let mut clut_variants_saved = 0usize;
     let mut truetype_layouts = 0usize;
+    let mut sprites_layouts = 0usize;
     let mut skipped_3d_layouts = 0usize;
 
     let mut candidate_indices: Vec<usize> = Vec::new();
@@ -562,6 +598,8 @@ pub fn build_upscale_plan(
             .copied()
             .unwrap_or_else(|| {
                 if opts.include_3d && tex_type == TextureTypeId::Skip3d {
+                    UpscaleEngine::Nb3
+                } else if opts.include_sprites && tex_type == TextureTypeId::Sprite {
                     UpscaleEngine::Nb3
                 } else if tex_type == auto_type {
                     auto_engine
@@ -627,6 +665,10 @@ pub fn build_upscale_plan(
         match engine {
             UpscaleEngine::TrueType => {
                 truetype_layouts += 1;
+                continue;
+            }
+            UpscaleEngine::SkipSprite => {
+                sprites_layouts += 1;
                 continue;
             }
             UpscaleEngine::Skip3d => {
@@ -837,6 +879,7 @@ pub fn build_upscale_plan(
         unique_layouts: layouts.len(),
         nb3_layouts: candidate_indices.len(),
         truetype_layouts,
+        sprites_layouts,
         skipped_3d_layouts,
         exact_hash_dedup_saved: exact_dedup_saved,
         clut_variants_saved,
@@ -1569,4 +1612,176 @@ pub fn write_qa_report(
     }
     fs::write(out_path, serde_json::to_string_pretty(&report)?)?;
     Ok(out_path.to_path_buf())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClassifyReport {
+    pub total_layouts: usize,
+    pub total_textures: usize,
+    pub assembled_layouts: usize,
+    pub sprites_separated: usize,
+    pub upscale_candidates: usize,
+    pub truetype_layouts: usize,
+    pub skipped_3d_layouts: usize,
+    pub counts_by_type: BTreeMap<String, usize>,
+    pub folders: BTreeMap<String, String>,
+    pub report_json_path: String,
+    pub catalog_tsv_path: String,
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Classify all unique texture layouts (`T1..T8`, `Sprite`, `Skip3D`), persist types/engines onto `layouts`,
+/// and populate physically separated category folders (`05_sprites_separados/` strictly isolated from upscale).
+pub fn classify_and_separate_textures(
+    textures: &[TextureRecord],
+    layouts: &mut [TextureLayout],
+    type_overrides: &BTreeMap<String, TextureTypeId>,
+    engine_overrides: &BTreeMap<String, UpscaleEngine>,
+    out_dir: &Path,
+) -> Result<ClassifyReport> {
+    let tex_by_id: BTreeMap<&str, &TextureRecord> =
+        textures.iter().map(|t| (t.id.as_str(), t)).collect();
+
+    let buckets = [
+        ("01_upscale_art_backgrounds", out_dir.join("01_upscale_art_backgrounds")),
+        ("02_upscale_ui_logos", out_dir.join("02_upscale_ui_logos")),
+        ("03_truetype_hud_fonts", out_dir.join("03_truetype_hud_fonts")),
+        ("04_3d_local", out_dir.join("04_3d_local")),
+        ("05_sprites_separados", out_dir.join("05_sprites_separados")),
+    ];
+    for (_, dir) in &buckets {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut counts_by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tsv_lines = vec![
+        "key\trep_texture_id\tsource_path\twidth\theight\tvariants\tassembled\ttype_code\tengine\tbucket\treason"
+            .to_string(),
+    ];
+    let mut assembled_layouts = 0usize;
+    let mut sprites_separated = 0usize;
+    let mut upscale_candidates = 0usize;
+    let mut truetype_layouts = 0usize;
+    let mut skipped_3d_layouts = 0usize;
+
+    for lyt in layouts.iter_mut() {
+        let rep_tex = tex_by_id.get(lyt.rep_texture_id.as_str()).copied();
+        let (auto_type, auto_engine, reason) = classify_layout_auto(lyt, rep_tex);
+        let tex_type = type_overrides.get(&lyt.key).copied().unwrap_or(auto_type);
+        let engine = engine_overrides
+            .get(&lyt.key)
+            .or_else(|| engine_overrides.get(tex_type.as_code()))
+            .copied()
+            .unwrap_or_else(|| {
+                if tex_type == auto_type {
+                    auto_engine
+                } else {
+                    tex_type.default_engine()
+                }
+            });
+
+        lyt.texture_type = tex_type;
+        lyt.upscale_engine = engine;
+        *counts_by_type
+            .entry(tex_type.as_code().to_string())
+            .or_insert(0) += 1;
+
+        if lyt.tile_assembly.is_some() {
+            assembled_layouts += 1;
+        }
+
+        let bucket_name = match tex_type {
+            TextureTypeId::T1Art | TextureTypeId::T1Wide169 => "01_upscale_art_backgrounds",
+            TextureTypeId::T2UiFrame
+            | TextureTypeId::T3SmallIcon
+            | TextureTypeId::T4UiButtonsText
+            | TextureTypeId::T6LogoWord => "02_upscale_ui_logos",
+            TextureTypeId::T5DenseHud
+            | TextureTypeId::T7ProseCalligraphy
+            | TextureTypeId::T8BitmapFont => "03_truetype_hud_fonts",
+            TextureTypeId::Skip3d => "04_3d_local",
+            TextureTypeId::Sprite => "05_sprites_separados",
+        };
+
+        match engine {
+            UpscaleEngine::Nb3 | UpscaleEngine::Nb3Translated => upscale_candidates += 1,
+            UpscaleEngine::TrueType => truetype_layouts += 1,
+            UpscaleEngine::SkipSprite => sprites_separated += 1,
+            UpscaleEngine::Skip3d => skipped_3d_layouts += 1,
+        }
+
+        let src_path = Path::new(layout_source_path(lyt));
+        let dst_dir = out_dir.join(bucket_name);
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png");
+        let rep_name = format!(
+            "{}_{}x{}_{}.{}",
+            lyt.key,
+            lyt.width,
+            lyt.height,
+            tex_type.as_code().to_ascii_lowercase().replace('-', "_"),
+            ext
+        );
+        link_or_copy(src_path, &dst_dir.join(rep_name))?;
+
+        let rel_src = rep_tex
+            .map(|t| t.source_path.as_str())
+            .unwrap_or(&lyt.arquivo_rep);
+        tsv_lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            lyt.key,
+            lyt.rep_texture_id,
+            rel_src.replace('\t', " "),
+            lyt.width,
+            lyt.height,
+            lyt.variantes.len().max(1),
+            lyt.tile_assembly.is_some(),
+            tex_type.as_code(),
+            engine.as_str(),
+            bucket_name,
+            reason.replace('\t', " "),
+        ));
+    }
+
+    let folders: BTreeMap<String, String> = buckets
+        .into_iter()
+        .map(|(k, p)| (k.to_string(), p.to_string_lossy().into_owned()))
+        .collect();
+    let catalog_tsv_path = out_dir.join("classification.tsv");
+    fs::write(&catalog_tsv_path, tsv_lines.join("\n") + "\n")?;
+
+    let report_json_path = out_dir.join("classification_report.json");
+    let report = ClassifyReport {
+        total_layouts: layouts.len(),
+        total_textures: textures.len(),
+        assembled_layouts,
+        sprites_separated,
+        upscale_candidates,
+        truetype_layouts,
+        skipped_3d_layouts,
+        counts_by_type,
+        folders,
+        report_json_path: report_json_path.to_string_lossy().into_owned(),
+        catalog_tsv_path: catalog_tsv_path.to_string_lossy().into_owned(),
+    };
+    fs::write(&report_json_path, serde_json::to_string_pretty(&report)?)?;
+
+    Ok(report)
 }

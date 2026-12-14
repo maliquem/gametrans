@@ -1,4 +1,4 @@
-use crate::formats::{DecodedTexture, decode_any_texture};
+use crate::formats::{DecodedTexture, decode_any_texture, decode_tim_with_cluts, extract_tim_cluts};
 use crate::media::{
     ContainerProfile, DiscImageReader, carve_textures_from_bytes, decompress_by_name,
 };
@@ -55,17 +55,33 @@ pub struct TilesConfig {
     pub groups: Vec<TileGroupRule>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TileGroupRule {
     pub group_id: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
     pub slices: Vec<TileRuleSlice>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TileRuleSlice {
     pub pattern: String,
     pub x: u32,
     pub y: u32,
+    #[serde(default)]
+    pub src_x: u32,
+    #[serde(default)]
+    pub src_y: u32,
+    #[serde(default)]
+    pub src_w: u32,
+    #[serde(default)]
+    pub src_h: u32,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -181,8 +197,14 @@ pub fn extract_textures(
     fs::create_dir_all(&raw_png_dir)?;
     fs::create_dir_all(&assembled_dir)?;
 
-    let mut raw_items: Vec<(String, Option<String>, Option<u64>, Option<u64>, DecodedTexture)> =
-        Vec::new();
+    let mut raw_items: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<u64>,
+        Option<u64>,
+        DecodedTexture,
+    )> = Vec::new();
 
     // 1. Optional declarative container profile (`game.toml`)
     if let Some(prof_path) = &opts.container_profile
@@ -206,6 +228,7 @@ pub fn extract_textures(
                     for d in decoded {
                         raw_items.push((
                             entry.name.clone(),
+                            None,
                             Some(cont_path.to_string_lossy().into_owned()),
                             Some(entry.offset),
                             Some(entry.size),
@@ -243,8 +266,10 @@ pub fn extract_textures(
                         && let Ok(list) = decode_any_texture(&bytes, &fext)
                     {
                         for d in list {
+                            let cgroup = f.path.rsplit_once('/').map(|(p, _)| p.to_string());
                             raw_items.push((
                                 f.path.clone(),
+                                cgroup,
                                 Some(source.to_string_lossy().into_owned()),
                                 Some((f.lba as u64) * (reader.geometry.sector_size as u64)),
                                 Some(f.size as u64),
@@ -255,6 +280,7 @@ pub fn extract_textures(
                         for carved in carve_textures_from_bytes(&bytes) {
                             raw_items.push((
                                 format!("{}@0x{:x}", f.path, carved.offset),
+                                Some(f.path.clone()),
                                 Some(source.to_string_lossy().into_owned()),
                                 Some(carved.offset),
                                 Some(carved.byte_len as u64),
@@ -269,6 +295,7 @@ pub fn extract_textures(
                 for carved in carve_textures_from_bytes(&bytes) {
                     raw_items.push((
                         format!("carved@0x{:x}", carved.offset),
+                        Some("carved".into()),
                         Some(source.to_string_lossy().into_owned()),
                         Some(carved.offset),
                         Some(carved.byte_len as u64),
@@ -284,12 +311,13 @@ pub fn extract_textures(
                 .unwrap_or_else(|| "texture".into());
             if let Ok(list) = decode_any_texture(&bytes, &ext) {
                 for d in list {
-                    raw_items.push((name.clone(), None, None, Some(bytes.len() as u64), d));
+                    raw_items.push((name.clone(), None, None, None, Some(bytes.len() as u64), d));
                 }
             } else if opts.carve_unknown_binaries {
                 for carved in carve_textures_from_bytes(&bytes) {
                     raw_items.push((
                         format!("{name}@0x{:x}", carved.offset),
+                        Some(name.clone()),
                         Some(source.to_string_lossy().into_owned()),
                         Some(carved.offset),
                         Some(carved.byte_len as u64),
@@ -306,45 +334,120 @@ pub fn extract_textures(
             .map(|e| e.into_path())
             .collect();
 
+        // Pre-collect CLUT palettes from sibling `.tim` files in the same container directory
+        // so CLUT-less VRAM continuation strips inherit exact colors instead of grayscale!
+        let mut sibling_cluts: BTreeMap<(String, u8), Vec<Vec<[u8; 4]>>> = BTreeMap::new();
+        for path in &all_files {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "tim" {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(path)
+                && let Some((bpp, cluts)) = extract_tim_cluts(&bytes)
+                && !cluts.is_empty()
+            {
+                let parent_rel = path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(source).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                sibling_cluts
+                    .entry((parent_rel, bpp))
+                    .or_insert(cluts);
+            }
+        }
+
         let carved_flag = opts.carve_unknown_binaries;
-        let extracted_batches: Vec<Vec<(String, Option<String>, Option<u64>, Option<u64>, DecodedTexture)>> =
-            all_files
-                .par_iter()
-                .map(|path| {
-                    let mut local = Vec::new();
-                    let rel = path
-                        .strip_prefix(source)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let Ok(bytes) = fs::read(path) else {
-                        return local;
-                    };
-                    if is_direct_texture_ext(&ext) {
-                        if let Ok(list) = decode_any_texture(&bytes, &ext) {
-                            for d in list {
-                                local.push((rel.clone(), None, None, Some(bytes.len() as u64), d));
-                            }
-                        }
-                    } else if carved_flag && matches!(ext.as_str(), "bin" | "dat" | "pak" | "arc" | "img" | "raw") {
-                        for carved in carve_textures_from_bytes(&bytes) {
+        let extracted_batches: Vec<
+            Vec<(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<u64>,
+                Option<u64>,
+                DecodedTexture,
+            )>,
+        > = all_files
+            .par_iter()
+            .map(|path| {
+                let mut local = Vec::new();
+                let rel = path
+                    .strip_prefix(source)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let cgroup = path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(source).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty());
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let Ok(bytes) = fs::read(path) else {
+                    return local;
+                };
+                if ext == "tim" {
+                    let bpp_hint = bytes
+                        .get(4)
+                        .map(|f| match f & 0x03 {
+                            0 => 4u8,
+                            1 => 8u8,
+                            2 => 16u8,
+                            _ => 24u8,
+                        })
+                        .unwrap_or(0);
+                    let fb = sibling_cluts
+                        .get(&(cgroup.clone().unwrap_or_default(), bpp_hint))
+                        .map(Vec::as_slice);
+                    if let Ok(list) = decode_tim_with_cluts(&bytes, fb) {
+                        for d in list {
                             local.push((
-                                format!("{rel}@0x{:x}", carved.offset),
-                                Some(rel.clone()),
-                                Some(carved.offset),
-                                Some(carved.byte_len as u64),
-                                carved.decoded,
+                                rel.clone(),
+                                cgroup.clone(),
+                                None,
+                                None,
+                                Some(bytes.len() as u64),
+                                d,
                             ));
                         }
                     }
-                    local
-                })
-                .collect();
+                } else if is_direct_texture_ext(&ext) {
+                    if let Ok(list) = decode_any_texture(&bytes, &ext) {
+                        for d in list {
+                            local.push((
+                                rel.clone(),
+                                cgroup.clone(),
+                                None,
+                                None,
+                                Some(bytes.len() as u64),
+                                d,
+                            ));
+                        }
+                    }
+                } else if carved_flag
+                    && matches!(ext.as_str(), "bin" | "dat" | "pak" | "arc" | "img" | "raw")
+                {
+                    for carved in carve_textures_from_bytes(&bytes) {
+                        local.push((
+                            format!("{rel}@0x{:x}", carved.offset),
+                            Some(rel.clone()),
+                            Some(rel.clone()),
+                            Some(carved.offset),
+                            Some(carved.byte_len as u64),
+                            carved.decoded,
+                        ));
+                    }
+                }
+                local
+            })
+            .collect();
 
         for batch in extracted_batches {
             raw_items.extend(batch);
@@ -352,10 +455,12 @@ pub fn extract_textures(
     }
 
     // Sort deterministically before assigning IDs and writing canonical RGBA PNGs.
-    raw_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.4.clut_index.cmp(&b.4.clut_index)));
+    raw_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.5.clut_index.cmp(&b.5.clut_index)));
 
     let mut textures: Vec<TextureRecord> = Vec::with_capacity(raw_items.len());
-    for (idx, (src_name, cont_path, cont_off, cont_len, dec)) in raw_items.into_iter().enumerate() {
+    for (idx, (src_name, cgroup, cont_path, cont_off, cont_len, dec)) in
+        raw_items.into_iter().enumerate()
+    {
         let stem = sanitize_id(&src_name);
         let id = if dec.clut_index > 0 {
             format!("{:04}_{}_clut{}", idx + 1, stem, dec.clut_index)
@@ -384,6 +489,9 @@ pub fn extract_textures(
             has_alpha: dec.has_alpha,
             ps2_alpha: dec.ps2_alpha,
             clut_index: dec.clut_index,
+            vram_x: dec.vram_x,
+            vram_y: dec.vram_y,
+            container_group: cgroup,
             container_path: cont_path,
             container_offset: cont_off,
             container_len: cont_len,
@@ -497,10 +605,25 @@ pub fn cluster_textures_to_layouts(
         .map(|a| (a.group_id.clone(), a))
         .collect();
 
+    // Cluster multi-CLUT variants of identical assembled geometries by assembled image silhouette hash.
+    let mut tile_sil_cache: BTreeMap<String, String> = BTreeMap::new();
+    for a in tile_assemblies {
+        let key = if let Ok(im) = image::open(&a.assembled_orig_path) {
+            let sh = compute_silhouette_hash(&im.to_rgba8());
+            format!("tile_sil_{}", &sh[..12])
+        } else {
+            format!("tile_{}", a.group_id)
+        };
+        tile_sil_cache.insert(a.group_id.clone(), key);
+    }
+
     let mut groups: BTreeMap<String, Vec<&TextureRecord>> = BTreeMap::new();
     for t in textures {
         let key = if let Some(gid) = &t.tile_group_id {
-            format!("tile_{gid}")
+            tile_sil_cache
+                .get(gid)
+                .cloned()
+                .unwrap_or_else(|| format!("tile_{gid}"))
         } else {
             t.layout_key.clone()
         };
@@ -509,37 +632,72 @@ pub fn cluster_textures_to_layouts(
 
     let mut layouts = Vec::with_capacity(groups.len());
     for (idx, (key, members)) in groups.into_iter().enumerate() {
-        // Choose highest-contrast/saturation CLUT variant (`P_0`) as representative for Nano Banana 3!
-        let rep = if members.len() > 1 && members[0].tile_group_id.is_none() {
-            members
-                .iter()
-                .copied()
-                .max_by(|a, b| {
-                    let sa = image::open(&a.extracted_png)
-                        .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
-                        .unwrap_or(0.0);
-                    let sb = image::open(&b.extracted_png)
-                        .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
-                        .unwrap_or(0.0);
-                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(members[0])
-        } else {
-            members[0]
-        };
-        let tile_spec = rep
-            .tile_group_id
-            .as_ref()
-            .and_then(|g| tile_map.get(g).copied().cloned());
+        let mut tile_specs_for_group: Vec<&TileAssemblySpec> = Vec::new();
+        let mut seen_gids = std::collections::BTreeSet::new();
+        for m in &members {
+            if let Some(ref gid) = m.tile_group_id
+                && seen_gids.insert(gid.as_str())
+                && let Some(ts) = tile_map.get(gid)
+            {
+                tile_specs_for_group.push(*ts);
+            }
+        }
 
-        let (arquivo_rep, width, height) = if let Some(ref ts) = tile_spec {
-            (ts.assembled_orig_path.clone(), ts.width, ts.height)
-        } else {
-            (rep.extracted_png.clone(), rep.width, rep.height)
-        };
+        let (rep, tile_spec, arquivo_rep, width, height, variantes) =
+            if !tile_specs_for_group.is_empty() {
+                let best_ts = tile_specs_for_group
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| {
+                        let sa = image::open(&a.assembled_orig_path)
+                            .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                            .unwrap_or(0.0);
+                        let sb = image::open(&b.assembled_orig_path)
+                            .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                            .unwrap_or(0.0);
+                        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(tile_specs_for_group[0]);
+                let rep = members
+                    .iter()
+                    .copied()
+                    .find(|m| m.tile_group_id.as_deref() == Some(best_ts.group_id.as_str()))
+                    .unwrap_or(members[0]);
+                let vars: Vec<String> = tile_specs_for_group
+                    .iter()
+                    .map(|ts| ts.assembled_orig_path.clone())
+                    .collect();
+                (
+                    rep,
+                    Some(best_ts.clone()),
+                    best_ts.assembled_orig_path.clone(),
+                    best_ts.width,
+                    best_ts.height,
+                    vars,
+                )
+            } else {
+                let rep = if members.len() > 1 {
+                    members
+                        .iter()
+                        .copied()
+                        .max_by(|a, b| {
+                            let sa = image::open(&a.extracted_png)
+                                .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                                .unwrap_or(0.0);
+                            let sb = image::open(&b.extracted_png)
+                                .map(|im| crate::upscale::score_clut_representative(&im.to_rgba8()))
+                                .unwrap_or(0.0);
+                            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .unwrap_or(members[0])
+                } else {
+                    members[0]
+                };
+                let vars = members.iter().map(|m| m.extracted_png.clone()).collect();
+                (rep, None, rep.extracted_png.clone(), rep.width, rep.height, vars)
+            };
 
-        let variantes: Vec<String> = members.iter().map(|m| m.extracted_png.clone()).collect();
-        let is_169 = rep.is_169_candidate;
+        let is_169 = is_4_3_outpaint_candidate(width, height, members.iter().any(|m| m.has_alpha));
         let wide_w = if is_169 {
             let w = ((height as f32) * (16.0 / 9.0)).round() as u32;
             (w + (w % 2)).max(width + 2)
@@ -596,50 +754,74 @@ pub fn cluster_textures_to_layouts(
     layouts
 }
 
-/// Detect split-screen tiles (from `tiles.toml` or `*_r{row}_c{col}` naming) and assemble full-screen previews.
+/// Detect multi-part/split textures (`tiles.toml`, `*_r{row}_c{col}`, `*_part{n}`, or contiguous PS1 VRAM strips)
+/// and assemble full composite canvases BEFORE classification & upscaling.
 pub fn detect_and_assemble_tiles(
     textures: &mut [TextureRecord],
     cfg: Option<&TilesConfig>,
     assembled_dir: &Path,
 ) -> Result<Vec<TileAssemblySpec>> {
     let mut specs = Vec::new();
+    let mut claimed_indices = std::collections::BTreeSet::new();
 
-    // 1. Explicit `tiles.toml` groups
+    // 1. Explicit `tiles.toml` groups (supports cropped sub-rects src_x/y/w/h + flip_x/flip_y)
     if let Some(tc) = cfg {
         for g in &tc.groups {
             let mut slices = Vec::new();
+            let mut local_idxs = Vec::new();
             for rule in &g.slices {
-                if let Some(t) = textures
-                    .iter_mut()
-                    .find(|t| t.source_path.contains(&rule.pattern) || t.id.contains(&rule.pattern))
+                if let Some((tidx, t)) = textures
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.source_path.contains(&rule.pattern) || t.id.contains(&rule.pattern))
                 {
-                    t.tile_group_id = Some(g.group_id.clone());
+                    let sw = if rule.src_w > 0 { rule.src_w } else { t.width };
+                    let sh = if rule.src_h > 0 { rule.src_h } else { t.height };
+                    local_idxs.push(tidx);
                     slices.push(TileSlice {
                         texture_id: t.id.clone(),
                         file_path: t.extracted_png.clone(),
                         x: rule.x,
                         y: rule.y,
-                        w: t.width,
-                        h: t.height,
+                        w: sw,
+                        h: sh,
+                        src_x: rule.src_x,
+                        src_y: rule.src_y,
+                        src_w: rule.src_w,
+                        src_h: rule.src_h,
+                        flip_x: rule.flip_x,
+                        flip_y: rule.flip_y,
                     });
                 }
             }
             if slices.len() >= 2 {
-                let spec = build_and_save_assembly(&g.group_id, slices, assembled_dir)?;
+                for tidx in local_idxs {
+                    claimed_indices.insert(tidx);
+                    if textures[tidx].tile_group_id.is_none() {
+                        textures[tidx].tile_group_id = Some(g.group_id.clone());
+                    }
+                }
+                let spec = build_and_save_assembly(
+                    &g.group_id,
+                    slices,
+                    g.width,
+                    g.height,
+                    assembled_dir,
+                )?;
                 specs.push(spec);
             }
         }
     }
 
-    // 2. Automatic grid pattern detection (`<base>_r<row>_c<col>` or `<base>_tile_<row>_<col>`)
+    // 2. Automatic grid / split-strip pattern detection (`_r<r>_c<c>`, `_tile_<r>_<c>`, `_part<n>`, `_L/_R`, `_top/_bot`)
     static TILE_RE: OnceLock<Regex> = OnceLock::new();
     let re = TILE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(.+?)(?:_r(\d+)_c(\d+)|_tile_(\d+)_(\d+))(?:\.[^.]+)?$").unwrap()
+        Regex::new(r"(?i)^(.+?)(?:_r(\d+)_c(\d+)|_tile_(\d+)_(\d+)|_(?:part|p)(\d+)|_(top|bot|bottom|left|right|L|R))(?:\.[^.]+)?$").unwrap()
     });
 
     let mut auto_groups: BTreeMap<String, Vec<(u32, u32, usize)>> = BTreeMap::new();
     for (idx, t) in textures.iter().enumerate() {
-        if t.tile_group_id.is_some() {
+        if claimed_indices.contains(&idx) || t.tile_group_id.is_some() {
             continue;
         }
         let fname = Path::new(&t.source_path)
@@ -647,18 +829,40 @@ pub fn detect_and_assemble_tiles(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| t.source_path.clone());
         if let Some(caps) = re.captures(&fname) {
-            let base = caps.get(1).map(|m| m.as_str()).unwrap_or("group").to_string();
-            let row: u32 = caps
-                .get(2)
-                .or_else(|| caps.get(4))
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
-            let col: u32 = caps
-                .get(3)
-                .or_else(|| caps.get(5))
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
-            auto_groups.entry(base).or_default().push((row, col, idx));
+            let base = caps.get(1).map(|m| m.as_str()).unwrap_or("group");
+            let group_key = if t.clut_index > 0 {
+                format!("{base}_clut{}", t.clut_index)
+            } else {
+                base.to_string()
+            };
+            let (row, col) = if caps.get(2).is_some() || caps.get(4).is_some() {
+                let r = caps
+                    .get(2)
+                    .or_else(|| caps.get(4))
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                let c = caps
+                    .get(3)
+                    .or_else(|| caps.get(5))
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                (r, c)
+            } else if let Some(part) = caps.get(6).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                (part, 0)
+            } else {
+                let tag = caps
+                    .get(7)
+                    .map(|m| m.as_str().to_ascii_lowercase())
+                    .unwrap_or_default();
+                match tag.as_str() {
+                    "top" => (0, 0),
+                    "bot" | "bottom" => (1, 0),
+                    "left" | "l" => (0, 0),
+                    "right" | "r" => (0, 1),
+                    _ => (0, 0),
+                }
+            };
+            auto_groups.entry(group_key).or_default().push((row, col, idx));
         }
     }
 
@@ -667,7 +871,6 @@ pub fn detect_and_assemble_tiles(
             continue;
         }
         items.sort_by_key(|&(r, c, _)| (r, c));
-        // Compute tile offsets per row/col from actual tile widths/heights.
         let mut col_widths: BTreeMap<u32, u32> = BTreeMap::new();
         let mut row_heights: BTreeMap<u32, u32> = BTreeMap::new();
         for &(r, c, idx) in &items {
@@ -698,6 +901,7 @@ pub fn detect_and_assemble_tiles(
         let gid = sanitize_id(&base);
         let mut slices = Vec::new();
         for (r, c, idx) in items {
+            claimed_indices.insert(idx);
             let t = &mut textures[idx];
             t.tile_group_id = Some(gid.clone());
             slices.push(TileSlice {
@@ -707,10 +911,139 @@ pub fn detect_and_assemble_tiles(
                 y: row_y[&r],
                 w: t.width,
                 h: t.height,
+                ..Default::default()
             });
         }
-        let spec = build_and_save_assembly(&gid, slices, assembled_dir)?;
+        let spec = build_and_save_assembly(&gid, slices, None, None, assembled_dir)?;
         specs.push(spec);
+    }
+
+    // 3. PS1/PS2 contiguous VRAM strip auto-assembly within the same `(container_group, bpp, clut_index)`
+    let mut vram_buckets: BTreeMap<(String, u8, u16), Vec<usize>> = BTreeMap::new();
+    for (idx, t) in textures.iter().enumerate() {
+        if claimed_indices.contains(&idx) || t.tile_group_id.is_some() {
+            continue;
+        }
+        if t.vram_x.is_some()
+            && t.vram_y.is_some()
+            && let Some(ref cg) = t.container_group
+        {
+            vram_buckets
+                .entry((cg.clone(), t.bpp, t.clut_index))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    for ((cg, bpp, clut_idx), indices) in vram_buckets {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut by_col: BTreeMap<(u16, u32), Vec<usize>> = BTreeMap::new();
+        for &idx in &indices {
+            let t = &textures[idx];
+            by_col
+                .entry((t.vram_x.unwrap_or(0), t.width))
+                .or_default()
+                .push(idx);
+        }
+        for ((vx, w), mut col_idxs) in by_col {
+            if col_idxs.len() < 2 || col_idxs.len() > 16 {
+                continue;
+            }
+            col_idxs.sort_by_key(|&i| textures[i].vram_y.unwrap_or(0));
+            let base_vy = textures[col_idxs[0]].vram_y.unwrap_or(0);
+            let mut expected_vy = base_vy;
+            let mut total_h = 0u32;
+            let mut valid = true;
+            for &i in &col_idxs {
+                let vy = textures[i].vram_y.unwrap_or(0);
+                if vy != expected_vy {
+                    valid = false;
+                    break;
+                }
+                total_h += textures[i].height;
+                expected_vy = expected_vy.saturating_add(textures[i].height as u16);
+            }
+            if !valid || total_h > 2048 || w > 2048 {
+                continue;
+            }
+            let gid = sanitize_id(&format!("vram_{cg}_x{vx}_c{clut_idx}"));
+            let mut slices = Vec::with_capacity(col_idxs.len());
+            let mut cur_y = 0u32;
+            for i in col_idxs {
+                claimed_indices.insert(i);
+                let t = &mut textures[i];
+                t.tile_group_id = Some(gid.clone());
+                slices.push(TileSlice {
+                    texture_id: t.id.clone(),
+                    file_path: t.extracted_png.clone(),
+                    x: 0,
+                    y: cur_y,
+                    w: t.width,
+                    h: t.height,
+                    ..Default::default()
+                });
+                cur_y += t.height;
+            }
+            let spec = build_and_save_assembly(&gid, slices, Some(w), Some(total_h), assembled_dir)?;
+            specs.push(spec);
+        }
+
+        let mut by_row: BTreeMap<(u16, u32), Vec<usize>> = BTreeMap::new();
+        for &idx in &indices {
+            if claimed_indices.contains(&idx) {
+                continue;
+            }
+            let t = &textures[idx];
+            by_row
+                .entry((t.vram_y.unwrap_or(0), t.height))
+                .or_default()
+                .push(idx);
+        }
+        for ((vy, h), mut row_idxs) in by_row {
+            if row_idxs.len() < 2 || row_idxs.len() > 16 {
+                continue;
+            }
+            row_idxs.sort_by_key(|&i| textures[i].vram_x.unwrap_or(0));
+            let base_vx = textures[row_idxs[0]].vram_x.unwrap_or(0);
+            let mut expected_vx = base_vx;
+            let mut total_w = 0u32;
+            let mut valid = true;
+            for &i in &row_idxs {
+                let vx = textures[i].vram_x.unwrap_or(0);
+                let stride_words = ((textures[i].width * (bpp as u32)) / 16) as u16;
+                if vx != expected_vx || stride_words == 0 {
+                    valid = false;
+                    break;
+                }
+                total_w += textures[i].width;
+                expected_vx = expected_vx.saturating_add(stride_words);
+            }
+            if !valid || total_w > 2048 || h > 2048 {
+                continue;
+            }
+            let gid = sanitize_id(&format!("vram_{cg}_y{vy}_c{clut_idx}"));
+            let mut slices = Vec::with_capacity(row_idxs.len());
+            let mut cur_x = 0u32;
+            for i in row_idxs {
+                claimed_indices.insert(i);
+                let t = &mut textures[i];
+                t.tile_group_id = Some(gid.clone());
+                slices.push(TileSlice {
+                    texture_id: t.id.clone(),
+                    file_path: t.extracted_png.clone(),
+                    x: cur_x,
+                    y: 0,
+                    w: t.width,
+                    h: t.height,
+                    ..Default::default()
+                });
+                cur_x += t.width;
+            }
+            let spec = build_and_save_assembly(&gid, slices, Some(total_w), Some(h), assembled_dir)?;
+            specs.push(spec);
+        }
     }
 
     Ok(specs)
@@ -719,15 +1052,45 @@ pub fn detect_and_assemble_tiles(
 fn build_and_save_assembly(
     group_id: &str,
     slices: Vec<TileSlice>,
+    width_override: Option<u32>,
+    height_override: Option<u32>,
     assembled_dir: &Path,
 ) -> Result<TileAssemblySpec> {
-    let total_w = slices.iter().map(|s| s.x + s.w).max().unwrap_or(1);
-    let total_h = slices.iter().map(|s| s.y + s.h).max().unwrap_or(1);
+    let total_w = width_override
+        .unwrap_or_else(|| slices.iter().map(|s| s.x + s.w).max().unwrap_or(1))
+        .max(1);
+    let total_h = height_override
+        .unwrap_or_else(|| slices.iter().map(|s| s.y + s.h).max().unwrap_or(1))
+        .max(1);
     let mut canvas = RgbaImage::from_pixel(total_w, total_h, Rgba([0, 0, 0, 0]));
 
     for sl in &slices {
-        let piece = image::open(&sl.file_path)?.to_rgba8();
-        imageops::replace(&mut canvas, &piece, sl.x as i64, sl.y as i64);
+        let raw_piece = image::open(&sl.file_path)?.to_rgba8();
+        let mut piece = if sl.src_w > 0 && sl.src_h > 0 {
+            imageops::crop_imm(&raw_piece, sl.src_x, sl.src_y, sl.src_w, sl.src_h).to_image()
+        } else {
+            raw_piece
+        };
+        if sl.flip_x {
+            piece = imageops::flip_horizontal(&piece);
+        }
+        if sl.flip_y {
+            piece = imageops::flip_vertical(&piece);
+        }
+        for (px_x, px_y, src_px) in piece.enumerate_pixels() {
+            if src_px[3] == 0 {
+                continue;
+            }
+            let dx = sl.x + px_x;
+            let dy = sl.y + px_y;
+            if dx < total_w && dy < total_h {
+                if src_px[3] >= 250 {
+                    canvas.put_pixel(dx, dy, *src_px);
+                } else {
+                    imageops::overlay(&mut canvas, &RgbaImage::from_pixel(1, 1, *src_px), dx as i64, dy as i64);
+                }
+            }
+        }
     }
 
     let out_png = assembled_dir.join(format!("{group_id}_assembled.png"));
@@ -743,7 +1106,7 @@ fn build_and_save_assembly(
     })
 }
 
-/// Re-slice a translated full-screen assembled image back into individual game tile pieces (supports 1x or 4x scale).
+/// Re-slice a translated/upscaled assembled image back into individual game tile pieces or source sheets (supports 1x or 4x scale).
 pub fn reslice_tiles(
     assembled_img: &RgbaImage,
     spec: &TileAssemblySpec,
@@ -762,16 +1125,79 @@ pub fn reslice_tiles(
         assembled_img.clone()
     };
 
-    let mut out = Vec::with_capacity(spec.slices.len());
-    for sl in &spec.slices {
-        let sx = sl.x * scale_factor;
-        let sy = sl.y * scale_factor;
-        let sw = sl.w * scale_factor;
-        let sh = sl.h * scale_factor;
-        let sub = imageops::crop_imm(&source, sx, sy, sw, sh).to_image();
-        out.push((sl.texture_id.clone(), sub));
+    let uses_subrects = spec
+        .slices
+        .iter()
+        .any(|s| s.src_w > 0 || s.src_h > 0 || s.flip_x || s.flip_y);
+
+    if !uses_subrects {
+        let mut out = Vec::with_capacity(spec.slices.len());
+        for sl in &spec.slices {
+            let sub = imageops::crop_imm(
+                &source,
+                sl.x * scale_factor,
+                sl.y * scale_factor,
+                sl.w * scale_factor,
+                sl.h * scale_factor,
+            )
+            .to_image();
+            out.push((sl.texture_id.clone(), sub));
+        }
+        return Ok(out);
     }
-    Ok(out)
+
+    let mut sheets: BTreeMap<String, RgbaImage> = BTreeMap::new();
+    for sl in &spec.slices {
+        let mut sub = imageops::crop_imm(
+            &source,
+            sl.x * scale_factor,
+            sl.y * scale_factor,
+            sl.w * scale_factor,
+            sl.h * scale_factor,
+        )
+        .to_image();
+        if sl.flip_x {
+            sub = imageops::flip_horizontal(&sub);
+        }
+        if sl.flip_y {
+            sub = imageops::flip_vertical(&sub);
+        }
+
+        if sl.src_w == 0 || sl.src_h == 0 {
+            sheets.insert(sl.texture_id.clone(), sub);
+            continue;
+        }
+
+        let sheet = sheets.entry(sl.texture_id.clone()).or_insert_with(|| {
+            if let Ok(orig) = image::open(&sl.file_path) {
+                let rgba = orig.to_rgba8();
+                if scale_factor > 1 {
+                    imageops::resize(
+                        &rgba,
+                        rgba.width() * scale_factor,
+                        rgba.height() * scale_factor,
+                        imageops::FilterType::Lanczos3,
+                    )
+                } else {
+                    rgba
+                }
+            } else {
+                RgbaImage::from_pixel(
+                    (sl.src_x + sl.src_w) * scale_factor,
+                    (sl.src_y + sl.src_h) * scale_factor,
+                    Rgba([0, 0, 0, 0]),
+                )
+            }
+        });
+        imageops::replace(
+            sheet,
+            &sub,
+            (sl.src_x * scale_factor) as i64,
+            (sl.src_y * scale_factor) as i64,
+        );
+    }
+
+    Ok(sheets.into_iter().collect())
 }
 
 /// Optional legacy fallback: import an old ETE `manifest.json` if the user still has one from a backup.
@@ -827,6 +1253,9 @@ pub fn import_legacy_ete_manifest(manifest_path: &Path) -> Result<Vec<TextureRec
             has_alpha,
             ps2_alpha: false,
             clut_index: 0,
+            vram_x: None,
+            vram_y: None,
+            container_group: None,
             container_path: Some(manifest_path.to_string_lossy().into_owned()),
             container_offset: None,
             container_len: None,
