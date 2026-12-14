@@ -322,13 +322,37 @@ pub fn classify_layout_auto(
         );
     }
 
-    // 3D repetitive textures -> Skip NB3, route to Local/Colab upscaler!
+    // 3D repetitive textures & VRAM stage atlases -> Skip NB3, route to Local/Colab upscaler!
     // Strip "background" first so folder names like `backgrounds/` never false-match `"ground"`.
     let name_no_bg = lower_name.replace("background", "");
     let is_3d_hint = [
-        "wall", "floor", "ground", "terrain", "grass", "rock", "stone", "bark", "dirt", "sand",
-        "water", "skybox", "monster", "weapon", "sword", "armor", "particle", "3d_",
-        "env_", "tile3d",
+        "wall",
+        "floor",
+        "ground",
+        "terrain",
+        "grass",
+        "rock",
+        "stone",
+        "bark",
+        "dirt",
+        "sand",
+        "water",
+        "skybox",
+        "monster",
+        "weapon",
+        "sword",
+        "armor",
+        "particle",
+        "3d_",
+        "_3d",
+        "stages_3d",
+        "battle_stage",
+        "stage_atlas",
+        "field_tile_atlas",
+        "uv_atlas",
+        "terrain_atlas",
+        "env_",
+        "tile3d",
     ]
     .iter()
     .any(|kw| name_no_bg.contains(kw));
@@ -337,6 +361,15 @@ pub fn classify_layout_auto(
             TextureTypeId::Skip3d,
             UpscaleEngine::Skip3d,
             "Repetitive 3D/environment texture -> skip NB3 (route to local/Colab upscaler)".into(),
+        );
+    }
+
+    if (lower_name.contains("credit") || lower_name.contains("staff_roll")) && !is_sprite_hint {
+        return (
+            TextureTypeId::T7ProseCalligraphy,
+            UpscaleEngine::TrueType,
+            "Long prose/calligraphy/credits -> 100% TrueType (0 NB3 calls; prevents char drift)"
+                .into(),
         );
     }
 
@@ -350,7 +383,7 @@ pub fn classify_layout_auto(
     }
 
     if has_text {
-        if text_chars >= 60 || text_lines >= 5 || lower_name.contains("credit") {
+        if text_chars >= 60 || text_lines >= 5 {
             return (
                 TextureTypeId::T7ProseCalligraphy,
                 UpscaleEngine::TrueType,
@@ -380,7 +413,66 @@ pub fn classify_layout_auto(
         );
     }
 
-    // Non-text 2D / UI / Icons / Art
+    // Non-text 2D / UI / Icons / Art: honor explicit Art/Background vs UI semantic hints
+    // so transparent 2D scenarios, cutouts, and character portraits never misroute to UI (`T2`).
+    let is_ui_hint = [
+        "ui/", "ui_", "/menu", "menu_", "menus", "hud", "overlay", "frame", "border", "window",
+        "dialog", "button", "btn_", "cursor", "gauge", "meter", "icon", "logo", "title", "badge",
+        "emblem", "minimap", "disc_prompt", "location_title",
+    ]
+    .iter()
+    .any(|kw| lower_name.contains(kw));
+    let is_art_bg_hint = [
+        "background",
+        "field_scene",
+        "field_extra",
+        "field_room",
+        "backdrop",
+        "scenery",
+        "world_map",
+        "worldmap",
+        "/map",
+        "map_",
+        "portrait",
+        "face",
+        "cutin",
+        "ending",
+        "disc_change",
+        "illustration",
+        "art/",
+        "artwork",
+        "/cg",
+        "_cg",
+        "event_cg",
+        "panorama",
+        "sky",
+    ]
+    .iter()
+    .any(|kw| lower_name.contains(kw));
+
+    if is_art_bg_hint && !is_ui_hint {
+        return (
+            TextureTypeId::T1Art,
+            UpscaleEngine::Nb3,
+            "2D background/art/portrait/CG (alpha-aware) -> NB3 pure 4x remaster".into(),
+        );
+    }
+    if is_ui_hint && !is_art_bg_hint {
+        if layout.has_alpha && layout.width.max(layout.height) <= 48 {
+            return (
+                TextureTypeId::T3SmallIcon,
+                UpscaleEngine::Nb3,
+                "Small pixel-art icon/cursor -> NB3 packed grid (Nearest pre-upscale + chroma)"
+                    .into(),
+            );
+        }
+        return (
+            TextureTypeId::T2UiFrame,
+            UpscaleEngine::Nb3,
+            "UI frame/ornament with transparency -> NB3 + adaptive chroma-key + ATST".into(),
+        );
+    }
+
     if layout.has_alpha {
         if layout.width.max(layout.height) <= 48 {
             return (

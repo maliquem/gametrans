@@ -989,5 +989,40 @@ mod tests {
         let sheet_out = image::open(dual.track_a_files.iter().find(|p| p.contains("shared_sheet")).unwrap()).unwrap().to_rgba8();
         assert_eq!(*sheet_out.get_pixel(4, 4), Rgba([255, 0, 0, 255]));
         assert_eq!(*sheet_out.get_pixel(20, 20), Rgba([0, 255, 0, 255]));
+
+        // Alpha-aware semantic classification: backgrounds/portraits with alpha stay T1Art,
+        // battle_stages/field_tile_atlases route to Skip3d, credits route to TrueType,
+        // and opaque UI plates stay T2UiFrame.
+        let mut tex_bg = ext.textures[0].clone();
+        tex_bg.source_path = "backgrounds/field_scenes/slot_3727.png".into();
+        let mut lyt_bg = layouts[0].clone();
+        lyt_bg.key = "lyt_bg".into();
+        lyt_bg.description = "backgrounds/field_scenes/slot_3727.png".into();
+        lyt_bg.has_alpha = true;
+        lyt_bg.is_169_outpaint = false;
+        lyt_bg.source_text.clear();
+        lyt_bg.tile_assembly = None;
+        lyt_bg.width = 320;
+        lyt_bg.height = 240;
+        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_bg)).0, TextureTypeId::T1Art);
+
+        let mut tex_port = tex_bg.clone();
+        tex_port.source_path = "art/portraits/slot_4808.tim".into();
+        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_port)).0, TextureTypeId::T1Art);
+
+        let mut tex_stage = tex_bg.clone();
+        tex_stage.source_path = "stages_3d/battle_stages/slot_1100.tim".into();
+        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_stage)).0, TextureTypeId::Skip3d);
+
+        let mut tex_cred = tex_bg.clone();
+        tex_cred.source_path = "ui/credits/slot_3633.tim".into();
+        assert_eq!(classify_layout_auto(&lyt_bg, Some(&tex_cred)).0, TextureTypeId::T7ProseCalligraphy);
+
+        let mut tex_ui_opaque = tex_bg.clone();
+        tex_ui_opaque.source_path = "ui/system_menus/slot_0006.tim".into();
+        let mut lyt_ui_opaque = lyt_bg.clone();
+        lyt_ui_opaque.has_alpha = false;
+        lyt_ui_opaque.description = "ui/system_menus/slot_0006.tim".into();
+        assert_eq!(classify_layout_auto(&lyt_ui_opaque, Some(&tex_ui_opaque)).0, TextureTypeId::T2UiFrame);
     }
 }
