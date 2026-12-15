@@ -90,23 +90,47 @@ pub fn generate_texture_conference_html(
             esc_html(l.texture_type.as_code())
         );
 
+        let series_badge = if let Some(ref sid) = l.series_id {
+            format!(r#"<span class="badge series">Série: {}</span>"#, esc_html(sid))
+        } else {
+            String::new()
+        };
+
         let qa_badge = if let Some(qa) = l.uv_qa_for(target_lang) {
             let cls = match qa.status.as_str() {
                 "ok" => "qa-ok",
                 "inspect" => "qa-inspect",
                 _ => "qa-alert",
             };
-            let label = if let Some(mad) = qa.center_mad_169 {
-                format!("16:9 Centro MAD {:.1}", mad)
-            } else if qa.atst_noise_pixels > 0 {
-                format!(
-                    "UV IoU {:.2} · shift {:.1}% · ATST {}px!",
-                    qa.uv_iou, qa.bbox_shift_pct, qa.atst_noise_pixels
-                )
+            let mut parts = Vec::new();
+            if let Some(mad) = qa.center_mad_169 {
+                parts.push(format!("16:9 Centro MAD {:.1}", mad));
             } else {
-                format!("UV IoU {:.2} · shift {:.1}%", qa.uv_iou, qa.bbox_shift_pct)
-            };
-            format!(r#"<span class="badge {cls}">{label}</span>"#)
+                parts.push(format!("UV IoU {:.2} · shift {:.1}%", qa.uv_iou, qa.bbox_shift_pct));
+            }
+            if let Some(de) = qa.color_delta_e {
+                parts.push(format!("ΔE {:.1}", de));
+            }
+            if let Some(lb) = qa.luma_bias
+                && lb.abs() >= 2.0
+            {
+                parts.push(format!("ΔL {:+.1}", lb));
+            }
+            if let Some(sj) = qa.seam_jump
+                && sj >= 1.8
+            {
+                parts.push(format!("seam {:.2}", sj));
+            }
+            if qa.mask_residue_px > 0 {
+                parts.push(format!("mask {}px!", qa.mask_residue_px));
+            }
+            if qa.atst_noise_pixels > 0 {
+                parts.push(format!("ATST {}px!", qa.atst_noise_pixels));
+            }
+            if qa.aligned_dx != 0 || qa.aligned_dy != 0 {
+                parts.push(format!("align ({:+},{:+})", qa.aligned_dx, qa.aligned_dy));
+            }
+            format!(r#"<span class="badge {cls}">{}</span>"#, parts.join(" · "))
         } else {
             String::new()
         };
@@ -183,6 +207,7 @@ pub fn generate_texture_conference_html(
     <div>
       <h2>#{id:03} {rep}
         {type_badge}
+        {series_badge}
         <span class="badge">{cnt} variantes de cor</span>
         <span class="badge font">{font}</span>
         <span class="badge alpha">{alpha}</span>
@@ -192,6 +217,7 @@ pub fn generate_texture_conference_html(
       <p class="sub">{desc} · {w}×{h}px{out_dims}{prev}</p>
     </div>
     <div class="actions">
+      <button type="button" class="btn blink-btn" onclick="toggleBlink('{id}')">Blink Orig (B)</button>
       <button type="button" class="btn approve" onclick="setStatus('{id}', 'aprovado')">✓ Aprovar</button>
       <button type="button" class="btn reject" onclick="setStatus('{id}', 'recusado')">✕ Recusar</button>
     </div>
@@ -202,8 +228,8 @@ pub fn generate_texture_conference_html(
       <div class="frame" onclick="openZoom('{orig_uri}','Original 1× — {rep_js}',true)"><img class="pixelated" src="{orig_uri}" alt="Original {rep}" loading="lazy"></div>
     </figure>
     <figure>
-      <figcaption><span>Melhorada / Traduzida ({lang})</span><a href="{trans_uri}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame" onclick="openZoom('{trans_uri}','Melhorada ({lang}) — {rep_js}',false)"><img src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
+      <figcaption><span class="hd-cap" data-base="Melhorada / Traduzida ({lang})">Melhorada / Traduzida ({lang})</span><a href="{trans_uri}" target="_blank">abrir 1:1</a></figcaption>
+      <div class="frame" onclick="openZoom('{trans_uri}','Melhorada ({lang}) — {rep_js}',false)"><img class="hd-img" data-orig="{orig_uri}" data-trans="{trans_uri}" src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
     </figure>
   </div>
 {extra_details}
@@ -219,6 +245,7 @@ pub fn generate_texture_conference_html(
             rep_js = esc_attr(&rep_name).replace('\\', "\\\\"),
             cnt = var_count,
             type_badge = type_badge,
+            series_badge = series_badge,
             font = esc_html(&l.font_used),
             alpha = alpha_badge,
             qa_badge = qa_badge,

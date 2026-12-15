@@ -1,10 +1,11 @@
 use crate::{ops, tex_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
-    BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, RelationEdge, SourceLang,
-    TargetLang, TextureTypeId, UpscaleEngine, VoiceProfile,
+    BackupKind, BibleData, CallbackEntry, ColorLockMode, GlossaryEntry, GoldSample, RelationEdge,
+    SourceLang, TargetLang, TargetRuntime, TextureTypeId, TileReusePolicy, UpscaleEngine,
+    VoiceProfile,
 };
-use gt_tex::TypographySpec;
+use gt_tex::{ExportOptions, TypographySpec, UpscalePlanOptions};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -359,7 +360,22 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("submitted_png_path")
                 .and_then(|v| v.as_str())
                 .map(Path::new);
-            tex_ops::op_tex_recreate(pdir, mode, key, lang, txt, typo, hint, sub).await
+            let extra = tex_ops::RecreateExtraOpts {
+                preset: args.get("preset").and_then(|v| v.as_str()),
+                font_presets_path: args
+                    .get("font_presets_path")
+                    .and_then(|v| v.as_str())
+                    .map(Path::new),
+                series_id: args.get("series_id").and_then(|v| v.as_str()),
+                scale: args.get("scale").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                charset: args.get("charset").and_then(|v| v.as_str()),
+                grid_cols: args.get("grid_cols").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                grid_rows: args.get("grid_rows").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                cell_w: args.get("cell_w").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                cell_h: args.get("cell_h").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                out_png: args.get("out_png").and_then(|v| v.as_str()).map(Path::new),
+            };
+            tex_ops::op_tex_recreate_ext(pdir, mode, key, lang, txt, typo, hint, sub, extra).await
         }
         "tex_review_html" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -414,7 +430,70 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("auto_backup_prisma")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            tex_ops::op_tex_export_pack(pdir, lang, out, req_ok, auto_bk)
+            let target_runtime = args
+                .get("target_runtime")
+                .and_then(|v| v.as_str())
+                .and_then(TargetRuntime::parse)
+                .unwrap_or(TargetRuntime::Emulator);
+            let scale = args.get("scale").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let reuse_policy = args
+                .get("reuse_policy")
+                .and_then(|v| v.as_str())
+                .and_then(TileReusePolicy::parse)
+                .unwrap_or(TileReusePolicy::WarnFirst);
+            let preserve_tree = args
+                .get("preserve_tree")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tex_ops::op_tex_export_pack(
+                pdir,
+                lang,
+                out,
+                req_ok,
+                auto_bk,
+                ExportOptions {
+                    target_runtime,
+                    scale,
+                    reuse_policy,
+                    preserve_tree,
+                },
+            )
+        }
+        "tex_assemble" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("config");
+            let tiles = args.get("tiles_config").and_then(|v| v.as_str()).map(Path::new);
+            let prefix = args.get("folder_prefix").and_then(|v| v.as_str());
+            let gid = args.get("group_id").and_then(|v| v.as_str());
+            let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let previews = args
+                .get("write_previews")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            tex_ops::op_tex_assemble(pdir, mode, tiles, prefix, gid, cols, previews)
+        }
+        "tex_disassemble" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let key = req_str(&args, "layout_key")?;
+            let lang = TargetLang::parse(
+                args.get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let img = args.get("image_path").and_then(|v| v.as_str()).map(Path::new);
+            let out = args.get("out_dir").and_then(|v| v.as_str()).map(Path::new);
+            let scale = args.get("scale").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let reuse_policy = args
+                .get("reuse_policy")
+                .and_then(|v| v.as_str())
+                .and_then(TileReusePolicy::parse)
+                .unwrap_or(TileReusePolicy::WarnFirst);
+            let preserve_tree = args
+                .get("preserve_tree")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tex_ops::op_tex_disassemble(pdir, key, lang, img, out, scale, reuse_policy, preserve_tree)
         }
         "vwf_shorten_overflows" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -472,17 +551,68 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                     }
                 }
             }
+            let target_runtime = args
+                .get("target_runtime")
+                .and_then(|v| v.as_str())
+                .and_then(TargetRuntime::parse)
+                .unwrap_or(TargetRuntime::Emulator);
+            let color_lock = args
+                .get("color_lock")
+                .and_then(|v| v.as_str())
+                .and_then(ColorLockMode::parse)
+                .unwrap_or(ColorLockMode::Auto);
+            let mut series_overrides = BTreeMap::new();
+            if let Some(obj) = args.get("series_overrides").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        series_overrides.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let mut series_anchors = BTreeMap::new();
+            if let Some(obj) = args.get("series_anchors").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        series_anchors.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let auto_anchor_approved = args
+                .get("auto_anchor_approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let chunk_size = args.get("chunk_size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let max_single_shot_1x = args
+                .get("max_single_shot_1x")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512) as u32;
+            let macro_overlap_1x = args
+                .get("macro_overlap_1x")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(64) as u32;
+            let image_size = args.get("image_size").and_then(|v| v.as_str()).map(str::to_string);
             tex_ops::op_tex_upscale_plan(
                 pdir,
-                lang,
-                scale,
-                wave_size,
-                pilot_only,
-                only_rejected,
-                include_3d,
-                include_sprites,
-                type_overrides,
-                engine_overrides,
+                UpscalePlanOptions {
+                    target_lang: lang,
+                    scale,
+                    wave_size,
+                    pilot_only,
+                    only_rejected,
+                    include_3d,
+                    include_sprites,
+                    type_overrides,
+                    engine_overrides,
+                    target_runtime,
+                    color_lock,
+                    series_overrides,
+                    series_anchors,
+                    auto_anchor_approved,
+                    chunk_size,
+                    max_single_shot_1x,
+                    macro_overlap_1x,
+                    image_size,
+                },
             )
         }
         "tex_classify" => {
@@ -542,8 +672,16 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("ingest_cached")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let force_reingest = args
+                .get("force_reingest")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let color_lock = args
+                .get("color_lock")
+                .and_then(|v| v.as_str())
+                .and_then(ColorLockMode::parse);
             let model_used = args.get("model_used").and_then(|v| v.as_str());
-            tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, model_used)
+            tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, force_reingest, color_lock, model_used)
         }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
     }
@@ -824,16 +962,26 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_recreate",
-            "description": "3-tier hybrid texture recreation: tier1_rust (0-token cosmic-text+tiny-skia), tier2_aistudio (Nano Banana API), tier3_next_job / tier3_submit (Antigravity native image-generator bridge) with mandatory Rust RGBA recovery, anti-halo bleed, PS2 alpha check, and CLUT propagation.",
+            "description": "Hybrid texture recreation: tier1_rust (cosmic-text+tiny-skia with optional font_presets.toml), tier1_batch (render whole series_id with one preset), sdf_font (Euclidean SDF 2x..8x bitmap font upscaler), font_grid (uniform TrueType T8 atlas with EN+PT-BR accents), tier2_aistudio, tier3_next_job / tier3_submit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_dir": {"type":"string"},
-                    "mode": {"type":"string", "enum":["tier1_rust","tier2_aistudio","tier3_next_job","tier3_submit"]},
+                    "mode": {"type":"string", "enum":["tier1_rust","tier1_batch","sdf_font","font_grid","tier2_aistudio","tier3_next_job","tier3_submit"]},
                     "layout_key": {"type":"string"},
                     "target_lang": {"type":"string"},
                     "text_override": {"type":"string"},
                     "typography": {"type":"object"},
+                    "preset": {"type":"string"},
+                    "font_presets_path": {"type":"string"},
+                    "series_id": {"type":"string"},
+                    "scale": {"type":"integer"},
+                    "charset": {"type":"string"},
+                    "grid_cols": {"type":"integer"},
+                    "grid_rows": {"type":"integer"},
+                    "cell_w": {"type":"integer"},
+                    "cell_h": {"type":"integer"},
+                    "out_png": {"type":"string"},
                     "style_hint": {"type":"string"},
                     "submitted_png_path": {"type":"string"}
                 },
@@ -882,7 +1030,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_export_pack",
-            "description": "Export Dual-Track (/inserir-iso Trilha A 1x native sliced/TIM/TM2 + Trilha B 4x HD RGBA) texture packs per target_lang and automatically trigger Prisma Google Drive backup.",
+            "description": "Export 3-track texture packs (Trilha A 1x native 4:3/TIM/TM2, Trilha B HD 4:3 for emulator/iso or tiled scenes, Trilha C full 16:9 + wings + recomp_widescreen_manifest.json when target_runtime=recomp) + export_manifest.json + Prisma backup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -890,9 +1038,48 @@ fn tool_definitions() -> Value {
                     "target_lang": {"type":"string"},
                     "out_dir": {"type":"string"},
                     "require_approved": {"type":"boolean"},
-                    "auto_backup_prisma": {"type":"boolean"}
+                    "auto_backup_prisma": {"type":"boolean"},
+                    "target_runtime": {"type":"string", "enum":["iso","emulator","recomp"]},
+                    "scale": {"type":"integer"},
+                    "reuse_policy": {"type":"string", "enum":["warn_first","warn_last","average","error"]},
+                    "preserve_tree": {"type":"boolean"}
                 },
                 "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_assemble",
+            "description": "Assemble fragmented pre-rendered scenario tiles without re-extracting PNGs: mode=config (.toml/.json/.tsv with layer/anim/rotate_deg/preserve_alpha), mode=probe_grid (uniform sequential folder border-continuity), or mode=vram_auto (regex + 2D VRAM stitching). Emits cyan grid-overlay previews and seam scores.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "mode": {"type":"string", "enum":["config","probe_grid","vram_auto"]},
+                    "tiles_config": {"type":"string"},
+                    "folder_prefix": {"type":"string"},
+                    "group_id": {"type":"string"},
+                    "cols": {"type":"integer"},
+                    "write_previews": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "tex_disassemble",
+            "description": "Checked disassembly of one assembled upscaled layout back into individual game tiles/sheets with inverse flip/rotation, 4:3 center crop, optional preserve_alpha, reused-tile conflict policy, and pixel-exact roundtrip verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "layout_key": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "image_path": {"type":"string"},
+                    "out_dir": {"type":"string"},
+                    "scale": {"type":"integer"},
+                    "reuse_policy": {"type":"string", "enum":["warn_first","warn_last","average","error"]},
+                    "preserve_tree": {"type":"boolean"}
+                },
+                "required": ["project_dir","layout_key"]
             }
         },
         {
@@ -910,7 +1097,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_upscale_plan",
-            "description": "Economical Nano Banana 3 upscale planner (/upscale-nanobanana): classifies T1..T8/Skip3D, deduplicates exact+CLUT, selects zero-conflict chroma-key, packs 1024x1024 grids (4x4/3x3/2x2/2-up/1x1/16:9, saving 50-94% quota), checks BLAKE3 cache, supports pilot_only (1/type) and generates run_workflow wave scripts (8-12 calls/wave, 1 wakeup/wave).",
+            "description": "Economical Nano Banana 3 upscale planner: target_runtime gate (default emulator=no 16:9; recomp=16:9), series_id packing + STYLE ANCHOR, dominant palette hex lock, native aspect ratios, overlapping macro-tiling for large scenes, BLAKE3 cache, and fault-tolerant chunked/checkpointed run_workflow wave scripts (up to 50 jobs/wave, chunks 1..12).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -918,12 +1105,21 @@ fn tool_definitions() -> Value {
                     "target_lang": {"type":"string"},
                     "scale": {"type":"integer"},
                     "wave_size": {"type":"integer"},
+                    "chunk_size": {"type":"integer"},
                     "pilot_only": {"type":"boolean"},
                     "only_rejected": {"type":"boolean"},
                     "include_3d": {"type":"boolean"},
                     "include_sprites": {"type":"boolean"},
+                    "target_runtime": {"type":"string", "enum":["iso","emulator","recomp"]},
+                    "color_lock": {"type":"string", "enum":["auto","off","global","wavelet","strict"]},
                     "type_overrides": {"type":"object"},
-                    "engine_overrides": {"type":"object"}
+                    "engine_overrides": {"type":"object"},
+                    "series_overrides": {"type":"object"},
+                    "series_anchors": {"type":"object"},
+                    "auto_anchor_approved": {"type":"boolean"},
+                    "max_single_shot_1x": {"type":"integer"},
+                    "macro_overlap_1x": {"type":"integer"},
+                    "image_size": {"type":"string", "enum":["1K","2K","4K"]}
                 },
                 "required": ["project_dir"]
             }
@@ -958,7 +1154,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_upscale_ingest",
-            "description": "0-token deterministic post-processing of completed Nano Banana 3 atlas outputs: adaptive chroma despill + strict ATST (<20->0), grid slicing to exact 4x/16:9 targets, CLUT propagation preserving HD luminance, UV IoU + shift + uv_diff.png + qa_report.json, and BLAKE3 cache persistence.",
+            "description": "0-token deterministic post-processing of NB3 atlas outputs: edge-only chroma despill + ATST (<20->0), SAD shift alignment, macro-tile cosine-feather stitching, OKLab color-lock (tunable at 0 quota via force_reingest + color_lock), CLUT propagation, combined QA (UV IoU, ΔE, ΔL, mask_residue, seam_jump), and BLAKE3 cache.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -975,6 +1171,8 @@ fn tool_definitions() -> Value {
                         }
                     },
                     "ingest_cached": {"type":"boolean"},
+                    "force_reingest": {"type":"boolean"},
+                    "color_lock": {"type":"string", "enum":["auto","off","global","wavelet","strict"]},
                     "model_used": {"type":"string"}
                 },
                 "required": ["project_dir"]

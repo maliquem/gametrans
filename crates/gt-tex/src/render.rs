@@ -5,6 +5,7 @@ use cosmic_text::{
 };
 use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
@@ -24,6 +25,7 @@ pub enum ClearMode {
 /// Declarative typography specification for Tier 1 (0-token deterministic pure-Rust renderer).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypographySpec {
+    #[serde(default)]
     pub text: String,
     /// Target bounding box `(x, y, w, h)` in pixels. If `None`, uses full image minus 6% padding.
     #[serde(default)]
@@ -59,6 +61,42 @@ pub struct TypographySpec {
     pub center_h: bool,
     #[serde(default = "default_true")]
     pub center_v: bool,
+    /// Lock an exact font size across every item in a series; shrinks on overflow only if allowed.
+    #[serde(default)]
+    pub fixed_font_px: Option<f32>,
+    #[serde(default = "default_true")]
+    pub allow_shrink_on_overflow: bool,
+    #[serde(default)]
+    pub preset_name: Option<String>,
+}
+
+/// Shared per-game / per-series typography presets (`font_presets.toml` or `.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FontPresetsConfig {
+    #[serde(default)]
+    pub presets: BTreeMap<String, TypographySpec>,
+}
+
+pub fn load_font_preset(path: &Path, name: &str) -> Result<TypographySpec> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading font presets {}", path.display()))?;
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    let cfg: FontPresetsConfig = if is_json {
+        serde_json::from_str(&raw)?
+    } else {
+        toml::from_str(&raw)?
+    };
+    let mut spec = cfg
+        .presets
+        .get(name)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("font preset '{name}' not found in {}", path.display()))?;
+    spec.preset_name = Some(name.to_string());
+    Ok(spec)
 }
 
 fn default_font_family() -> String {
@@ -109,6 +147,9 @@ impl Default for TypographySpec {
             clear_mode: ClearMode::Transparent,
             center_h: true,
             center_v: true,
+            fixed_font_px: None,
+            allow_shrink_on_overflow: true,
+            preset_name: None,
         }
     }
 }
@@ -116,6 +157,17 @@ impl Default for TypographySpec {
 /// Tier 1 (0-token) pure-Rust typography renderer using `cosmic-text` + `tiny-skia`.
 /// Auto-fits text inside `bbox`, applies gradient + outer outline + drop shadow, preserves RGBA, and runs `bleed_alpha_rgb`.
 pub fn render_typography_tier1(base: &RgbaImage, spec: &TypographySpec) -> Result<RgbaImage> {
+    let mut font_system = FontSystem::new();
+    let mut loaded_font: Option<(String, String)> = None;
+    render_typography_with_fs(&mut font_system, &mut loaded_font, base, spec)
+}
+
+fn render_typography_with_fs(
+    font_system: &mut FontSystem,
+    loaded_font: &mut Option<(String, String)>,
+    base: &RgbaImage,
+    spec: &TypographySpec,
+) -> Result<RgbaImage> {
     let w = base.width();
     let h = base.height();
     let mut canvas = base.clone();
@@ -176,21 +228,27 @@ pub fn render_typography_tier1(base: &RgbaImage, spec: &TypographySpec) -> Resul
         ClearMode::KeepBackground => {}
     }
 
-    // 2. Load system + optional custom font into cosmic-text
-    let mut font_system = FontSystem::new();
+    // 2. Load optional custom font once into the shared cosmic-text FontSystem
     let mut custom_family: Option<String> = None;
     if let Some(ref fp) = spec.font_path
         && Path::new(fp).exists()
     {
-        let bytes = std::fs::read(fp).with_context(|| format!("loading font {fp}"))?;
-        let ids = font_system.db_mut().load_font_source(cosmic_text::fontdb::Source::Binary(
-            std::sync::Arc::new(bytes),
-        ));
-        if let Some(first_id) = ids.first()
-            && let Some(face) = font_system.db().face(*first_id)
-            && let Some((fam, _)) = face.families.first()
+        if let Some((cached_p, cached_fam)) = loaded_font.as_ref()
+            && cached_p == fp
         {
-            custom_family = Some(fam.clone());
+            custom_family = Some(cached_fam.clone());
+        } else {
+            let bytes = std::fs::read(fp).with_context(|| format!("loading font {fp}"))?;
+            let ids = font_system.db_mut().load_font_source(cosmic_text::fontdb::Source::Binary(
+                std::sync::Arc::new(bytes),
+            ));
+            if let Some(first_id) = ids.first()
+                && let Some(face) = font_system.db().face(*first_id)
+                && let Some((fam, _)) = face.families.first()
+            {
+                *loaded_font = Some((fp.clone(), fam.clone()));
+                custom_family = Some(fam.clone());
+            }
         }
     }
 
@@ -204,20 +262,23 @@ pub fn render_typography_tier1(base: &RgbaImage, spec: &TypographySpec) -> Resul
     let avail_w = (bw as f32 - margin_px).max(8.0);
     let avail_h = (bh as f32 - margin_px).max(8.0);
 
-    let mut chosen_px = spec.max_font_px.min(avail_h * 0.92).max(spec.min_font_px);
+    let mut chosen_px = spec
+        .fixed_font_px
+        .unwrap_or_else(|| spec.max_font_px.min(avail_h * 0.92).max(spec.min_font_px));
     let mut best_buf: Option<(Buffer, f32, f32)> = None;
+    let can_shrink = spec.fixed_font_px.is_none() || spec.allow_shrink_on_overflow;
 
-    while chosen_px >= spec.min_font_px {
+    while chosen_px >= spec.min_font_px || !can_shrink {
         let line_h = (chosen_px * 1.18).max(chosen_px + 2.0);
-        let mut buf = Buffer::new(&mut font_system, Metrics::new(chosen_px, line_h));
-        buf.set_size(&mut font_system, Some(avail_w), Some(avail_h * 2.0));
-        buf.set_text(&mut font_system, &spec.text, attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut font_system, false);
+        let mut buf = Buffer::new(font_system, Metrics::new(chosen_px, line_h));
+        buf.set_size(font_system, Some(avail_w), Some(avail_h * 2.0));
+        buf.set_text(font_system, &spec.text, attrs, Shaping::Advanced);
+        buf.shape_until_scroll(font_system, false);
 
         let (tw, th) = measure_buffer(&buf);
         let fits = tw <= avail_w + 1.0 && th <= avail_h + 1.0;
         best_buf = Some((buf, tw, th));
-        if fits || chosen_px <= spec.min_font_px + 0.5 {
+        if fits || !can_shrink || chosen_px <= spec.min_font_px + 0.5 {
             break;
         }
         chosen_px = (chosen_px - 1.5).max(spec.min_font_px);
@@ -242,7 +303,7 @@ pub fn render_typography_tier1(base: &RgbaImage, spec: &TypographySpec) -> Resul
         spec.outline_px as i32 + 2
     };
 
-    buf.draw(&mut font_system, &mut swash_cache, CtColor::rgb(255, 255, 255), |gx, gy, _gw, _gh, col| {
+    buf.draw(font_system, &mut swash_cache, CtColor::rgb(255, 255, 255), |gx, gy, _gw, _gh, col| {
         let px = gx + off_x;
         let py = gy + off_y;
         if px >= 0 && px < bw as i32 && py >= 0 && py < bh as i32 {
@@ -392,6 +453,202 @@ fn sample_border_color(img: &RgbaImage, bx: u32, by: u32, bw: u32, bh: u32) -> [
             (sum[3] / cnt) as u8,
         ]
     }
+}
+
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, O(n)).
+fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        let mut s;
+        loop {
+            let r = v[k];
+            let denom = 2.0 * (q as f32 - r as f32);
+            s = ((f[q] + (q * q) as f32) - (f[r] + (r * r) as f32)) / denom;
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f32::INFINITY;
+    }
+    k = 0;
+    for q in 0..n {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let dx = q as f32 - v[k] as f32;
+        d[q] = dx * dx + f[v[k]];
+    }
+}
+
+fn edt_2d(binary: &[bool], w: usize, h: usize) -> Vec<f32> {
+    const INF: f32 = 1e12;
+    let mut grid = vec![0.0f32; w * h];
+    let max_d = w.max(h);
+    let mut f = vec![0.0f32; max_d];
+    let mut d = vec![0.0f32; max_d];
+    let mut v = vec![0usize; max_d];
+    let mut z = vec![0.0f32; max_d + 1];
+
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = if binary[y * w + x] { 0.0 } else { INF };
+        }
+        edt_1d(&f[..h], &mut d[..h], &mut v[..h], &mut z[..=h]);
+        for y in 0..h {
+            grid[y * w + x] = d[y];
+        }
+    }
+    for y in 0..h {
+        let row = y * w;
+        f[..w].copy_from_slice(&grid[row..row + w]);
+        edt_1d(&f[..w], &mut d[..w], &mut v[..w], &mut z[..=w]);
+        grid[row..row + w].copy_from_slice(&d[..w]);
+    }
+    grid
+}
+
+/// Crisp vector-like 2x..4x SDF upscaler for pixel-art bitmap fonts (`T8`, 0 NB3 calls).
+/// Replaces blurry Lanczos on `16×16` glyphs with an exact Euclidean signed-distance smoothstep,
+/// preserving original glyph colors, strict ATST cutoff, and anti-halo alpha bleed.
+pub fn upscale_bitmap_font_sdf(img_1x: &RgbaImage, scale: u32) -> RgbaImage {
+    let sc = scale.clamp(2, 8);
+    let w = img_1x.width() as usize;
+    let h = img_1x.height() as usize;
+    if w == 0 || h == 0 {
+        return img_1x.clone();
+    }
+    let has_alpha = img_1x.pixels().any(|p| p[3] < 250);
+    let mut inside = vec![false; w * h];
+    let mut outside = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let p = img_1x.get_pixel(x as u32, y as u32).0;
+            let fg = if has_alpha {
+                p[3] >= 96
+            } else {
+                ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) >= 96
+            };
+            inside[y * w + x] = fg;
+            outside[y * w + x] = !fg;
+        }
+    }
+    let d_to_inside = edt_2d(&inside, w, h);
+    let d_to_outside = edt_2d(&outside, w, h);
+    let mut sdf = vec![0.0f32; w * h];
+    for i in 0..(w * h) {
+        sdf[i] = d_to_inside[i].sqrt() - d_to_outside[i].sqrt();
+    }
+
+    let mut rgb_src = img_1x.clone();
+    if has_alpha {
+        bleed_alpha_rgb(&mut rgb_src, 3);
+    }
+
+    let ow = w * sc as usize;
+    let oh = h * sc as usize;
+    let mut out = RgbaImage::from_pixel(ow as u32, oh as u32, Rgba([0, 0, 0, 0]));
+    let edge = 0.28f32;
+
+    let sample_sdf = |fx: f32, fy: f32| -> f32 {
+        let x = fx.clamp(0.0, (w - 1) as f32);
+        let y = fy.clamp(0.0, (h - 1) as f32);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = x - x0 as f32;
+        let ty = y - y0 as f32;
+        let a = sdf[y0 * w + x0] * (1.0 - tx) + sdf[y0 * w + x1] * tx;
+        let b = sdf[y1 * w + x0] * (1.0 - tx) + sdf[y1 * w + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+
+    for oy in 0..oh {
+        let fy = (oy as f32 + 0.5) / sc as f32 - 0.5;
+        let sy = fy.round().clamp(0.0, (h - 1) as f32) as u32;
+        for ox in 0..ow {
+            let fx = (ox as f32 + 0.5) / sc as f32 - 0.5;
+            let sx = fx.round().clamp(0.0, (w - 1) as f32) as u32;
+            let dist = sample_sdf(fx, fy);
+            let t = ((edge - dist) / (2.0 * edge)).clamp(0.0, 1.0);
+            let cov = t * t * (3.0 - 2.0 * t);
+            let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            let sp = rgb_src.get_pixel(sx, sy).0;
+            if has_alpha {
+                out.put_pixel(ox as u32, oy as u32, Rgba([sp[0], sp[1], sp[2], a]));
+            } else {
+                let k = a as f32 / 255.0;
+                out.put_pixel(
+                    ox as u32,
+                    oy as u32,
+                    Rgba([
+                        (sp[0] as f32 * k).round() as u8,
+                        (sp[1] as f32 * k).round() as u8,
+                        (sp[2] as f32 * k).round() as u8,
+                        255,
+                    ]),
+                );
+            }
+        }
+    }
+    if has_alpha {
+        crate::upscale::enforce_atst_cutoff(&mut out, crate::upscale::DEFAULT_ATST_CUTOFF);
+        bleed_alpha_rgb(&mut out, 4);
+    }
+    out
+}
+
+/// Render a uniform pixel-aligned TrueType `T8` bitmap font atlas (supports EN + PT-BR accents)
+/// reusing a single shared `TypographySpec` so every glyph keeps identical style and weight.
+pub fn render_truetype_font_grid(
+    charset: &str,
+    cols: u32,
+    rows: u32,
+    cell_w: u32,
+    cell_h: u32,
+    spec: &TypographySpec,
+) -> Result<RgbaImage> {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let cell_w = cell_w.max(4);
+    let cell_h = cell_h.max(4);
+    let mut atlas = RgbaImage::from_pixel(cols * cell_w, rows * cell_h, Rgba([0, 0, 0, 0]));
+    let total_slots = (cols * rows) as usize;
+    let empty_cell = RgbaImage::from_pixel(cell_w, cell_h, Rgba([0, 0, 0, 0]));
+    let mut font_system = FontSystem::new();
+    let mut loaded_font: Option<(String, String)> = None;
+
+    for (idx, ch) in charset.chars().take(total_slots).enumerate() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let mut cell_spec = spec.clone();
+        cell_spec.text = ch.to_string();
+        cell_spec.bbox = Some([0, 0, cell_w, cell_h]);
+        cell_spec.clear_mode = ClearMode::Transparent;
+        if cell_spec.fixed_font_px.is_none() {
+            cell_spec.fixed_font_px = Some((cell_h as f32 * 0.72).max(cell_spec.min_font_px));
+        }
+        let glyph = render_typography_with_fs(&mut font_system, &mut loaded_font, &empty_cell, &cell_spec)?;
+        let gx = ((idx as u32) % cols) * cell_w;
+        let gy = ((idx as u32) / cols) * cell_h;
+        image::imageops::replace(&mut atlas, &glyph, gx as i64, gy as i64);
+    }
+    crate::upscale::enforce_atst_cutoff(&mut atlas, crate::upscale::DEFAULT_ATST_CUTOFF);
+    bleed_alpha_rgb(&mut atlas, 4);
+    Ok(atlas)
 }
 
 #[inline]

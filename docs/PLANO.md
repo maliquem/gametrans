@@ -1,8 +1,8 @@
 # Plano — gametrans (c:\src\GameTranslation)
 
-Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (32 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM/sub-retângulos), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`: dedup + atlas `1024×1024` + ondas `run_workflow` + despill/ATST + UV IoU), exportação `/inserir-iso` e backup automático no Google Drive via Prisma.
-Estado: Fases 0, 1, 2, 3, 4 e integração `/upscale-nanobanana` + montagem multi-partes/VRAM e separação de sprites (`Sprite`/`SkipSprite`) concluídas e validadas (`cargo test --workspace` verde em 14 suítes).
-Próximo passo: validar num jogo real da usuária (ex.: PS1 *Jack Hunter* ou título CJK atual) e, opcionalmente, adicionar `cap::BACKUP_PACK` dedicado em `maliquem/Prisma` caso queira pasta separada de `Game Saves/Jogos de PC/`.
+Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (34 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`: `target_runtime` emulator/recomp, OKLab color-lock, despill só na borda, alinhamento SAD, série + `STYLE ANCHOR`, macro-tiling com overlap, `wave_XX.py` com checkpoint, SDF/TrueType `font_presets.toml`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
+Estado: Fases 0–4 e refinamento completo de Upscale NB3 (cor OKLab, consistência de fontes, cenários pré-renderizados, trava `target_runtime`, `conferencia.html` 1-por-vez com blink `B`) concluídos.
+Próximo passo: copiar/reinstalar `gametrans.exe` release em `~/.cargo/bin/gametrans.exe` (após reiniciar o MCP) e validar em um cenário real desmontado.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
 
@@ -37,10 +37,10 @@ Próximo passo: validar num jogo real da usuária (ex.: PS1 *Jack Hunter* ou tí
 - **Fase 3 — Recriação Híbrida + Conferência + Colab + Backup [pronta]:** `tex_recreate` (Tier 1/2/3), `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack` (upload leve + auditoria pós-Colab 0-token), skills `/ocr` e `/traducao` integradas.
 - **Fase 4 — Prisma `prisma-link` Live + `/inserir-iso` Dual-Track & VWF [pronta]:** `gt-prisma` conectado ao pipe exato `\\.\pipe\prisma-link-{SID}` (usando `cap::SAVES` ao vivo hoje + `cap::BACKUP_PACK` futuro), `tex_export_pack` (Trilha A 1× fatiada/`TIM`/`TM2` + Trilha B 4× HD + backup automático Prisma), `vwf_shorten_overflows` e skill `/inserir-iso` integrada.
 
-## 4. Contrato MCP (32 ferramentas)
+## 4. Contrato MCP (34 ferramentas)
 
 - Projeto/Config (7): `series_init`, `project_init`, `project_scan`, `project_sample`, `project_status`, `cost_estimate`, `providers_config`.
 - Conhecimento/Contexto (5): `bible_sync`, `glossary_upsert`, `glossary_promote_to_series`, `gold_samples_manage`, `scene_context_pack`.
 - Tradução/Qualidade (5): `scene_next`, `scene_submit_step`, `text_lint`, `vitality_report`, `batch_run`.
-- Texturas/OCR/Upscale NB3/Colab (10): `tex_extract`, `tex_classify`, `tex_ocr_run`, `tex_recreate`, `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
+- Texturas/OCR/Upscale NB3/Cenários/Colab (12): `tex_extract`, `tex_assemble`, `tex_disassemble`, `tex_classify`, `tex_ocr_run`, `tex_recreate` (`tier1_rust`/`tier1_batch`/`sdf_font`/`font_grid`/`tier2_aistudio`/`tier3_*`), `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
 - Revisão/Export/Inserir-ISO/Backup (5): `review_editorial_html`, `export_translation_pack`, `tex_export_pack`, `vwf_shorten_overflows`, `backup_sync`.

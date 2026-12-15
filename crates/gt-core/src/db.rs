@@ -131,6 +131,173 @@ struct LegacyTileAssemblySpec {
 }
 
 #[derive(serde::Deserialize)]
+struct LegacyUvQaMetrics {
+    uv_iou: f32,
+    bbox_shift_pct: f32,
+    atst_noise_pixels: usize,
+    chroma_residue_pixels: usize,
+    status: String,
+    uv_diff_path: Option<String>,
+    center_mad_169: Option<f32>,
+}
+
+fn upgrade_qa_map(m: BTreeMap<TargetLang, LegacyUvQaMetrics>) -> BTreeMap<TargetLang, UvQaMetrics> {
+    m.into_iter()
+        .map(|(k, q)| {
+            (
+                k,
+                UvQaMetrics {
+                    uv_iou: q.uv_iou,
+                    bbox_shift_pct: q.bbox_shift_pct,
+                    atst_noise_pixels: q.atst_noise_pixels,
+                    chroma_residue_pixels: q.chroma_residue_pixels,
+                    status: q.status,
+                    uv_diff_path: q.uv_diff_path,
+                    center_mad_169: q.center_mad_169,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTileSliceV2 {
+    texture_id: String,
+    file_path: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTileAssemblySpecV2 {
+    group_id: String,
+    width: u32,
+    height: u32,
+    assembled_orig_path: String,
+    assembled_trans_path: Option<String>,
+    slices: Vec<LegacyTileSliceV2>,
+}
+
+fn upgrade_ts_v2(ts: LegacyTileAssemblySpecV2) -> TileAssemblySpec {
+    TileAssemblySpec {
+        group_id: ts.group_id,
+        width: ts.width,
+        height: ts.height,
+        assembled_orig_path: ts.assembled_orig_path,
+        assembled_trans_path: ts.assembled_trans_path,
+        slices: ts
+            .slices
+            .into_iter()
+            .map(|s| TileSlice {
+                texture_id: s.texture_id,
+                file_path: s.file_path,
+                x: s.x,
+                y: s.y,
+                w: s.w,
+                h: s.h,
+                src_x: s.src_x,
+                src_y: s.src_y,
+                src_w: s.src_w,
+                src_h: s.src_h,
+                flip_x: s.flip_x,
+                flip_y: s.flip_y,
+                ..Default::default()
+            })
+            .collect(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyTextureLayoutV2 {
+    id: u32,
+    key: String,
+    description: String,
+    rep_texture_id: String,
+    arquivo_rep: String,
+    variantes: Vec<String>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    ps2_alpha: bool,
+    font_used: String,
+    tile_assembly: Option<LegacyTileAssemblySpecV2>,
+    extra_tile_assemblies: Vec<LegacyTileAssemblySpecV2>,
+    classification_locked: bool,
+    source_text: String,
+    translated_en: Option<String>,
+    translated_pt_br: Option<String>,
+    translated_path: Option<String>,
+    translated_paths: BTreeMap<TargetLang, String>,
+    recreation_tier: RecreationTier,
+    review_status: LayoutReviewStatus,
+    review_status_by_lang: BTreeMap<TargetLang, LayoutReviewStatus>,
+    round: u32,
+    round_by_lang: BTreeMap<TargetLang, u32>,
+    previous_feedback: Option<String>,
+    previous_feedback_by_lang: BTreeMap<TargetLang, String>,
+    latest_feedback: Option<String>,
+    propagated_variants: Vec<String>,
+    propagated_variants_by_lang: BTreeMap<TargetLang, Vec<String>>,
+    texture_type: TextureTypeId,
+    upscale_engine: UpscaleEngine,
+    is_169_outpaint: bool,
+    anchor_x: u32,
+    wide_w: u32,
+    uv_qa_by_lang: BTreeMap<TargetLang, LegacyUvQaMetrics>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyAtlasCell {
+    layout_key: String,
+    rep_texture_id: String,
+    cell_x: u32,
+    cell_y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    orig_w: u32,
+    orig_h: u32,
+    target_w: u32,
+    target_h: u32,
+    is_widescreen: bool,
+    anchor_x: u32,
+    wide_w: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyAtlasJob {
+    atlas_id: String,
+    wave_index: u32,
+    target_lang: TargetLang,
+    texture_type: TextureTypeId,
+    engine: UpscaleEngine,
+    scale: u32,
+    grid_cols: u32,
+    grid_rows: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    chroma_mode: ChromaMode,
+    chroma_rgb: [u8; 3],
+    gutter_px: u32,
+    input_png: String,
+    expected_raw_output: String,
+    prompt: String,
+    cache_key: String,
+    cached_hit: bool,
+    status: String,
+    cells: Vec<LegacyAtlasCell>,
+    updated_at: chrono::DateTime<Utc>,
+}
+
+#[derive(serde::Deserialize)]
 struct LegacyTextureLayout {
     id: u32,
     key: String,
@@ -164,7 +331,7 @@ struct LegacyTextureLayout {
     is_169_outpaint: bool,
     anchor_x: u32,
     wide_w: u32,
-    uv_qa_by_lang: BTreeMap<TargetLang, UvQaMetrics>,
+    uv_qa_by_lang: BTreeMap<TargetLang, LegacyUvQaMetrics>,
 }
 
 fn dec_texture_compat(bytes: &[u8]) -> CoreResult<TextureRecord> {
@@ -206,6 +373,47 @@ fn dec_texture_compat(bytes: &[u8]) -> CoreResult<TextureRecord> {
 fn dec_layout_compat(bytes: &[u8]) -> CoreResult<TextureLayout> {
     if let Ok(lyt) = dec::<TextureLayout>(bytes) {
         return Ok(lyt);
+    }
+    if let Ok(v2) = dec::<LegacyTextureLayoutV2>(bytes) {
+        return Ok(TextureLayout {
+            id: v2.id,
+            key: v2.key,
+            description: v2.description,
+            rep_texture_id: v2.rep_texture_id,
+            arquivo_rep: v2.arquivo_rep,
+            variantes: v2.variantes,
+            width: v2.width,
+            height: v2.height,
+            has_alpha: v2.has_alpha,
+            ps2_alpha: v2.ps2_alpha,
+            font_used: v2.font_used,
+            tile_assembly: v2.tile_assembly.map(upgrade_ts_v2),
+            extra_tile_assemblies: v2.extra_tile_assemblies.into_iter().map(upgrade_ts_v2).collect(),
+            classification_locked: v2.classification_locked,
+            source_text: v2.source_text,
+            translated_en: v2.translated_en,
+            translated_pt_br: v2.translated_pt_br,
+            translated_path: v2.translated_path,
+            translated_paths: v2.translated_paths,
+            recreation_tier: v2.recreation_tier,
+            review_status: v2.review_status,
+            review_status_by_lang: v2.review_status_by_lang,
+            round: v2.round,
+            round_by_lang: v2.round_by_lang,
+            previous_feedback: v2.previous_feedback,
+            previous_feedback_by_lang: v2.previous_feedback_by_lang,
+            latest_feedback: v2.latest_feedback,
+            propagated_variants: v2.propagated_variants,
+            propagated_variants_by_lang: v2.propagated_variants_by_lang,
+            texture_type: v2.texture_type,
+            upscale_engine: v2.upscale_engine,
+            is_169_outpaint: v2.is_169_outpaint,
+            anchor_x: v2.anchor_x,
+            wide_w: v2.wide_w,
+            uv_qa_by_lang: upgrade_qa_map(v2.uv_qa_by_lang),
+            series_id: None,
+            display_aspect: None,
+        });
     }
     let old: LegacyTextureLayout = dec(bytes)?;
     Ok(TextureLayout {
@@ -262,7 +470,66 @@ fn dec_layout_compat(bytes: &[u8]) -> CoreResult<TextureLayout> {
         is_169_outpaint: old.is_169_outpaint,
         anchor_x: old.anchor_x,
         wide_w: old.wide_w,
-        uv_qa_by_lang: old.uv_qa_by_lang,
+        uv_qa_by_lang: upgrade_qa_map(old.uv_qa_by_lang),
+        series_id: None,
+        display_aspect: None,
+    })
+}
+
+fn dec_atlas_job_compat(bytes: &[u8]) -> CoreResult<AtlasJob> {
+    if let Ok(job) = dec::<AtlasJob>(bytes) {
+        return Ok(job);
+    }
+    let old: LegacyAtlasJob = dec(bytes)?;
+    Ok(AtlasJob {
+        atlas_id: old.atlas_id,
+        wave_index: old.wave_index,
+        target_lang: old.target_lang,
+        texture_type: old.texture_type,
+        engine: old.engine,
+        scale: old.scale,
+        grid_cols: old.grid_cols,
+        grid_rows: old.grid_rows,
+        canvas_w: old.canvas_w,
+        canvas_h: old.canvas_h,
+        chroma_mode: old.chroma_mode,
+        chroma_rgb: old.chroma_rgb,
+        gutter_px: old.gutter_px,
+        input_png: old.input_png,
+        expected_raw_output: old.expected_raw_output,
+        prompt: old.prompt,
+        cache_key: old.cache_key,
+        cached_hit: old.cached_hit,
+        status: old.status,
+        cells: old
+            .cells
+            .into_iter()
+            .map(|c| AtlasCell {
+                layout_key: c.layout_key,
+                rep_texture_id: c.rep_texture_id,
+                cell_x: c.cell_x,
+                cell_y: c.cell_y,
+                cell_w: c.cell_w,
+                cell_h: c.cell_h,
+                orig_w: c.orig_w,
+                orig_h: c.orig_h,
+                target_w: c.target_w,
+                target_h: c.target_h,
+                is_widescreen: c.is_widescreen,
+                anchor_x: c.anchor_x,
+                wide_w: c.wide_w,
+                is_anchor: false,
+                macro_region: None,
+                active_trim: None,
+            })
+            .collect(),
+        updated_at: old.updated_at,
+        anchor_png: None,
+        series_id: None,
+        aspect_ratio: None,
+        image_size: None,
+        mask_mode: None,
+        color_lock: ColorLockMode::Auto,
     })
 }
 
@@ -1210,6 +1477,32 @@ impl ProjectDb {
                         merged.upscale_engine = prev.upscale_engine;
                         merged.classification_locked = true;
                     }
+                    if !prev.round_by_lang.is_empty() && merged.round_by_lang.is_empty() {
+                        merged.round = prev.round;
+                        merged.round_by_lang = prev.round_by_lang.clone();
+                    }
+                    if !prev.previous_feedback_by_lang.is_empty()
+                        && merged.previous_feedback_by_lang.is_empty()
+                    {
+                        merged.previous_feedback = prev.previous_feedback.clone();
+                        merged.previous_feedback_by_lang = prev.previous_feedback_by_lang.clone();
+                        merged.latest_feedback = prev.latest_feedback.clone();
+                    }
+                    if !prev.propagated_variants_by_lang.is_empty()
+                        && merged.propagated_variants_by_lang.is_empty()
+                    {
+                        merged.propagated_variants = prev.propagated_variants.clone();
+                        merged.propagated_variants_by_lang = prev.propagated_variants_by_lang.clone();
+                    }
+                    if !prev.uv_qa_by_lang.is_empty() && merged.uv_qa_by_lang.is_empty() {
+                        merged.uv_qa_by_lang = prev.uv_qa_by_lang.clone();
+                    }
+                    if prev.series_id.is_some() && merged.series_id.is_none() {
+                        merged.series_id = prev.series_id.clone();
+                    }
+                    if prev.display_aspect.is_some() && merged.display_aspect.is_none() {
+                        merged.display_aspect = prev.display_aspect.clone();
+                    }
                 }
                 let bytes = enc(&merged)?;
                 t_lyt.insert(merged.key.as_str(), bytes.as_slice())?;
@@ -1281,12 +1574,46 @@ impl ProjectDb {
         Ok(jobs.len())
     }
 
+    pub fn replace_atlas_jobs_for_lang(
+        &self,
+        lang: TargetLang,
+        jobs: &[AtlasJob],
+    ) -> CoreResult<usize> {
+        let existing = self.list_atlas_jobs()?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(T_ATLAS_JOBS)?;
+            for old in existing {
+                if old.target_lang == lang {
+                    t.remove(old.atlas_id.as_str())?;
+                }
+            }
+            for job in jobs {
+                let bytes = enc(job)?;
+                t.insert(job.atlas_id.as_str(), bytes.as_slice())?;
+            }
+        }
+        wtx.commit()?;
+        Ok(jobs.len())
+    }
+
     pub fn get_atlas_job(&self, atlas_id: &str) -> CoreResult<Option<AtlasJob>> {
-        read_one(&self.db, T_ATLAS_JOBS, atlas_id)
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_ATLAS_JOBS)?;
+        match table.get(atlas_id)? {
+            Some(v) => Ok(Some(dec_atlas_job_compat(v.value())?)),
+            None => Ok(None),
+        }
     }
 
     pub fn list_atlas_jobs(&self) -> CoreResult<Vec<AtlasJob>> {
-        let mut items: Vec<AtlasJob> = read_all(&self.db, T_ATLAS_JOBS)?;
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(T_ATLAS_JOBS)?;
+        let mut items = Vec::new();
+        for entry in table.iter()? {
+            let (_, v) = entry?;
+            items.push(dec_atlas_job_compat(v.value())?);
+        }
         items.sort_by(|a, b| a.wave_index.cmp(&b.wave_index).then_with(|| a.atlas_id.cmp(&b.atlas_id)));
         Ok(items)
     }

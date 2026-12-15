@@ -1,3 +1,4 @@
+pub mod color;
 pub mod formats;
 pub mod manifest;
 pub mod media;
@@ -6,15 +7,23 @@ pub mod render;
 pub mod review_html;
 pub mod upscale;
 
+pub use color::{
+    ColorQa, apply_color_lock, choose_solid_mask_mode, count_mask_residue_wings,
+    detect_active_trim, detect_shift_and_crop, extract_dominant_palette_hex, mean_luma_chroma,
+    measure_seam_jump_horizontal, measure_seam_jump_vertical, oklab_to_srgb, srgb_to_oklab,
+    stitch_macro_tiles,
+};
 pub use formats::{
     DecodedTexture, decode_any_texture, decode_tim, decode_tm2, encode_tim, encode_tm2,
     ps1_5551_to_rgba, ps2_alpha_to_u8, ps2_csm1_toggle, ps2_unswizzle_8bpp, rgba_to_ps1_5551,
     u8_to_ps2_alpha,
 };
 pub use manifest::{
-    ExtractOptions, ExtractReport, Outpaint169Manifest, TextureManifestFile, TilesConfig,
-    cluster_textures_to_layouts, compute_silhouette_hash, extract_textures,
-    import_legacy_ete_manifest, reslice_tiles,
+    ExtractOptions, ExtractReport, GridProbeResult, Outpaint169Manifest, ResliceReport,
+    ReusedTileConflict, TextureManifestFile, TileGroupRule, TileRuleSlice, TilesConfig,
+    cluster_textures_to_layouts, compute_silhouette_hash, detect_and_assemble_tiles,
+    extract_textures, import_legacy_ete_manifest, load_tiles_config, probe_uniform_grid,
+    reslice_tiles, reslice_tiles_checked, write_assembly_grid_preview,
 };
 pub use media::{
     CarvedTexture, ContainerProfile, DiscFileEntry, DiscImageReader, SectorGeometry,
@@ -22,11 +31,15 @@ pub use media::{
     lzss_decompress, rle_compress, rle_decompress,
 };
 pub use postproc::{
-    ColabAuditItem, ColabAuditReport, DualTrackExportReport, RgbaValidation, audit_colab_hd_pack,
-    bleed_alpha_rgb, export_colab_upload_zip, export_dual_track, propagate_clut_variant,
+    ColabAuditItem, ColabAuditReport, DualTrackExportReport, ExportOptions, RgbaValidation,
+    audit_colab_hd_pack, bleed_alpha_rgb, disassemble_single_layout, export_colab_upload_zip,
+    export_dual_track, export_dual_track_with_opts, propagate_clut_variant,
     recover_rgba_from_reference, validate_rgba_hygiene,
 };
-pub use render::{ClearMode, TypographySpec, render_typography_tier1};
+pub use render::{
+    ClearMode, FontPresetsConfig, TypographySpec, load_font_preset, render_truetype_font_grid,
+    render_typography_tier1, upscale_bitmap_font_sdf,
+};
 pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv};
 pub use upscale::{
     ATLAS_CANVAS_SIZE, ClassifyReport, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
@@ -34,7 +47,8 @@ pub use upscale::{
     build_upscale_plan, build_upscale_prompt, choose_chroma_mode, classify_and_separate_textures,
     classify_layout_auto, composite_on_chroma, count_atst_noise, count_chroma_residue,
     enforce_atst_cutoff, extract_rgba_clean, measure_uv_qa, render_run_workflow_wave_script,
-    score_clut_representative, unpack_and_qa_atlas, write_qa_report,
+    render_run_workflow_wave_script_chunked, score_clut_representative, unpack_and_qa_atlas,
+    unpack_and_qa_atlas_with_opts, write_qa_report,
 };
 
 #[cfg(test)]
@@ -579,6 +593,35 @@ mod tests {
         let mut layouts = ext.layouts.clone();
         let upscale_dir = dir.path().join("work").join("upscale");
 
+        // Default target_runtime (`Emulator`) MUST keep 4:3 scene as T1Art (no 16:9 outpainting!).
+        let emu_plan = build_upscale_plan(
+            "Jack Hunter",
+            "jh1",
+            &[],
+            &ext.textures,
+            &mut layouts.clone(),
+            &BTreeMap::new(),
+            &upscale_dir.join("emu"),
+            &UpscalePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(emu_plan.target_runtime, gt_core::TargetRuntime::Emulator);
+        assert!(
+            emu_plan
+                .classifications
+                .iter()
+                .all(|c| c.texture_type != TextureTypeId::T1Wide169),
+            "default Emulator runtime must not emit T1-Wide 16:9 outpaints"
+        );
+        // Opaque 256x192 4:3 T1Art must pack into native 4:3 (1024x768) without black letterbox bars!
+        let art_job = emu_plan
+            .atlas_jobs
+            .iter()
+            .find(|j| j.texture_type == TextureTypeId::T1Art)
+            .expect("expected T1Art job");
+        assert_eq!(art_job.aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!((art_job.canvas_w, art_job.canvas_h), (1024, 768));
+
         // Pilot sample selects strictly 1 representative per present NB3 type (1x T3 + 1x T1-Wide = 2 jobs!)
         let pilot = build_upscale_plan(
             "Jack Hunter",
@@ -590,6 +633,7 @@ mod tests {
             &upscale_dir.join("pilot"),
             &UpscalePlanOptions {
                 pilot_only: true,
+                target_runtime: gt_core::TargetRuntime::Recomp,
                 ..Default::default()
             },
         )
@@ -607,7 +651,10 @@ mod tests {
             &mut layouts,
             &BTreeMap::new(),
             &upscale_dir.join("full"),
-            &UpscalePlanOptions::default(),
+            &UpscalePlanOptions {
+                target_runtime: gt_core::TargetRuntime::Recomp,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(plan.total_textures, 7);
@@ -615,7 +662,10 @@ mod tests {
         assert!(plan.calls_saved_vs_naive_pct > 70.0);
         assert_eq!(plan.waves.len(), 1);
         let wave_py = fs::read_to_string(&plan.waves[0].workflow_script_path).unwrap();
-        assert!(wave_py.contains("await parallel(JOBS, run_job)"));
+        assert!(wave_py.contains("await parallel(batch, run_job)"));
+        assert!(wave_py.contains("async def run_job"));
+        assert!(wave_py.contains("PROGRESS_PATH"));
+        assert!(wave_py.contains("except Exception"));
         assert!(wave_py.contains("image-generator"));
         assert!(!wave_py.contains("\nreturn "));
 
@@ -647,15 +697,33 @@ mod tests {
             assert!(std::path::Path::new(c.qa.uv_diff_path.as_deref().unwrap()).exists());
         }
 
-        // Unpack 16:9 widescreen job & verify Trilha B preserves 16:9 while Trilha A crops exact 4:3!
+        // Unpack 16:9 widescreen job: raw input still has solid mask bars -> MUST trigger mask_residue alert!
         let wide_job = plan
             .atlas_jobs
             .iter()
             .find(|j| j.texture_type == TextureTypeId::T1Wide169)
             .expect("expected T1-Wide 16:9 job");
-        let wcells = unpack_and_qa_atlas(
+        assert!(wide_job.mask_mode.is_some(), "16:9 input must use a solid zero-conflict mask");
+        let wcells_raw = unpack_and_qa_atlas(
             wide_job,
             std::path::Path::new(&wide_job.input_png),
+            &mut layouts.clone(),
+            &dir.path().join("trans_raw"),
+            &dir.path().join("prop_raw"),
+            &dir.path().join("uv_diff_raw"),
+        )
+        .unwrap();
+        assert!(wcells_raw[0].qa.mask_residue_px > 0);
+        assert_eq!(wcells_raw[0].qa.status, "alert");
+
+        // Completed 16:9 output (mask strips cleanly filled) -> ok + Trilha B/C preserve 16:9 while Trilha A crops 4:3!
+        let clean_wide_path = dir.path().join("clean_wide.png");
+        RgbaImage::from_pixel(wide_job.canvas_w, wide_job.canvas_h, Rgba([60, 95, 160, 255]))
+            .save(&clean_wide_path)
+            .unwrap();
+        let wcells = unpack_and_qa_atlas(
+            wide_job,
+            &clean_wide_path,
             &mut layouts,
             &dir.path().join("trans"),
             &dir.path().join("prop"),
@@ -663,6 +731,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wcells.len(), 1);
+        assert_eq!(wcells[0].qa.mask_residue_px, 0);
+        assert_eq!(wcells[0].qa.status, "ok");
         assert!(wcells[0].width > 256 * 4);
         assert_eq!(wcells[0].height, 192 * 4);
         assert!(wcells[0].qa.center_mad_169.unwrap() <= 3.0);
@@ -1079,5 +1149,311 @@ mod tests {
             wide_prompt.contains("walkable area") && wide_prompt.contains("dead-ends"),
             "16:9 outpainting prompt must enforce original walkable space and exit/dead-end bounds"
         );
+    }
+
+    #[test]
+    fn refinements_edge_despill_oklab_lock_anchor_macro_tiles_sdf_and_tiled_169_work() {
+        use gt_core::{
+            ChromaMode, ColorLockMode, LayoutReviewStatus, TargetLang, TargetRuntime,
+            TextureTypeId, TileReusePolicy, UpscaleEngine,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = tempdir().unwrap();
+
+        // 1. Edge-only despill preserves interior olive-green RGB while still removing #00FF00 background!
+        let mut olive = RgbaImage::from_pixel(20, 20, Rgba([0, 255, 0, 255]));
+        for y in 4..16 {
+            for x in 4..16 {
+                olive.put_pixel(x, y, Rgba([80, 118, 60, 255]));
+            }
+        }
+        let cleaned = extract_rgba_clean(&olive, ChromaMode::Green, DEFAULT_ATST_CUTOFF);
+        assert_eq!(cleaned.get_pixel(0, 0)[3], 0);
+        assert_eq!(*cleaned.get_pixel(10, 10), Rgba([80, 118, 60, 255]), "interior green must not be desaturated");
+
+        // 2. OKLab Wavelet color lock restores drifted dark charcoal-blue back to original!
+        let orig_dark = RgbaImage::from_pixel(32, 32, Rgba([40, 50, 75, 255]));
+        let drifted_warm = RgbaImage::from_pixel(128, 128, Rgba([160, 125, 85, 255]));
+        let (locked, cqa) = apply_color_lock(
+            &orig_dark,
+            &drifted_warm,
+            ColorLockMode::Wavelet,
+            false,
+            4,
+            false,
+            0,
+            0,
+            DEFAULT_ATST_CUTOFF,
+        );
+        assert!(cqa.applied);
+        assert!(cqa.delta_e_raw > 20.0);
+        assert!(cqa.delta_e < 4.0, "color lock should crush drift: got ΔE={}", cqa.delta_e);
+        assert!(locked.get_pixel(64, 64)[2] > locked.get_pixel(64, 64)[0]);
+
+        // 3. SAD shift alignment catches a (+3, -2) offset inside a padded canvas.
+        let mut pat = RgbaImage::from_pixel(32, 32, Rgba([10, 10, 10, 255]));
+        for y in 10..22 {
+            for x in 10..22 {
+                pat.put_pixel(x, y, Rgba([240, 200, 60, 255]));
+            }
+        }
+        let mut padded = RgbaImage::from_pixel(64, 64, Rgba([10, 10, 10, 255]));
+        image::imageops::replace(&mut padded, &pat, 16 + 3, 16 - 2);
+        let (_, dx, dy) = detect_shift_and_crop(&pat, &padded, 16, 16, 32, 32, 6, false);
+        assert_eq!((dx, dy), (3, -2));
+
+        // 4. Series packing + approved STYLE ANCHOR for T4 buttons (`Strip2x4`!) + per-cell mapping
+        let btn_src = dir.path().join("btns");
+        fs::create_dir_all(&btn_src).unwrap();
+        for i in 0..4u32 {
+            let mut b = RgbaImage::from_pixel(128, 48, Rgba([0, 0, 0, 0]));
+            for y in 4..44 {
+                for x in (6 + i * 2)..(120 - i) {
+                    b.put_pixel(x, y, Rgba([45, 50, 65, 255]));
+                }
+            }
+            b.save(btn_src.join(format!("floor_B{i}F.png"))).unwrap();
+        }
+        let bext = extract_textures(&btn_src, &dir.path().join("bwork"), &ExtractOptions::default()).unwrap();
+        let mut blayouts = bext.layouts.clone();
+        blayouts.sort_by(|a, b| a.description.cmp(&b.description));
+        let anchor_png = dir.path().join("approved_b0.png");
+        RgbaImage::from_pixel(256, 96, Rgba([45, 50, 65, 255])).save(&anchor_png).unwrap();
+        for (i, l) in blayouts.iter_mut().enumerate() {
+            l.source_text = format!("地下{i}階");
+            l.translated_en = Some(format!("B{i}F"));
+            l.texture_type = TextureTypeId::T4UiButtonsText;
+            l.upscale_engine = UpscaleEngine::Nb3Translated;
+            if i == 0 {
+                l.review_status_by_lang.insert(TargetLang::En, LayoutReviewStatus::Approved);
+                l.translated_paths.insert(TargetLang::En, anchor_png.to_string_lossy().into_owned());
+            }
+        }
+        let bplan = build_upscale_plan(
+            "Test",
+            "t",
+            &[],
+            &bext.textures,
+            &mut blayouts,
+            &BTreeMap::new(),
+            &dir.path().join("bup"),
+            &UpscalePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(bplan.nb3_atlas_jobs_total, 1, "all 3 remaining T4 buttons must pack together");
+        let bj = &bplan.atlas_jobs[0];
+        assert_eq!((bj.grid_cols, bj.grid_rows), (2, 4));
+        assert!(bj.cells[0].is_anchor, "slot 0 must be the approved STYLE ANCHOR");
+        assert!(bj.prompt.contains("STYLE ANCHOR"));
+        assert!(bj.prompt.contains("Replace \"地下1階\" with \"B1F\""));
+        assert!(bj.prompt.contains("PALETTE LOCK"));
+        let b_ing = unpack_and_qa_atlas(
+            bj,
+            std::path::Path::new(&bj.input_png),
+            &mut blayouts,
+            &dir.path().join("btrans"),
+            &dir.path().join("bprop"),
+            &dir.path().join("buv"),
+        )
+        .unwrap();
+        assert_eq!(b_ing.len(), 3, "anchor cell must be skipped on ingest");
+
+        // 5. Macro-tiling for an 800x400 scene (`max_single_shot_1x=512, overlap=64`) -> 2 parts -> stitches to 1600x800
+        let msrc = dir.path().join("macro");
+        fs::create_dir_all(&msrc).unwrap();
+        RgbaImage::from_pixel(800, 400, Rgba([70, 100, 130, 255])).save(msrc.join("scroll_bg.png")).unwrap();
+        let mext = extract_textures(&msrc, &dir.path().join("mwork"), &ExtractOptions::default()).unwrap();
+        let mut mlayouts = mext.layouts.clone();
+        let mplan = build_upscale_plan(
+            "Test",
+            "t",
+            &[],
+            &mext.textures,
+            &mut mlayouts,
+            &BTreeMap::new(),
+            &dir.path().join("mup"),
+            &UpscalePlanOptions {
+                scale: 2,
+                max_single_shot_1x: 512,
+                macro_overlap_1x: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mplan.macro_tile_jobs, 2);
+        let r0 = unpack_and_qa_atlas(
+            &mplan.atlas_jobs[0],
+            std::path::Path::new(&mplan.atlas_jobs[0].input_png),
+            &mut mlayouts,
+            &dir.path().join("mtrans"),
+            &dir.path().join("mprop"),
+            &dir.path().join("muv"),
+        )
+        .unwrap();
+        assert_eq!(r0[0].qa.status, "pending_macro_1/2");
+        let r1 = unpack_and_qa_atlas(
+            &mplan.atlas_jobs[1],
+            std::path::Path::new(&mplan.atlas_jobs[1].input_png),
+            &mut mlayouts,
+            &dir.path().join("mtrans"),
+            &dir.path().join("mprop"),
+            &dir.path().join("muv"),
+        )
+        .unwrap();
+        assert_eq!((r1[0].width, r1[0].height), (1600, 800));
+        assert!(r1[0].qa.seam_jump.unwrap() <= 1.2);
+
+        // 6. 2D VRAM 2x2 stitching + TSV map with rotation=90 + probe_uniform_grid + tiled 16:9 export (NO squash!)
+        let vsrc = dir.path().join("vram2d");
+        fs::create_dir_all(&vsrc).unwrap();
+        let mut pal = vec![0u16; 256];
+        pal[1] = 0x03E0;
+        for gy in 0..2u16 {
+            for gx in 0..2u16 {
+                let tim = make_raw_tim_8bpp(gx * 8, gy * 16, 16, 16, 1, Some(&pal));
+                fs::write(vsrc.join(format!("t_{gy}_{gx}.tim")), &tim).unwrap();
+            }
+        }
+        let vext = extract_textures(&vsrc, &dir.path().join("vwork"), &ExtractOptions::default()).unwrap();
+        assert_eq!(vext.tile_assemblies.len(), 1, "2x2 VRAM tiles must stitch into 1 2D assembly");
+        assert_eq!((vext.tile_assemblies[0].width, vext.tile_assemblies[0].height), (32, 32));
+
+        // TSV + rotate_deg=90 roundtrip & tiled 16:9 export -> Trilha B stays exact 4:3 (128x96 per tile), Trilha C has full 16:9!
+        let tsrc = dir.path().join("tsv_scene");
+        fs::create_dir_all(&tsrc).unwrap();
+        let mut left_tile = RgbaImage::from_pixel(160, 240, Rgba([200, 40, 40, 255]));
+        left_tile.put_pixel(10, 20, Rgba([250, 250, 250, 255]));
+        let right_tile = RgbaImage::from_pixel(160, 240, Rgba([40, 200, 40, 255]));
+        left_tile.save(tsrc.join("p0.png")).unwrap();
+        right_tile.save(tsrc.join("p1.png")).unwrap();
+        let tsv_map = dir.path().join("scene.tsv");
+        fs::write(&tsv_map, "group\tfile\tx\ty\nroom1\tp0.png\t0\t0\nroom1\tp1.png\t160\t0\n").unwrap();
+        let text = extract_textures(
+            &tsrc,
+            &dir.path().join("twork"),
+            &ExtractOptions {
+                tiles_config: Some(tsv_map),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut tlyts = text.layouts.clone();
+        // Fake 2x 16:9 outpainted assembled scene (wide_w=428, anchor_x=54 -> 2x = 856x480)
+        // Paint left/right wings blue, center-left red, center-right green!
+        let mut wide2x = RgbaImage::from_pixel(856, 480, Rgba([30, 30, 200, 255]));
+        for y in 0..480 {
+            for x in 0..320 {
+                wide2x.put_pixel(108 + x, y, Rgba([200, 40, 40, 255]));
+                wide2x.put_pixel(108 + 320 + x, y, Rgba([40, 200, 40, 255]));
+            }
+        }
+        let wide_p = dir.path().join("room1_wide2x.png");
+        wide2x.save(&wide_p).unwrap();
+        tlyts[0].is_169_outpaint = true;
+        tlyts[0].wide_w = 428;
+        tlyts[0].anchor_x = 54;
+        tlyts[0].translated_paths.insert(TargetLang::En, wide_p.to_string_lossy().into_owned());
+        tlyts[0].review_status_by_lang.insert(TargetLang::En, LayoutReviewStatus::Approved);
+        let texp = export_dual_track_with_opts(
+            &tlyts,
+            &text.textures,
+            TargetLang::En,
+            &dir.path().join("texp"),
+            true,
+            ExportOptions {
+                target_runtime: TargetRuntime::Recomp,
+                scale: 2,
+                reuse_policy: TileReusePolicy::WarnFirst,
+                preserve_tree: false,
+            },
+        )
+        .unwrap();
+        assert!(texp.recomp_manifest_path.is_some());
+        assert!(!texp.track_c_files.is_empty());
+        let p0_hd = texp.track_b_files.iter().find(|p| p.contains("p0")).unwrap();
+        let p0_im = image::open(p0_hd).unwrap().to_rgba8();
+        assert_eq!(p0_im.dimensions(), (320, 480));
+        // Far-left pixel (x=2) MUST be red (NOT blue wing from squashing 16:9 into 4:3!).
+        assert!(p0_im.get_pixel(2, 240)[0] > 180 && p0_im.get_pixel(2, 240)[2] < 60);
+
+        // 7. SDF bitmap font 4x + preset TOML + TrueType grid
+        let mut glyph = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        for y in 3..13 {
+            for x in 6..10 {
+                glyph.put_pixel(x, y, Rgba([255, 240, 200, 255]));
+            }
+        }
+        let sdf = upscale_bitmap_font_sdf(&glyph, 4);
+        assert_eq!(sdf.dimensions(), (64, 64));
+        assert_eq!(count_atst_noise(&sdf, DEFAULT_ATST_CUTOFF), 0);
+        assert!(sdf.get_pixel(32, 32)[3] > 240);
+
+        let preset_toml = dir.path().join("font_presets.toml");
+        fs::write(&preset_toml, "[presets.hud]\nfixed_font_px = 40.0\noutline_px = 2\n").unwrap();
+        let pspec = load_font_preset(&preset_toml, "hud").unwrap();
+        assert_eq!(pspec.fixed_font_px, Some(40.0));
+        let fgrid = render_truetype_font_grid("AÁÇ", 3, 1, 48, 48, &pspec).unwrap();
+        assert_eq!(fgrid.dimensions(), (144, 48));
+
+        // 8. Rotation 90 + preserve_alpha + TileReusePolicy::Error/Average + probe_uniform_grid
+        let rsrc = dir.path().join("rot");
+        fs::create_dir_all(&rsrc).unwrap();
+        let mut rtile = RgbaImage::from_pixel(4, 8, Rgba([0, 0, 0, 0]));
+        rtile.put_pixel(0, 0, Rgba([255, 10, 10, 255]));
+        rtile.put_pixel(3, 7, Rgba([10, 255, 10, 255]));
+        rtile.save(rsrc.join("r0.png")).unwrap();
+        let rtsv = dir.path().join("rot.tsv");
+        fs::write(
+            &rtsv,
+            "group\tfile\tx\ty\tsrc_x\tsrc_y\tsrc_w\tsrc_h\tflip_x\tflip_y\trot\tlayer\tanim\tpreserve_alpha\tz\n\
+             rg\tr0.png\t0\t0\t0\t0\t0\t0\t0\t0\t90\t1\t-\t1\t0\n\
+             rg\tr0.png\t8\t0\t0\t0\t0\t0\t0\t0\t90\t1\t-\t1\t0\n",
+        )
+        .unwrap();
+        let rext = extract_textures(
+            &rsrc,
+            &dir.path().join("rwork"),
+            &ExtractOptions { tiles_config: Some(rtsv), ..Default::default() },
+        )
+        .unwrap();
+        let rspec = &rext.tile_assemblies[0];
+        assert!(rspec.group_id.contains("_layer1"));
+        assert_eq!((rspec.width, rspec.height), (16, 4));
+        let mut diff_asm = image::open(&rspec.assembled_orig_path).unwrap().to_rgba8();
+        // Paint second reused instance slightly different to trigger reuse conflict under Error!
+        diff_asm.put_pixel(15, 0, Rgba([100, 10, 10, 255]));
+        assert!(reslice_tiles_checked(&diff_asm, rspec, 1, TileReusePolicy::Error).is_err());
+        let avg_rep = reslice_tiles_checked(&diff_asm, rspec, 1, TileReusePolicy::Average).unwrap();
+        assert_eq!(avg_rep.reused_conflicts.len(), 1);
+        assert!(avg_rep.reused_conflicts[0].max_instance_mad > 0.0);
+        let orig_back = &avg_rep.outputs[0].1;
+        assert_eq!(orig_back.dimensions(), (4, 8));
+        // Transparent pixel stays transparent (`preserve_alpha`) and rotated (0,0) red stays in (0,0)!
+        assert_eq!(orig_back.get_pixel(2, 4)[3], 0);
+        assert!(orig_back.get_pixel(0, 0)[0] > 150);
+
+        // probe_uniform_grid recovers 3x2 row-major grid from a smooth gradient sliced into 6 tiles.
+        let psrc = dir.path().join("probe");
+        fs::create_dir_all(&psrc).unwrap();
+        let mut grad = RgbaImage::new(24, 16);
+        for y in 0..16u32 {
+            for x in 0..24u32 {
+                grad.put_pixel(x, y, Rgba([(x * 10) as u8, (y * 15) as u8, 80, 255]));
+            }
+        }
+        let mut idx = 0u32;
+        for r in 0..2u32 {
+            for c in 0..3u32 {
+                image::imageops::crop_imm(&grad, c * 8, r * 8, 8, 8)
+                    .to_image()
+                    .save(psrc.join(format!("tile_{idx:02}.png")))
+                    .unwrap();
+                idx += 1;
+            }
+        }
+        let pext = extract_textures(&psrc, &dir.path().join("pwork"), &ExtractOptions::default()).unwrap();
+        let probed = probe_uniform_grid(&pext.textures, None, "grad_scene").unwrap();
+        assert_eq!((probed.cols, probed.rows, probed.column_major), (3, 2, false));
     }
 }

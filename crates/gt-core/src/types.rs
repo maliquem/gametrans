@@ -578,6 +578,107 @@ impl TextureTypeId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetRuntime {
+    Iso,
+    #[default]
+    Emulator,
+    Recomp,
+}
+
+impl TargetRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iso => "iso",
+            Self::Emulator => "emulator",
+            Self::Recomp => "recomp",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "iso" | "1x" | "native" | "console" => Some(Self::Iso),
+            "emulator" | "emu" | "duckstation" | "pcsx2" | "ppsspp" | "dolphin" | "hd" => {
+                Some(Self::Emulator)
+            }
+            "recomp" | "recompilation" | "widescreen" | "16:9" | "psxrecomp" | "ps2recomp" => {
+                Some(Self::Recomp)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn allows_outpaint_169(self) -> bool {
+        matches!(self, Self::Recomp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorLockMode {
+    #[default]
+    Auto,
+    Off,
+    Global,
+    Wavelet,
+    Strict,
+}
+
+impl ColorLockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Global => "global",
+            Self::Wavelet => "wavelet",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "off" | "none" | "false" => Some(Self::Off),
+            "global" | "reinhard" | "affine" => Some(Self::Global),
+            "wavelet" | "local" | "oklab" => Some(Self::Wavelet),
+            "strict" | "hard" | "gamut" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileReusePolicy {
+    #[default]
+    WarnFirst,
+    WarnLast,
+    Average,
+    Error,
+}
+
+impl TileReusePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WarnFirst => "warn_first",
+            Self::WarnLast => "warn_last",
+            Self::Average => "average",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "warn_first" | "first" | "warn" => Some(Self::WarnFirst),
+            "warn_last" | "last" => Some(Self::WarnLast),
+            "average" | "avg" | "blend" => Some(Self::Average),
+            "error" | "strict" | "fail" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpscaleEngine {
@@ -587,6 +688,8 @@ pub enum UpscaleEngine {
     TrueType,
     Skip3d,
     SkipSprite,
+    Nb3CleanPlate,
+    SdfFont,
 }
 
 impl UpscaleEngine {
@@ -597,6 +700,8 @@ impl UpscaleEngine {
             Self::TrueType => "truetype",
             Self::Skip3d => "skip_3d",
             Self::SkipSprite => "skip_sprite",
+            Self::Nb3CleanPlate => "nb3_clean_plate",
+            Self::SdfFont => "sdf_font",
         }
     }
 
@@ -604,7 +709,9 @@ impl UpscaleEngine {
         match s.trim().to_ascii_lowercase().as_str() {
             "nb3" => Some(Self::Nb3),
             "nb3_translated" | "hybrid" => Some(Self::Nb3Translated),
+            "nb3_clean_plate" | "clean_plate" | "plate" => Some(Self::Nb3CleanPlate),
             "truetype" | "tier1_rust" | "rust" => Some(Self::TrueType),
+            "sdf_font" | "sdf" | "bitmap_sdf" => Some(Self::SdfFont),
             "skip_3d" | "skip3d" | "colab" | "local" => Some(Self::Skip3d),
             "skip_sprite" | "sprite" | "sprites" => Some(Self::SkipSprite),
             _ => None,
@@ -658,7 +765,7 @@ impl ChromaMode {
     }
 }
 
-/// Deterministic 0-token UV alignment and alpha/chroma hygiene metrics for upscaled/recreated textures.
+/// Deterministic 0-token UV alignment, color fidelity, and alpha/chroma hygiene metrics.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UvQaMetrics {
     pub uv_iou: f32,
@@ -670,6 +777,24 @@ pub struct UvQaMetrics {
     pub uv_diff_path: Option<String>,
     #[serde(default)]
     pub center_mad_169: Option<f32>,
+    #[serde(default)]
+    pub color_delta_e: Option<f32>,
+    #[serde(default)]
+    pub color_delta_e_raw: Option<f32>,
+    #[serde(default)]
+    pub luma_bias: Option<f32>,
+    #[serde(default)]
+    pub chroma_ratio: Option<f32>,
+    #[serde(default)]
+    pub mask_residue_px: usize,
+    #[serde(default)]
+    pub seam_jump: Option<f32>,
+    #[serde(default)]
+    pub aligned_dx: i32,
+    #[serde(default)]
+    pub aligned_dy: i32,
+    #[serde(default)]
+    pub color_locked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +867,16 @@ pub struct TileSlice {
     pub flip_x: bool,
     #[serde(default)]
     pub flip_y: bool,
+    #[serde(default)]
+    pub rotate_deg: u16,
+    #[serde(default)]
+    pub layer: u16,
+    #[serde(default)]
+    pub anim_frame: Option<u16>,
+    #[serde(default)]
+    pub preserve_alpha: bool,
+    #[serde(default)]
+    pub z_order: i32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -863,6 +998,10 @@ pub struct TextureLayout {
     pub wide_w: u32,
     #[serde(default)]
     pub uv_qa_by_lang: BTreeMap<TargetLang, UvQaMetrics>,
+    #[serde(default)]
+    pub series_id: Option<String>,
+    #[serde(default)]
+    pub display_aspect: Option<String>,
 }
 
 impl TextureLayout {
@@ -921,6 +1060,21 @@ pub struct TextureJob {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Overlapping 1x sub-region of a mega-scene split into macro-tiles for seam-free NB3 upscaling.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MacroRegion {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub ov_l: u32,
+    pub ov_r: u32,
+    pub ov_t: u32,
+    pub ov_b: u32,
+    pub index: u16,
+    pub total: u16,
+}
+
 /// One packed sprite cell inside a 1024x1024 Nano Banana 3 grid atlas (or 1x1 / 16:9 canvas).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AtlasCell {
@@ -940,9 +1094,15 @@ pub struct AtlasCell {
     pub anchor_x: u32,
     #[serde(default)]
     pub wide_w: u32,
+    #[serde(default)]
+    pub is_anchor: bool,
+    #[serde(default)]
+    pub macro_region: Option<MacroRegion>,
+    #[serde(default)]
+    pub active_trim: Option<[u32; 4]>,
 }
 
-/// Quota-saving Nano Banana 3 atlas job (packs 1, 2, 4, 9, or 16 sprites into a single 1024x1024 call).
+/// Quota-saving Nano Banana 3 atlas job (packs 1, 2, 4, 8, 9, or 16 sprites into a single call).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AtlasJob {
     pub atlas_id: String,
@@ -966,6 +1126,18 @@ pub struct AtlasJob {
     pub status: String,
     pub cells: Vec<AtlasCell>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub anchor_png: Option<String>,
+    #[serde(default)]
+    pub series_id: Option<String>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub image_size: Option<String>,
+    #[serde(default)]
+    pub mask_mode: Option<ChromaMode>,
+    #[serde(default)]
+    pub color_lock: ColorLockMode,
 }
 
 /// Immutable content-addressed cache entry (`blake3(input_png + prompt + mode + scale)`) preventing duplicate NB3 calls.

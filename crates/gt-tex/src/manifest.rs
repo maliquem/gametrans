@@ -5,13 +5,13 @@ use crate::media::{
 use anyhow::{Context, Result};
 use gt_core::{
     LayoutReviewStatus, OcrStage, RecreationTier, TextureFormat, TextureLayout, TextureRecord,
-    TextureTypeId, TileAssemblySpec, TileSlice, UpscaleEngine,
+    TextureTypeId, TileAssemblySpec, TileReusePolicy, TileSlice, UpscaleEngine,
 };
 use image::{Rgba, RgbaImage, imageops};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -69,21 +69,154 @@ pub struct TileGroupRule {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TileRuleSlice {
+    #[serde(alias = "file", alias = "texture", alias = "id")]
     pub pattern: String,
     pub x: u32,
     pub y: u32,
-    #[serde(default)]
+    #[serde(default, alias = "sx")]
     pub src_x: u32,
-    #[serde(default)]
+    #[serde(default, alias = "sy")]
     pub src_y: u32,
-    #[serde(default)]
+    #[serde(default, alias = "sw")]
     pub src_w: u32,
-    #[serde(default)]
+    #[serde(default, alias = "sh")]
     pub src_h: u32,
-    #[serde(default)]
+    #[serde(default, alias = "fx")]
     pub flip_x: bool,
-    #[serde(default)]
+    #[serde(default, alias = "fy")]
     pub flip_y: bool,
+    #[serde(default, alias = "rot", alias = "rotation")]
+    pub rotate_deg: u16,
+    #[serde(default)]
+    pub layer: u16,
+    #[serde(default, alias = "anim")]
+    pub anim_frame: Option<u16>,
+    #[serde(default)]
+    pub preserve_alpha: bool,
+    #[serde(default, alias = "z")]
+    pub z_order: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReusedTileConflict {
+    pub texture_id: String,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub instances: usize,
+    pub max_instance_mad: f32,
+    pub policy_applied: String,
+}
+
+pub struct ResliceReport {
+    pub outputs: Vec<(String, RgbaImage)>,
+    pub reused_conflicts: Vec<ReusedTileConflict>,
+    pub roundtrip_max_diff: u8,
+    pub roundtrip_mismatched_px: usize,
+    pub unique_slices_checked: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GridProbeResult {
+    pub group_id: String,
+    pub tile_count: usize,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub column_major: bool,
+    pub seam_mad: f32,
+    pub interior_mad: f32,
+    pub seam_ratio: f32,
+    pub rule: TileGroupRule,
+}
+
+/// Load a declarative tile map from `.toml`, `.json` (`{groups}` or bare array), or compact `.tsv`
+/// (`group\tfile\tx\ty[\tsrc_x\tsrc_y\tsrc_w\tsrc_h\tflip_x\tflip_y\trot\tlayer\tanim\tpreserve_alpha\tz]`).
+pub fn load_tiles_config(path: &Path) -> Result<TilesConfig> {
+    let raw = fs::read_to_string(path).with_context(|| format!("reading tiles config {}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "json" {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('[') {
+            let groups: Vec<TileGroupRule> = serde_json::from_str(trimmed)
+                .with_context(|| format!("parsing JSON tile group array {}", path.display()))?;
+            return Ok(TilesConfig { groups });
+        }
+        return serde_json::from_str(&raw)
+            .with_context(|| format!("parsing JSON tiles config {}", path.display()));
+    }
+    if ext == "tsv" {
+        let mut by_group: BTreeMap<String, Vec<TileRuleSlice>> = BTreeMap::new();
+        let parse_bool = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "y");
+        for (line_idx, line) in raw.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            if line_idx == 0 && cols[2].trim().eq_ignore_ascii_case("x") {
+                continue;
+            }
+            let group = cols[0].trim().to_string();
+            let pattern = cols[1].trim().to_string();
+            let x: u32 = cols[2].trim().parse().unwrap_or(0);
+            let y: u32 = cols[3].trim().parse().unwrap_or(0);
+            let get_u32 = |i: usize| cols.get(i).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let rot = cols.get(10).and_then(|s| s.trim().parse::<u16>().ok()).unwrap_or(0);
+            let layer = cols.get(11).and_then(|s| s.trim().parse::<u16>().ok()).unwrap_or(0);
+            let anim_frame = cols
+                .get(12)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "-")
+                .and_then(|s| s.parse::<u16>().ok());
+            by_group.entry(group).or_default().push(TileRuleSlice {
+                pattern,
+                x,
+                y,
+                src_x: get_u32(4),
+                src_y: get_u32(5),
+                src_w: get_u32(6),
+                src_h: get_u32(7),
+                flip_x: cols.get(8).map(|s| parse_bool(s)).unwrap_or(false),
+                flip_y: cols.get(9).map(|s| parse_bool(s)).unwrap_or(false),
+                rotate_deg: normalize_rot(rot),
+                layer,
+                anim_frame,
+                preserve_alpha: cols.get(13).map(|s| parse_bool(s)).unwrap_or(false),
+                z_order: cols.get(14).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            });
+        }
+        let groups = by_group
+            .into_iter()
+            .map(|(group_id, slices)| TileGroupRule {
+                group_id,
+                width: None,
+                height: None,
+                slices,
+            })
+            .collect();
+        return Ok(TilesConfig { groups });
+    }
+    toml::from_str(&raw).with_context(|| format!("parsing TOML tiles config {}", path.display()))
+}
+
+#[inline]
+fn normalize_rot(deg: u16) -> u16 {
+    match deg % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -570,12 +703,13 @@ pub fn extract_textures(
         });
     }
 
-    // 3. Detect & assemble split-screen/tiled textures (either via `tiles.toml` or `_r{row}_c{col}` pattern)
+    // 3. Detect & assemble split-screen/tiled textures (`tiles.toml`/`.json`/`.tsv`, regex, or 2D VRAM)
     let tile_cfg = opts
         .tiles_config
         .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| toml::from_str::<TilesConfig>(&s).ok());
+        .filter(|p| p.exists())
+        .map(|p| load_tiles_config(p))
+        .transpose()?;
     let tile_assemblies = detect_and_assemble_tiles(&mut textures, tile_cfg.as_ref(), &assembled_dir)?;
 
     // 4. Cluster CLUT/color variants into unique representative layouts (`TextureLayout`)
@@ -845,6 +979,8 @@ pub fn cluster_textures_to_layouts(
             anchor_x,
             wide_w,
             uv_qa_by_lang: BTreeMap::new(),
+            series_id: None,
+            display_aspect: None,
         });
     }
 
@@ -914,6 +1050,8 @@ pub fn cluster_textures_to_layouts(
             anchor_x: 0,
             wide_w: 0,
             uv_qa_by_lang: BTreeMap::new(),
+            series_id: None,
+            display_aspect: None,
         });
     }
 
@@ -930,88 +1068,145 @@ pub fn detect_and_assemble_tiles(
     let mut specs = Vec::new();
     let mut claimed_indices = std::collections::BTreeSet::new();
 
-    // 1. Explicit `tiles.toml` groups (supports multi-CLUT variants + cropped sub-rects src_x/y/w/h + flip_x/flip_y)
+    // 1. Explicit `tiles.toml`/`.json`/`.tsv` groups with O(1) indexed lookup, multi-CLUT variants,
+    //    sub-rects (`src_x/y/w/h`), rotation (`rotate_deg`), `flip_x/y`, `layer`, and `anim_frame`.
     if let Some(tc) = cfg {
+        let mut by_id: HashMap<(u16, String), usize> = HashMap::new();
+        let mut by_src: HashMap<(u16, String), usize> = HashMap::new();
+        let mut by_fname: HashMap<(u16, String), usize> = HashMap::new();
+        let mut cluts_by_key: HashMap<String, Vec<u16>> = HashMap::new();
+        for (i, t) in textures.iter().enumerate() {
+            let norm = t.source_path.replace('\\', "/");
+            let fname = Path::new(&norm)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| norm.clone());
+            by_id.entry((t.clut_index, t.id.clone())).or_insert(i);
+            by_src.entry((t.clut_index, norm.clone())).or_insert(i);
+            by_fname.entry((t.clut_index, fname.clone())).or_insert(i);
+            for k in [t.id.as_str(), norm.as_str(), fname.as_str()] {
+                cluts_by_key.entry(k.to_string()).or_default().push(t.clut_index);
+            }
+        }
+        let lookup = |textures: &[TextureRecord], pat: &str, clut_idx: u16| -> Option<usize> {
+            let norm = pat.replace('\\', "/");
+            for c in [clut_idx, 0] {
+                if let Some(&i) = by_id
+                    .get(&(c, norm.clone()))
+                    .or_else(|| by_src.get(&(c, norm.clone())))
+                    .or_else(|| by_fname.get(&(c, norm.clone())))
+                {
+                    return Some(i);
+                }
+            }
+            for c in [clut_idx, 0] {
+                if let Some((i, _)) = textures.iter().enumerate().find(|(_, t)| {
+                    t.clut_index == c && (t.source_path.contains(pat) || t.id.contains(pat))
+                }) {
+                    return Some(i);
+                }
+            }
+            None
+        };
+
         for g in &tc.groups {
             let mut cluts_present: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
             for rule in &g.slices {
-                for t in textures.iter() {
-                    if t.source_path.contains(&rule.pattern) || t.id.contains(&rule.pattern) {
-                        cluts_present.insert(t.clut_index);
+                let norm = rule.pattern.replace('\\', "/");
+                if let Some(cs) = cluts_by_key.get(&norm) {
+                    for &c in cs {
+                        cluts_present.insert(c);
+                    }
+                } else {
+                    for t in textures.iter() {
+                        if t.source_path.contains(&rule.pattern) || t.id.contains(&rule.pattern) {
+                            cluts_present.insert(t.clut_index);
+                        }
                     }
                 }
             }
             if cluts_present.is_empty() {
                 cluts_present.insert(0);
             }
-            for clut_idx in cluts_present {
-                let mut slices = Vec::new();
-                let mut local_idxs = Vec::new();
-                for rule in &g.slices {
-                    let matched = textures
-                        .iter()
-                        .enumerate()
-                        .find(|(_, t)| {
-                            t.clut_index == clut_idx
-                                && (t.source_path.contains(&rule.pattern)
-                                    || t.id.contains(&rule.pattern))
-                        })
-                        .or_else(|| {
-                            textures.iter().enumerate().find(|(_, t)| {
-                                t.clut_index == 0
-                                    && (t.source_path.contains(&rule.pattern)
-                                        || t.id.contains(&rule.pattern))
-                            })
-                        });
-                    if let Some((tidx, t)) = matched {
-                        let sw = if rule.src_w > 0 { rule.src_w } else { t.width };
-                        let sh = if rule.src_h > 0 { rule.src_h } else { t.height };
-                        local_idxs.push(tidx);
-                        slices.push(TileSlice {
-                            texture_id: t.id.clone(),
-                            file_path: t.extracted_png.clone(),
-                            x: rule.x,
-                            y: rule.y,
-                            w: sw,
-                            h: sh,
-                            src_x: rule.src_x,
-                            src_y: rule.src_y,
-                            src_w: rule.src_w,
-                            src_h: rule.src_h,
-                            flip_x: rule.flip_x,
-                            flip_y: rule.flip_y,
-                        });
-                    }
-                }
-                if slices.len() >= 2 {
-                    let gid = if clut_idx > 0 {
-                        format!("{}_c{}", g.group_id, clut_idx)
-                    } else {
-                        g.group_id.clone()
-                    };
-                    for tidx in local_idxs {
-                        claimed_indices.insert(tidx);
-                        if textures[tidx].tile_group_id.is_none() {
-                            textures[tidx].tile_group_id = Some(gid.clone());
+            // Split into `(layer, anim_frame)` sub-buckets so foreground occlusion masks and
+            // alternate animation frames never flatten onto or overwrite the base background.
+            let mut buckets: BTreeMap<(u16, Option<u16>), Vec<&TileRuleSlice>> = BTreeMap::new();
+            for rule in &g.slices {
+                let anim = rule.anim_frame.filter(|&a| a > 0);
+                buckets.entry((rule.layer, anim)).or_default().push(rule);
+            }
+            let has_extra_buckets = buckets.len() > 1;
+            for ((layer, anim), rules) in buckets {
+                let is_base = layer == 0 && anim.is_none();
+                let min_slices = if is_base && !has_extra_buckets { 2 } else { 1 };
+                for &clut_idx in &cluts_present {
+                    let mut slices = Vec::new();
+                    let mut local_idxs = Vec::new();
+                    for rule in &rules {
+                        if let Some(tidx) = lookup(textures, &rule.pattern, clut_idx) {
+                            let t = &textures[tidx];
+                            let rot = normalize_rot(rule.rotate_deg);
+                            let sw = if rule.src_w > 0 { rule.src_w } else { t.width };
+                            let sh = if rule.src_h > 0 { rule.src_h } else { t.height };
+                            let (dw, dh) = if rot == 90 || rot == 270 { (sh, sw) } else { (sw, sh) };
+                            local_idxs.push(tidx);
+                            slices.push(TileSlice {
+                                texture_id: t.id.clone(),
+                                file_path: t.extracted_png.clone(),
+                                x: rule.x,
+                                y: rule.y,
+                                w: dw,
+                                h: dh,
+                                src_x: rule.src_x,
+                                src_y: rule.src_y,
+                                src_w: rule.src_w,
+                                src_h: rule.src_h,
+                                flip_x: rule.flip_x,
+                                flip_y: rule.flip_y,
+                                rotate_deg: rot,
+                                layer: rule.layer,
+                                anim_frame: rule.anim_frame,
+                                preserve_alpha: rule.preserve_alpha || rule.layer > 0,
+                                z_order: rule.z_order,
+                            });
                         }
                     }
-                    let spec = build_and_save_assembly(
-                        &gid,
-                        slices,
-                        g.width,
-                        g.height,
-                        assembled_dir,
-                    )?;
-                    specs.push(spec);
+                    if slices.len() >= min_slices {
+                        let mut gid = g.group_id.clone();
+                        if layer > 0 {
+                            gid.push_str(&format!("_layer{layer}"));
+                        }
+                        if let Some(af) = anim {
+                            gid.push_str(&format!("_anim{af}"));
+                        }
+                        if clut_idx > 0 {
+                            gid.push_str(&format!("_c{clut_idx}"));
+                        }
+                        for tidx in local_idxs {
+                            claimed_indices.insert(tidx);
+                            if textures[tidx].tile_group_id.is_none() {
+                                textures[tidx].tile_group_id = Some(gid.clone());
+                            }
+                        }
+                        let spec = build_and_save_assembly(
+                            &gid,
+                            slices,
+                            g.width,
+                            g.height,
+                            assembled_dir,
+                        )?;
+                        specs.push(spec);
+                    }
                 }
             }
         }
     }
 
-    // 2. Automatic grid / split-strip pattern detection (`_r<r>_c<c>`, `_tile_<r>_<c>`, `_part<n>`, `_L/_R`, `_top/_bot`)
+    // 2. Automatic grid / pixel-coord / split-strip pattern detection
+    //    (`_r<r>_c<c>`, `_tile_<r>_<c>`, `_x<x>_y<y>`, `_part<n>`, `_L/_R`, `_top/_bot`)
     static TILE_RE: OnceLock<Regex> = OnceLock::new();
     let re = TILE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(.+?)(?:_r(\d+)_c(\d+)|_tile_(\d+)_(\d+)|_(?:part|p)(\d+)|_(top|bot|bottom|left|right|L|R))(?:\.[^.]+)?$").unwrap()
+        Regex::new(r"(?i)^(.+?)(?:_r(\d+)_c(\d+)|_tile_(\d+)_(\d+)|_x(\d+)_y(\d+)|_(?:part|p)(\d+)|_(top|bot|bottom|left|right|L|R))(?:\.[^.]+)?$").unwrap()
     });
 
     let mut auto_groups: BTreeMap<(String, String, &str, u16), Vec<(u32, u32, usize)>> =
@@ -1042,11 +1237,15 @@ pub fn detect_and_assemble_tiles(
                     .and_then(|m| m.as_str().parse().ok())
                     .unwrap_or(0);
                 ("grid", r, c)
-            } else if let Some(part) = caps.get(6).and_then(|m| m.as_str().parse::<u32>().ok()) {
+            } else if caps.get(6).is_some() && caps.get(7).is_some() {
+                let px_x = caps.get(6).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let px_y = caps.get(7).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                ("px", px_y, px_x)
+            } else if let Some(part) = caps.get(8).and_then(|m| m.as_str().parse::<u32>().ok()) {
                 ("part", part, 0)
             } else {
                 let tag = caps
-                    .get(7)
+                    .get(9)
                     .map(|m| m.as_str().to_ascii_lowercase())
                     .unwrap_or_default();
                 match tag.as_str() {
@@ -1069,32 +1268,40 @@ pub fn detect_and_assemble_tiles(
             continue;
         }
         items.sort_by_key(|&(r, c, _)| (r, c));
-        let mut col_widths: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut row_heights: BTreeMap<u32, u32> = BTreeMap::new();
-        for &(r, c, idx) in &items {
-            let t = &textures[idx];
-            col_widths
-                .entry(c)
-                .and_modify(|w| *w = (*w).max(t.width))
-                .or_insert(t.width);
-            row_heights
-                .entry(r)
-                .and_modify(|h| *h = (*h).max(t.height))
-                .or_insert(t.height);
-        }
-
-        let mut col_x = BTreeMap::new();
-        let mut acc_x = 0u32;
-        for (c, w) in col_widths {
-            col_x.insert(c, acc_x);
-            acc_x += w;
-        }
-        let mut row_y = BTreeMap::new();
-        let mut acc_y = 0u32;
-        for (r, h) in row_heights {
-            row_y.insert(r, acc_y);
-            acc_y += h;
-        }
+        let (col_x, row_y) = if axis_kind == "px" {
+            let min_x = items.iter().map(|&(_, c, _)| c).min().unwrap_or(0);
+            let min_y = items.iter().map(|&(r, _, _)| r).min().unwrap_or(0);
+            let cx: BTreeMap<u32, u32> = items.iter().map(|&(_, c, _)| (c, c - min_x)).collect();
+            let ry: BTreeMap<u32, u32> = items.iter().map(|&(r, _, _)| (r, r - min_y)).collect();
+            (cx, ry)
+        } else {
+            let mut col_widths: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut row_heights: BTreeMap<u32, u32> = BTreeMap::new();
+            for &(r, c, idx) in &items {
+                let t = &textures[idx];
+                col_widths
+                    .entry(c)
+                    .and_modify(|w| *w = (*w).max(t.width))
+                    .or_insert(t.width);
+                row_heights
+                    .entry(r)
+                    .and_modify(|h| *h = (*h).max(t.height))
+                    .or_insert(t.height);
+            }
+            let mut col_x = BTreeMap::new();
+            let mut acc_x = 0u32;
+            for (c, w) in col_widths {
+                col_x.insert(c, acc_x);
+                acc_x += w;
+            }
+            let mut row_y = BTreeMap::new();
+            let mut acc_y = 0u32;
+            for (r, h) in row_heights {
+                row_y.insert(r, acc_y);
+                acc_y += h;
+            }
+            (col_x, row_y)
+        };
 
         let raw_gid = if clut_idx > 0 {
             format!("{cgroup}_{axis_kind}_{base}_c{clut_idx}")
@@ -1123,7 +1330,7 @@ pub fn detect_and_assemble_tiles(
         specs.push(spec);
     }
 
-    // 3. PS1/PS2 contiguous VRAM strip auto-assembly (splits into contiguous runs of 2..=16)
+    // 3. PS1/PS2 2D contiguous VRAM region stitching (handles 1D strips AND full 2D tile grids up to 512 tiles).
     let mut vram_buckets: BTreeMap<(String, u8, u16), Vec<usize>> = BTreeMap::new();
     for (idx, t) in textures.iter().enumerate() {
         if claimed_indices.contains(&idx) || t.tile_group_id.is_some() {
@@ -1131,6 +1338,9 @@ pub fn detect_and_assemble_tiles(
         }
         if t.vram_x.is_some()
             && t.vram_y.is_some()
+            && t.bpp > 0
+            && t.width > 0
+            && t.height > 0
             && let Some(ref cg) = t.container_group
         {
             vram_buckets
@@ -1144,134 +1354,123 @@ pub fn detect_and_assemble_tiles(
         if indices.len() < 2 {
             continue;
         }
-        let mut by_col: BTreeMap<(u16, u32), Vec<usize>> = BTreeMap::new();
-        for &idx in &indices {
-            let t = &textures[idx];
-            by_col
-                .entry((t.vram_x.unwrap_or(0), t.width))
-                .or_default()
-                .push(idx);
+        let rects: Vec<(usize, u32, u32, u32, u32)> = indices
+            .iter()
+            .filter_map(|&idx| {
+                let t = &textures[idx];
+                let num = (t.vram_x? as u32) * 16;
+                if num % (bpp as u32) != 0 {
+                    return None;
+                }
+                Some((idx, num / (bpp as u32), t.vram_y? as u32, t.width, t.height))
+            })
+            .collect();
+        if rects.len() < 2 {
+            continue;
         }
-        for ((vx, w), mut col_idxs) in by_col {
-            if col_idxs.len() < 2 || w > 2048 {
-                continue;
-            }
-            col_idxs.sort_by_key(|&i| textures[i].vram_y.unwrap_or(0));
-            let mut pos = 0usize;
-            while pos + 1 < col_idxs.len() {
-                let start_vy = textures[col_idxs[pos]].vram_y.unwrap_or(0);
-                let mut end = pos + 1;
-                let mut total_h = textures[col_idxs[pos]].height;
-                let mut expected_vy = start_vy.saturating_add(textures[col_idxs[pos]].height as u16);
-                while end < col_idxs.len() && end - pos < 16 {
-                    let cand = &textures[col_idxs[end]];
-                    let next_h = total_h + cand.height;
-                    if cand.vram_y.unwrap_or(0) == expected_vy && next_h <= 2048 {
-                        total_h = next_h;
-                        expected_vy = expected_vy.saturating_add(cand.height as u16);
-                        end += 1;
-                    } else {
-                        break;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); rects.len()];
+        let mut left_edges: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::new();
+        let mut top_edges: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::new();
+        for (i, &(_, x, y, w, h)) in rects.iter().enumerate() {
+            left_edges.entry((x, y, h)).or_default().push(i);
+            top_edges.entry((x, y, w)).or_default().push(i);
+        }
+        for (i, &(_, x, y, w, h)) in rects.iter().enumerate() {
+            if let Some(ns) = left_edges.get(&(x + w, y, h)) {
+                for &j in ns {
+                    if i != j {
+                        adj[i].push(j);
+                        adj[j].push(i);
                     }
                 }
-                if end - pos >= 2 {
-                    let run = &col_idxs[pos..end];
-                    let gid = sanitize_id(&format!("vram_{cg}_x{vx}_y{start_vy}_w{w}_c{clut_idx}"));
-                    let mut slices = Vec::with_capacity(run.len());
-                    let mut cur_y = 0u32;
-                    for &i in run {
-                        claimed_indices.insert(i);
-                        let t = &mut textures[i];
-                        t.tile_group_id = Some(gid.clone());
-                        slices.push(TileSlice {
-                            texture_id: t.id.clone(),
-                            file_path: t.extracted_png.clone(),
-                            x: 0,
-                            y: cur_y,
-                            w: t.width,
-                            h: t.height,
-                            ..Default::default()
-                        });
-                        cur_y += t.height;
+            }
+            if let Some(ns) = top_edges.get(&(x, y + h, w)) {
+                for &j in ns {
+                    if i != j {
+                        adj[i].push(j);
+                        adj[j].push(i);
                     }
-                    let spec =
-                        build_and_save_assembly(&gid, slices, Some(w), Some(total_h), assembled_dir)?;
-                    specs.push(spec);
-                    pos = end;
-                } else {
-                    pos += 1;
                 }
             }
         }
 
-        let mut by_row: BTreeMap<(u16, u32), Vec<usize>> = BTreeMap::new();
-        for &idx in &indices {
-            if claimed_indices.contains(&idx) {
+        let mut visited = vec![false; rects.len()];
+        for start in 0..rects.len() {
+            if visited[start] || adj[start].is_empty() {
                 continue;
             }
-            let t = &textures[idx];
-            by_row
-                .entry((t.vram_y.unwrap_or(0), t.height))
-                .or_default()
-                .push(idx);
-        }
-        for ((vy, h), mut row_idxs) in by_row {
-            if row_idxs.len() < 2 || h > 2048 {
+            let mut comp = Vec::new();
+            let mut q = VecDeque::new();
+            visited[start] = true;
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                comp.push(u);
+                if comp.len() >= 512 {
+                    break;
+                }
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            if comp.len() < 2 {
                 continue;
             }
-            row_idxs.sort_by_key(|&i| textures[i].vram_x.unwrap_or(0));
-            let mut pos = 0usize;
-            while pos + 1 < row_idxs.len() {
-                let first = &textures[row_idxs[pos]];
-                let start_vx = first.vram_x.unwrap_or(0);
-                let first_stride = ((first.width * (bpp as u32)) / 16) as u16;
-                if first_stride == 0 {
-                    pos += 1;
-                    continue;
-                }
-                let mut end = pos + 1;
-                let mut total_w = first.width;
-                let mut expected_vx = start_vx.saturating_add(first_stride);
-                while end < row_idxs.len() && end - pos < 16 {
-                    let cand = &textures[row_idxs[end]];
-                    let stride = ((cand.width * (bpp as u32)) / 16) as u16;
-                    let next_w = total_w + cand.width;
-                    if cand.vram_x.unwrap_or(0) == expected_vx && stride > 0 && next_w <= 2048 {
-                        total_w = next_w;
-                        expected_vx = expected_vx.saturating_add(stride);
-                        end += 1;
-                    } else {
-                        break;
+            let min_x = comp.iter().map(|&i| rects[i].1).min().unwrap_or(0);
+            let min_y = comp.iter().map(|&i| rects[i].2).min().unwrap_or(0);
+            let max_x = comp.iter().map(|&i| rects[i].1 + rects[i].3).max().unwrap_or(0);
+            let max_y = comp.iter().map(|&i| rects[i].2 + rects[i].4).max().unwrap_or(0);
+            let total_w = max_x - min_x;
+            let total_h = max_y - min_y;
+            if total_w > 4096 || total_h > 4096 {
+                continue;
+            }
+            // Reject duplicate/overlapping VRAM coordinates inside the same component.
+            let mut overlaps = false;
+            'chk: for a in 0..comp.len() {
+                let (_, ax, ay, aw, ah) = rects[comp[a]];
+                for b in (a + 1)..comp.len() {
+                    let (_, bx, by, bw, bh) = rects[comp[b]];
+                    if ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah {
+                        overlaps = true;
+                        break 'chk;
                     }
-                }
-                if end - pos >= 2 {
-                    let run = &row_idxs[pos..end];
-                    let gid = sanitize_id(&format!("vram_{cg}_y{vy}_x{start_vx}_h{h}_c{clut_idx}"));
-                    let mut slices = Vec::with_capacity(run.len());
-                    let mut cur_x = 0u32;
-                    for &i in run {
-                        claimed_indices.insert(i);
-                        let t = &mut textures[i];
-                        t.tile_group_id = Some(gid.clone());
-                        slices.push(TileSlice {
-                            texture_id: t.id.clone(),
-                            file_path: t.extracted_png.clone(),
-                            x: cur_x,
-                            y: 0,
-                            w: t.width,
-                            h: t.height,
-                            ..Default::default()
-                        });
-                        cur_x += t.width;
-                    }
-                    let spec =
-                        build_and_save_assembly(&gid, slices, Some(total_w), Some(h), assembled_dir)?;
-                    specs.push(spec);
-                    pos = end;
-                } else {
-                    pos += 1;
                 }
             }
+            if overlaps {
+                continue;
+            }
+            comp.sort_by_key(|&i| (rects[i].2, rects[i].1));
+            let first_vx = textures[rects[comp[0]].0].vram_x.unwrap_or(0);
+            let gid = sanitize_id(&format!(
+                "vram_{cg}_x{first_vx}_y{min_y}_{total_w}x{total_h}_c{clut_idx}"
+            ));
+            let mut slices = Vec::with_capacity(comp.len());
+            for ci in comp {
+                let (tidx, px_x, px_y, _, _) = rects[ci];
+                claimed_indices.insert(tidx);
+                let t = &mut textures[tidx];
+                t.tile_group_id = Some(gid.clone());
+                slices.push(TileSlice {
+                    texture_id: t.id.clone(),
+                    file_path: t.extracted_png.clone(),
+                    x: px_x - min_x,
+                    y: px_y - min_y,
+                    w: t.width,
+                    h: t.height,
+                    ..Default::default()
+                });
+            }
+            let spec = build_and_save_assembly(
+                &gid,
+                slices,
+                Some(total_w),
+                Some(total_h),
+                assembled_dir,
+            )?;
+            specs.push(spec);
         }
     }
 
@@ -1311,12 +1510,27 @@ fn build_and_save_assembly(
         .max(1);
     let mut canvas = RgbaImage::from_pixel(total_w, total_h, Rgba([0, 0, 0, 0]));
 
-    for sl in &slices {
-        let raw_piece = image::open(&sl.file_path)?.to_rgba8();
+    let mut order: Vec<usize> = (0..slices.len()).collect();
+    order.sort_by_key(|&i| (slices[i].layer, slices[i].z_order, i));
+    let mut piece_cache: HashMap<String, RgbaImage> = HashMap::new();
+
+    for i in order {
+        let sl = &slices[i];
+        if !piece_cache.contains_key(&sl.file_path) {
+            let loaded = image::open(&sl.file_path)?.to_rgba8();
+            piece_cache.insert(sl.file_path.clone(), loaded);
+        }
+        let raw_piece = &piece_cache[&sl.file_path];
         let mut piece = if sl.src_w > 0 && sl.src_h > 0 {
-            imageops::crop_imm(&raw_piece, sl.src_x, sl.src_y, sl.src_w, sl.src_h).to_image()
+            imageops::crop_imm(raw_piece, sl.src_x, sl.src_y, sl.src_w, sl.src_h).to_image()
         } else {
-            raw_piece
+            raw_piece.clone()
+        };
+        piece = match normalize_rot(sl.rotate_deg) {
+            90 => imageops::rotate90(&piece),
+            180 => imageops::rotate180(&piece),
+            270 => imageops::rotate270(&piece),
+            _ => piece,
         };
         if sl.flip_x {
             piece = imageops::flip_horizontal(&piece);
@@ -1350,14 +1564,218 @@ fn build_and_save_assembly(
     })
 }
 
-/// Re-slice a translated/upscaled assembled image back into individual game tile pieces or source sheets (supports 1x or 4x scale).
+/// Probe candidate `(cols, rows)` row-major and column-major grids for sequential uniform-size
+/// tiles using border-pixel continuity (minimizing internal seam MAD).
+pub fn probe_uniform_grid(
+    textures: &[TextureRecord],
+    cols_override: Option<u32>,
+    group_id: &str,
+) -> Result<GridProbeResult> {
+    if textures.len() < 2 {
+        anyhow::bail!("probe_uniform_grid requires at least 2 tiles");
+    }
+    let tw = textures[0].width;
+    let th = textures[0].height;
+    if tw < 2 || th < 2 || textures.iter().any(|t| t.width != tw || t.height != th) {
+        anyhow::bail!("all tiles in probe_uniform_grid must share identical dimensions >= 2x2");
+    }
+    let imgs: Vec<RgbaImage> = textures
+        .iter()
+        .map(|t| image::open(&t.extracted_png).map(|im| im.to_rgba8()))
+        .collect::<std::result::Result<_, _>>()?;
+    let n = imgs.len() as u32;
+
+    let mut interior_sum = 0u64;
+    let mut interior_cnt = 0u64;
+    for im in &imgs {
+        for y in 0..th {
+            for x in 0..tw.saturating_sub(1) {
+                let a = im.get_pixel(x, y).0;
+                let b = im.get_pixel(x + 1, y).0;
+                interior_sum += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                    + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                    + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
+                interior_cnt += 3;
+            }
+        }
+        for y in 0..th.saturating_sub(1) {
+            for x in 0..tw {
+                let a = im.get_pixel(x, y).0;
+                let b = im.get_pixel(x, y + 1).0;
+                interior_sum += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                    + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                    + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
+                interior_cnt += 3;
+            }
+        }
+    }
+    let interior_mad = (interior_sum as f64 / interior_cnt.max(1) as f64) as f32;
+
+    let mut candidates: Vec<(u32, u32)> = Vec::new();
+    if let Some(c) = cols_override.filter(|&c| c >= 1) {
+        let r = n.div_ceil(c);
+        candidates.push((c, r));
+    } else {
+        for c in 1..=n {
+            if n % c == 0 {
+                candidates.push((c, n / c));
+            }
+        }
+    }
+
+    let eval = |cols: u32, rows: u32, col_major: bool| -> f64 {
+        let mut s = 0u64;
+        let mut cnt = 0u64;
+        let idx_at = |c: u32, r: u32| -> Option<usize> {
+            let i = if col_major { c * rows + r } else { r * cols + c } as usize;
+            (i < imgs.len()).then_some(i)
+        };
+        for r in 0..rows {
+            for c in 0..cols {
+                let Some(i) = idx_at(c, r) else { continue };
+                if c + 1 < cols
+                    && let Some(j) = idx_at(c + 1, r)
+                {
+                    for y in 0..th {
+                        let a = imgs[i].get_pixel(tw - 1, y).0;
+                        let b = imgs[j].get_pixel(0, y).0;
+                        s += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                            + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                            + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
+                        cnt += 3;
+                    }
+                }
+                if r + 1 < rows
+                    && let Some(j) = idx_at(c, r + 1)
+                {
+                    for x in 0..tw {
+                        let a = imgs[i].get_pixel(x, th - 1).0;
+                        let b = imgs[j].get_pixel(x, 0).0;
+                        s += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                            + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                            + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
+                        cnt += 3;
+                    }
+                }
+            }
+        }
+        if cnt == 0 { f64::MAX } else { s as f64 / cnt as f64 }
+    };
+
+    let mut best = (f64::MAX, candidates[0].0, candidates[0].1, false);
+    for (c, r) in candidates {
+        for cm in [false, true] {
+            let score = eval(c, r, cm);
+            // Slightly prefer 2D aspect over degenerate 1xN on exact ties (e.g. solid tiles).
+            let tie_pen = if (c == 1 || r == 1) && n >= 4 { 0.001 } else { 0.0 };
+            if score + tie_pen < best.0 {
+                best = (score + tie_pen, c, r, cm);
+            }
+        }
+    }
+    let (seam_mad, cols, rows, col_major) = (best.0 as f32, best.1, best.2, best.3);
+    let mut slices = Vec::with_capacity(textures.len());
+    for (i, t) in textures.iter().enumerate() {
+        let iu = i as u32;
+        let (c, r) = if col_major { (iu / rows, iu % rows) } else { (iu % cols, iu / cols) };
+        slices.push(TileRuleSlice {
+            pattern: t.id.clone(),
+            x: c * tw,
+            y: r * th,
+            ..Default::default()
+        });
+    }
+    let seam_ratio = seam_mad / interior_mad.max(1.0);
+    Ok(GridProbeResult {
+        group_id: group_id.to_string(),
+        tile_count: textures.len(),
+        tile_w: tw,
+        tile_h: th,
+        cols,
+        rows,
+        column_major: col_major,
+        seam_mad: (seam_mad * 100.0).round() / 100.0,
+        interior_mad: (interior_mad * 100.0).round() / 100.0,
+        seam_ratio: (seam_ratio * 100.0).round() / 100.0,
+        rule: TileGroupRule {
+            group_id: group_id.to_string(),
+            width: Some(cols * tw),
+            height: Some(rows * th),
+            slices,
+        },
+    })
+}
+
+/// Write a cyan 1px grid-overlay preview for an assembled scene so a visual reviewer can verify
+/// tile placement before spending any NB3 call, returning the max internal seam jump ratio.
+pub fn write_assembly_grid_preview(spec: &TileAssemblySpec, out_path: &Path) -> Result<f32> {
+    let mut img = image::open(&spec.assembled_orig_path)?.to_rgba8();
+    let w = img.width();
+    let h = img.height();
+    let mut max_jump = 1.0f32;
+    let mut seen_x = std::collections::BTreeSet::new();
+    let mut seen_y = std::collections::BTreeSet::new();
+    for sl in &spec.slices {
+        if sl.x > 0 && sl.x < w && seen_x.insert(sl.x) {
+            max_jump = max_jump.max(crate::color::measure_seam_jump_vertical(&img, sl.x));
+        }
+        if sl.y > 0 && sl.y < h && seen_y.insert(sl.y) {
+            max_jump = max_jump.max(crate::color::measure_seam_jump_horizontal(&img, sl.y));
+        }
+    }
+    let blend_cyan = |p: &mut Rgba<u8>| {
+        p[0] = (p[0] as u16 / 3) as u8;
+        p[1] = ((p[1] as u16 + 510) / 3).min(255) as u8;
+        p[2] = ((p[2] as u16 + 510) / 3).min(255) as u8;
+        p[3] = 255;
+    };
+    for sl in &spec.slices {
+        for x in sl.x..(sl.x + sl.w).min(w) {
+            if sl.y < h {
+                blend_cyan(img.get_pixel_mut(x, sl.y));
+            }
+            let by = (sl.y + sl.h).saturating_sub(1);
+            if by < h {
+                blend_cyan(img.get_pixel_mut(x, by));
+            }
+        }
+        for y in sl.y..(sl.y + sl.h).min(h) {
+            if sl.x < w {
+                blend_cyan(img.get_pixel_mut(sl.x, y));
+            }
+            let rx = (sl.x + sl.w).saturating_sub(1);
+            if rx < w {
+                blend_cyan(img.get_pixel_mut(rx, y));
+            }
+        }
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    img.save(out_path)?;
+    Ok(max_jump)
+}
+
+/// Re-slice a translated/upscaled assembled image back into individual game tile pieces or source sheets.
 pub fn reslice_tiles(
     assembled_img: &RgbaImage,
     spec: &TileAssemblySpec,
     scale_factor: u32,
 ) -> Result<Vec<(String, RgbaImage)>> {
-    let expected_w = spec.width * scale_factor;
-    let expected_h = spec.height * scale_factor;
+    Ok(reslice_tiles_checked(assembled_img, spec, scale_factor, TileReusePolicy::WarnFirst)?.outputs)
+}
+
+/// Checked re-slicing with inverse flip/rotation, optional original-alpha preservation (`preserve_alpha`),
+/// reused-tile conflict detection (`TileReusePolicy`), and pixel-exact roundtrip verification.
+pub fn reslice_tiles_checked(
+    assembled_img: &RgbaImage,
+    spec: &TileAssemblySpec,
+    scale_factor: u32,
+    reuse_policy: TileReusePolicy,
+) -> Result<ResliceReport> {
+    let sc = scale_factor.max(1);
+    let expected_w = spec.width * sc;
+    let expected_h = spec.height * sc;
     let source = if assembled_img.width() != expected_w || assembled_img.height() != expected_h {
         imageops::resize(
             assembled_img,
@@ -1369,79 +1787,217 @@ pub fn reslice_tiles(
         assembled_img.clone()
     };
 
-    let uses_subrects = spec
-        .slices
-        .iter()
-        .any(|s| s.src_w > 0 || s.src_h > 0 || s.flip_x || s.flip_y);
-
-    if !uses_subrects {
-        let mut out = Vec::with_capacity(spec.slices.len());
-        for sl in &spec.slices {
-            let sub = imageops::crop_imm(
-                &source,
-                sl.x * scale_factor,
-                sl.y * scale_factor,
-                sl.w * scale_factor,
-                sl.h * scale_factor,
-            )
-            .to_image();
-            out.push((sl.texture_id.clone(), sub));
+    let mut orig_cache: HashMap<String, RgbaImage> = HashMap::new();
+    fn load_orig<'a>(cache: &'a mut HashMap<String, RgbaImage>, path: &str) -> Option<&'a RgbaImage> {
+        if !cache.contains_key(path)
+            && let Ok(im) = image::open(path)
+        {
+            cache.insert(path.to_string(), im.to_rgba8());
         }
-        return Ok(out);
+        cache.get(path)
     }
 
-    let mut sheets: BTreeMap<String, RgbaImage> = BTreeMap::new();
-    for sl in &spec.slices {
+    type SlotKey = (String, u32, u32, u32, u32);
+    let mut grouped: BTreeMap<SlotKey, Vec<(usize, RgbaImage)>> = BTreeMap::new();
+    for (idx, sl) in spec.slices.iter().enumerate() {
         let mut sub = imageops::crop_imm(
             &source,
-            sl.x * scale_factor,
-            sl.y * scale_factor,
-            sl.w * scale_factor,
-            sl.h * scale_factor,
+            sl.x * sc,
+            sl.y * sc,
+            sl.w * sc,
+            sl.h * sc,
         )
         .to_image();
-        if sl.flip_x {
-            sub = imageops::flip_horizontal(&sub);
-        }
+        // Exact inverse of assembly order (`crop -> rotate -> flip_x -> flip_y`).
         if sl.flip_y {
             sub = imageops::flip_vertical(&sub);
         }
-
-        if sl.src_w == 0 || sl.src_h == 0 {
-            sheets.insert(sl.texture_id.clone(), sub);
-            continue;
+        if sl.flip_x {
+            sub = imageops::flip_horizontal(&sub);
         }
-
-        let sheet = sheets.entry(sl.texture_id.clone()).or_insert_with(|| {
-            if let Ok(orig) = image::open(&sl.file_path) {
-                let rgba = orig.to_rgba8();
-                if scale_factor > 1 {
-                    imageops::resize(
-                        &rgba,
-                        rgba.width() * scale_factor,
-                        rgba.height() * scale_factor,
-                        imageops::FilterType::Lanczos3,
-                    )
-                } else {
-                    rgba
-                }
+        sub = match normalize_rot(sl.rotate_deg) {
+            90 => imageops::rotate270(&sub),
+            180 => imageops::rotate180(&sub),
+            270 => imageops::rotate90(&sub),
+            _ => sub,
+        };
+        if sl.preserve_alpha
+            && let Some(orig_full) = load_orig(&mut orig_cache, &sl.file_path)
+        {
+            let orig_piece = if sl.src_w > 0 && sl.src_h > 0 {
+                imageops::crop_imm(orig_full, sl.src_x, sl.src_y, sl.src_w, sl.src_h).to_image()
             } else {
-                RgbaImage::from_pixel(
-                    (sl.src_x + sl.src_w) * scale_factor,
-                    (sl.src_y + sl.src_h) * scale_factor,
-                    Rgba([0, 0, 0, 0]),
-                )
+                orig_full.clone()
+            };
+            let filter = if orig_piece.width().max(orig_piece.height()) <= 64 {
+                imageops::FilterType::Nearest
+            } else {
+                imageops::FilterType::Triangle
+            };
+            let mask = imageops::resize(&orig_piece, sub.width(), sub.height(), filter);
+            for (sp, mp) in sub.pixels_mut().zip(mask.pixels()) {
+                sp[3] = sp[3].min(mp[3]);
             }
-        });
-        imageops::replace(
-            sheet,
-            &sub,
-            (sl.src_x * scale_factor) as i64,
-            (sl.src_y * scale_factor) as i64,
-        );
+            crate::upscale::enforce_atst_cutoff(&mut sub, crate::upscale::DEFAULT_ATST_CUTOFF);
+            crate::postproc::bleed_alpha_rgb(&mut sub, 4);
+        }
+        let key: SlotKey = (sl.texture_id.clone(), sl.src_x, sl.src_y, sl.src_w, sl.src_h);
+        grouped.entry(key).or_default().push((idx, sub));
     }
 
-    Ok(sheets.into_iter().collect())
+    let mut reused_conflicts = Vec::new();
+    let mut resolved: BTreeMap<SlotKey, (usize, RgbaImage)> = BTreeMap::new();
+    for (key, entries) in grouped {
+        if entries.len() == 1 {
+            let (i, img) = entries.into_iter().next().unwrap();
+            resolved.insert(key, (i, img));
+            continue;
+        }
+        let first = &entries[0].1;
+        let mut max_mad = 0.0f32;
+        for (_, other) in entries.iter().skip(1) {
+            if other.dimensions() != first.dimensions() {
+                continue;
+            }
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for (a, b) in first.pixels().zip(other.pixels()) {
+                sum += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                    + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                    + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
+                cnt += 3;
+            }
+            max_mad = max_mad.max((sum as f32) / cnt.max(1) as f32);
+        }
+        let conflict = ReusedTileConflict {
+            texture_id: key.0.clone(),
+            src_x: key.1,
+            src_y: key.2,
+            src_w: key.3,
+            src_h: key.4,
+            instances: entries.len(),
+            max_instance_mad: (max_mad * 100.0).round() / 100.0,
+            policy_applied: reuse_policy.as_str().into(),
+        };
+        if reuse_policy == TileReusePolicy::Error && max_mad > 0.0 {
+            anyhow::bail!(
+                "reused tile conflict on '{}' ({} instances, max MAD {:.2}); re-run with warn_first|warn_last|average",
+                conflict.texture_id,
+                conflict.instances,
+                conflict.max_instance_mad
+            );
+        }
+        reused_conflicts.push(conflict);
+        let chosen = match reuse_policy {
+            TileReusePolicy::WarnLast => entries.into_iter().last().unwrap(),
+            TileReusePolicy::Average => {
+                let (w, h) = first.dimensions();
+                let mut avg = RgbaImage::new(w, h);
+                let n = entries.len() as u64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut s = [0u64; 4];
+                        for (_, im) in &entries {
+                            let p = im.get_pixel(x, y).0;
+                            for k in 0..4 {
+                                s[k] += p[k] as u64;
+                            }
+                        }
+                        avg.put_pixel(x, y, Rgba([(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8, (s[3] / n) as u8]));
+                    }
+                }
+                (entries[0].0, avg)
+            }
+            TileReusePolicy::WarnFirst | TileReusePolicy::Error => entries.into_iter().next().unwrap(),
+        };
+        resolved.insert(key, chosen);
+    }
+
+    let mut sheets: BTreeMap<String, RgbaImage> = BTreeMap::new();
+    for ((tid, sx, sy, sw, sh), (slice_idx, sub)) in &resolved {
+        let sl = &spec.slices[*slice_idx];
+        if *sw == 0 || *sh == 0 {
+            sheets.insert(tid.clone(), sub.clone());
+            continue;
+        }
+        let sheet = sheets.entry(tid.clone()).or_insert_with(|| {
+            if let Some(rgba) = load_orig(&mut orig_cache, &sl.file_path) {
+                if sc > 1 {
+                    let filter = if rgba.width().max(rgba.height()) <= 64 {
+                        imageops::FilterType::Nearest
+                    } else {
+                        imageops::FilterType::Lanczos3
+                    };
+                    let mut up = imageops::resize(rgba, rgba.width() * sc, rgba.height() * sc, filter);
+                    if rgba.pixels().any(|p| p[3] < 250) {
+                        crate::upscale::enforce_atst_cutoff(&mut up, crate::upscale::DEFAULT_ATST_CUTOFF);
+                        crate::postproc::bleed_alpha_rgb(&mut up, 4);
+                    }
+                    up
+                } else {
+                    rgba.clone()
+                }
+            } else {
+                RgbaImage::from_pixel((sx + sw) * sc, (sy + sh) * sc, Rgba([0, 0, 0, 0]))
+            }
+        });
+        imageops::replace(sheet, sub, (*sx * sc) as i64, (*sy * sc) as i64);
+    }
+
+    // Roundtrip check over unique, non-reused, non-alpha-masked slices.
+    let reused_keys: std::collections::HashSet<&str> =
+        reused_conflicts.iter().map(|c| c.texture_id.as_str()).collect();
+    let mut rt_max_diff = 0u8;
+    let mut rt_mismatched = 0usize;
+    let mut rt_checked = 0usize;
+    for sl in &spec.slices {
+        if sl.preserve_alpha || reused_keys.contains(sl.texture_id.as_str()) {
+            continue;
+        }
+        let Some(sheet) = sheets.get(&sl.texture_id) else { continue };
+        let mut piece = if sl.src_w > 0 && sl.src_h > 0 {
+            imageops::crop_imm(sheet, sl.src_x * sc, sl.src_y * sc, sl.src_w * sc, sl.src_h * sc).to_image()
+        } else {
+            sheet.clone()
+        };
+        piece = match normalize_rot(sl.rotate_deg) {
+            90 => imageops::rotate90(&piece),
+            180 => imageops::rotate180(&piece),
+            270 => imageops::rotate270(&piece),
+            _ => piece,
+        };
+        if sl.flip_x {
+            piece = imageops::flip_horizontal(&piece);
+        }
+        if sl.flip_y {
+            piece = imageops::flip_vertical(&piece);
+        }
+        rt_checked += 1;
+        for y in 0..piece.height().min(sl.h * sc) {
+            for x in 0..piece.width().min(sl.w * sc) {
+                let gx = sl.x * sc + x;
+                let gy = sl.y * sc + y;
+                if gx >= source.width() || gy >= source.height() {
+                    continue;
+                }
+                let a = piece.get_pixel(x, y).0;
+                let b = source.get_pixel(gx, gy).0;
+                let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])).max(a[3].abs_diff(b[3]));
+                if d > 0 {
+                    rt_mismatched += 1;
+                    rt_max_diff = rt_max_diff.max(d);
+                }
+            }
+        }
+    }
+
+    Ok(ResliceReport {
+        outputs: sheets.into_iter().collect(),
+        reused_conflicts,
+        roundtrip_max_diff: rt_max_diff,
+        roundtrip_mismatched_px: rt_mismatched,
+        unique_slices_checked: rt_checked,
+    })
 }
 
 /// Optional legacy fallback: import an old ETE `manifest.json` if the user still has one from a backup.

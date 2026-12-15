@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod editorial_html;
 mod mcp;
 mod ops;
@@ -234,6 +236,48 @@ enum Cmd {
         require_approved: bool,
         #[arg(long, default_value_t = true)]
         auto_backup: bool,
+        #[arg(long, default_value = "emulator")]
+        target_runtime: String,
+        #[arg(long, default_value_t = 0)]
+        scale: u32,
+        #[arg(long, default_value = "warn_first")]
+        reuse_policy: String,
+        #[arg(long)]
+        preserve_tree: bool,
+    },
+    /// Assemble fragmented scenario tiles (`config` | `probe_grid` | `vram_auto`) with grid previews.
+    TexAssemble {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "config")]
+        mode: String,
+        #[arg(long)]
+        tiles_config: Option<PathBuf>,
+        #[arg(long)]
+        folder_prefix: Option<String>,
+        #[arg(long)]
+        group_id: Option<String>,
+        #[arg(long)]
+        cols: Option<u32>,
+    },
+    /// Disassemble one assembled layout back into individual tiles with roundtrip verification.
+    TexDisassemble {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        layout_key: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        image_path: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        scale: u32,
+        #[arg(long, default_value = "warn_first")]
+        reuse_policy: String,
+        #[arg(long)]
+        preserve_tree: bool,
     },
     /// /inserir-iso VWF overflow auto-shortening loop (rewrites ONLY overflowing lines via role.writer).
     VwfShorten {
@@ -254,6 +298,8 @@ enum Cmd {
         scale: u32,
         #[arg(long, default_value_t = 10)]
         wave_size: usize,
+        #[arg(long, default_value_t = 10)]
+        chunk_size: usize,
         #[arg(long)]
         pilot_only: bool,
         #[arg(long)]
@@ -262,6 +308,14 @@ enum Cmd {
         include_3d: bool,
         #[arg(long)]
         include_sprites: bool,
+        #[arg(long, default_value = "emulator")]
+        target_runtime: String,
+        #[arg(long, default_value = "auto")]
+        color_lock: String,
+        #[arg(long, default_value_t = 512)]
+        max_single_shot_1x: u32,
+        #[arg(long, default_value_t = 64)]
+        macro_overlap_1x: u32,
     },
     /// Classify extracted/assembled textures into T1..T8, Sprite, Skip3D and separate into category folders.
     TexClassify {
@@ -291,16 +345,34 @@ enum Cmd {
         #[arg(long)]
         ingest_cached: bool,
         #[arg(long)]
+        force_reingest: bool,
+        #[arg(long)]
+        color_lock: Option<String>,
+        #[arg(long)]
         model_used: Option<String>,
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("gametrans-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()?
+                .block_on(Box::pin(run_main()))
+        })?
+        .join()
+        .map_err(|_| anyhow!("gametrans main thread panicked"))?
+}
+
+async fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let out = match cli.cmd {
         Cmd::Mcp => {
-            mcp::serve_stdio().await?;
+            Box::pin(mcp::serve_stdio()).await?;
             return Ok(());
         }
         Cmd::SetupMcp { target } => {
@@ -501,14 +573,69 @@ async fn main() -> Result<()> {
             out_dir,
             require_approved,
             auto_backup,
+            target_runtime,
+            scale,
+            reuse_policy,
+            preserve_tree,
         } => {
             let tl = lang.as_deref().and_then(TargetLang::parse);
+            let tr = gt_core::TargetRuntime::parse(&target_runtime)
+                .ok_or_else(|| anyhow!("invalid target_runtime (use iso|emulator|recomp)"))?;
+            let rp = gt_core::TileReusePolicy::parse(&reuse_policy)
+                .ok_or_else(|| anyhow!("invalid reuse_policy (use warn_first|warn_last|average|error)"))?;
             tex_ops::op_tex_export_pack(
                 &project_dir,
                 tl,
                 out_dir.as_deref(),
                 require_approved,
                 auto_backup,
+                gt_tex::ExportOptions {
+                    target_runtime: tr,
+                    scale,
+                    reuse_policy: rp,
+                    preserve_tree,
+                },
+            )?
+        }
+        Cmd::TexAssemble {
+            project_dir,
+            mode,
+            tiles_config,
+            folder_prefix,
+            group_id,
+            cols,
+        } => tex_ops::op_tex_assemble(
+            &project_dir,
+            &mode,
+            tiles_config.as_deref(),
+            folder_prefix.as_deref(),
+            group_id.as_deref(),
+            cols,
+            true,
+        )?,
+        Cmd::TexDisassemble {
+            project_dir,
+            layout_key,
+            lang,
+            image_path,
+            out_dir,
+            scale,
+            reuse_policy,
+            preserve_tree,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            let rp = gt_core::TileReusePolicy::parse(&reuse_policy)
+                .ok_or_else(|| anyhow!("invalid reuse_policy (use warn_first|warn_last|average|error)"))?;
+            tex_ops::op_tex_disassemble(
+                &project_dir,
+                &layout_key,
+                tl,
+                image_path.as_deref(),
+                out_dir.as_deref(),
+                scale,
+                rp,
+                preserve_tree,
             )?
         }
         Cmd::VwfShorten {
@@ -525,24 +652,39 @@ async fn main() -> Result<()> {
             lang,
             scale,
             wave_size,
+            chunk_size,
             pilot_only,
             only_rejected,
             include_3d,
             include_sprites,
+            target_runtime,
+            color_lock,
+            max_single_shot_1x,
+            macro_overlap_1x,
         } => {
             let tl = TargetLang::parse(&lang)
                 .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
+            let tr = gt_core::TargetRuntime::parse(&target_runtime)
+                .ok_or_else(|| anyhow!("invalid target_runtime (use iso|emulator|recomp)"))?;
+            let cl = gt_core::ColorLockMode::parse(&color_lock)
+                .ok_or_else(|| anyhow!("invalid color_lock (use auto|off|global|wavelet|strict)"))?;
             tex_ops::op_tex_upscale_plan(
                 &project_dir,
-                tl,
-                scale,
-                wave_size,
-                pilot_only,
-                only_rejected,
-                include_3d,
-                include_sprites,
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
+                gt_tex::UpscalePlanOptions {
+                    target_lang: tl,
+                    scale,
+                    wave_size,
+                    chunk_size,
+                    pilot_only,
+                    only_rejected,
+                    include_3d,
+                    include_sprites,
+                    target_runtime: tr,
+                    color_lock: cl,
+                    max_single_shot_1x,
+                    macro_overlap_1x,
+                    ..Default::default()
+                },
             )?
         }
         Cmd::TexClassify { project_dir } => tex_ops::op_tex_classify(
@@ -570,6 +712,8 @@ async fn main() -> Result<()> {
             project_dir,
             results,
             ingest_cached,
+            force_reingest,
+            color_lock,
             model_used,
         } => {
             let mut pairs = Vec::new();
@@ -578,10 +722,19 @@ async fn main() -> Result<()> {
                     pairs.push((aid.trim().to_string(), path.trim().to_string()));
                 }
             }
+            let cl = color_lock
+                .as_deref()
+                .map(|s| {
+                    gt_core::ColorLockMode::parse(s)
+                        .ok_or_else(|| anyhow!("invalid color_lock (use auto|off|global|wavelet|strict)"))
+                })
+                .transpose()?;
             tex_ops::op_tex_upscale_ingest(
                 &project_dir,
                 &pairs,
                 ingest_cached,
+                force_reingest,
+                cl,
                 model_used.as_deref(),
             )?
         }

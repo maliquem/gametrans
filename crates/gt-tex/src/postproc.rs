@@ -1,7 +1,10 @@
 use crate::formats::{encode_tim, encode_tm2, u8_to_ps2_alpha};
-use crate::manifest::reslice_tiles;
+use crate::manifest::{ReusedTileConflict, reslice_tiles_checked};
 use anyhow::{Context, Result};
-use gt_core::{LayoutReviewStatus, TargetLang, TextureFormat, TextureLayout, TextureRecord};
+use gt_core::{
+    LayoutReviewStatus, TargetLang, TargetRuntime, TextureFormat, TextureLayout, TextureRecord,
+    TileAssemblySpec, TileReusePolicy,
+};
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -381,19 +384,104 @@ fn is_bright_opaque(p: &Rgba<u8>) -> bool {
 
 // ---- Dual-Track Exporter (/inserir-iso Trilha A 1x Native + Trilha B 4x HD Recomp/Emulator) ----
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ExportOptions {
+    pub target_runtime: TargetRuntime,
+    /// `0` = auto-infer from image height (clamped 1..=8), fallback `4`.
+    pub scale: u32,
+    pub reuse_policy: TileReusePolicy,
+    /// Write files preserving sanitized relative `source_path` directories when available.
+    pub preserve_tree: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            target_runtime: TargetRuntime::Emulator,
+            scale: 0,
+            reuse_policy: TileReusePolicy::WarnFirst,
+            preserve_tree: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DualTrackExportReport {
     pub trilha_a_dir: String,
     pub trilha_b_dir: String,
+    #[serde(default)]
+    pub trilha_c_dir: Option<String>,
     pub layouts_exported: usize,
     pub track_a_files: Vec<String>,
     pub track_b_files: Vec<String>,
+    #[serde(default)]
+    pub track_c_files: Vec<String>,
     pub skipped_unapproved: usize,
+    #[serde(default)]
+    pub recomp_manifest_path: Option<String>,
+    #[serde(default)]
+    pub export_manifest_path: Option<String>,
+    #[serde(default)]
+    pub reused_tile_conflicts: Vec<ReusedTileConflict>,
+    #[serde(default)]
+    pub roundtrip_warnings: Vec<String>,
 }
 
-/// Export approved texture layouts for `target_lang` simultaneously to:
-/// - **Trilha A (1x native ISO/CUE):** crisp downscale, tile re-slicing, CLUT/PS2-alpha native `.tim`/`.tm2` + 1x RGBA PNG.
-/// - **Trilha B (4x HD Recomp/Emulator):** lossless 4x RGBA PNGs + propagated CLUT variants (ready for `replacements/`).
+fn crop_center_4_3(img: &RgbaImage, lyt: &TextureLayout) -> RgbaImage {
+    if lyt.is_169_outpaint
+        && lyt.wide_w > lyt.width
+        && (img.width() as u64) * (lyt.height.max(1) as u64) * 100
+            > (img.height().max(1) as u64) * (lyt.width.max(1) as u64) * 104
+    {
+        let scale_w = img.width() as f32 / lyt.wide_w.max(1) as f32;
+        let crop_x = ((lyt.anchor_x as f32) * scale_w).round() as u32;
+        let crop_w = (((lyt.width as f32) * scale_w).round() as u32)
+            .min(img.width().saturating_sub(crop_x));
+        return imageops::crop_imm(img, crop_x, 0, crop_w.max(1), img.height()).to_image();
+    }
+    img.clone()
+}
+
+fn safe_rel_stem(source_path: &str) -> Option<PathBuf> {
+    let clean = source_path.split('@').next().unwrap_or(source_path).replace('\\', "/");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&clean).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            let safe: String = s
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
+                .collect();
+            if !safe.is_empty() && safe != "." && safe != ".." {
+                out.push(safe);
+            }
+        }
+    }
+    out.set_extension("");
+    if out.as_os_str().is_empty() { None } else { Some(out) }
+}
+
+fn output_png_path(root: &Path, id: &str, trec: Option<&TextureRecord>, suffix: &str, preserve_tree: bool) -> Result<PathBuf> {
+    let p = if preserve_tree
+        && let Some(tr) = trec
+        && let Some(stem) = safe_rel_stem(&tr.source_path)
+    {
+        let fname = format!(
+            "{}{suffix}.png",
+            stem.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+        );
+        root.join(stem.with_file_name(fname))
+    } else {
+        root.join(format!("{id}{suffix}.png"))
+    };
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(p)
+}
+
+/// Export approved texture layouts using default legacy Recomp compatibility (`export_dual_track_with_opts`
+/// exposes runtime gating, scale, reuse policy, and `preserve_tree`).
 pub fn export_dual_track(
     layouts: &[TextureLayout],
     textures: &[TextureRecord],
@@ -401,9 +489,38 @@ pub fn export_dual_track(
     out_root: &Path,
     require_approved: bool,
 ) -> Result<DualTrackExportReport> {
+    export_dual_track_with_opts(
+        layouts,
+        textures,
+        target_lang,
+        out_root,
+        require_approved,
+        ExportOptions {
+            target_runtime: TargetRuntime::Recomp,
+            scale: 4,
+            reuse_policy: TileReusePolicy::WarnFirst,
+            preserve_tree: false,
+        },
+    )
+}
+
+/// Export approved texture layouts across up to 3 tracks:
+/// - **Trilha A (1x native ISO/CUE):** exact 4:3 cropped & resliced 1x RGBA PNG + `.tim`/`.tm2`.
+/// - **Trilha B (HD Emulator/Standard):** exact 4:3 cropped resliced tiles (or non-tiled HD; crops 4:3 for `emulator`/`iso`!).
+/// - **Trilha C (Recomp 16:9 Widescreen, only when `target_runtime == Recomp`):** full un-sliced 16:9 HD +
+///   left/right wing crops + `recomp_widescreen_manifest.json` so a Recomp replaces the whole wide quad.
+pub fn export_dual_track_with_opts(
+    layouts: &[TextureLayout],
+    textures: &[TextureRecord],
+    target_lang: TargetLang,
+    out_root: &Path,
+    require_approved: bool,
+    opts: ExportOptions,
+) -> Result<DualTrackExportReport> {
     let lang_root = out_root.join(target_lang.as_str());
     let track_a = lang_root.join("trilha_a_1x_iso");
     let track_b = lang_root.join("trilha_b_4x_hd");
+    let track_c = lang_root.join("trilha_c_recomp_169");
     fs::create_dir_all(&track_a)?;
     fs::create_dir_all(&track_b)?;
 
@@ -416,6 +533,11 @@ pub fn export_dual_track(
 
     let mut a_files = Vec::new();
     let mut b_files = Vec::new();
+    let mut c_files = Vec::new();
+    let mut recomp_entries = Vec::new();
+    let mut export_entries = Vec::new();
+    let mut all_conflicts = Vec::new();
+    let mut roundtrip_warnings = Vec::new();
     let mut exported = 0usize;
     let mut skipped = 0usize;
 
@@ -433,9 +555,78 @@ pub fn export_dual_track(
         let mut trans_img = image::open(trans_path)
             .with_context(|| format!("opening translated layout {}", trans_path))?
             .to_rgba8();
-        bleed_alpha_rgb(&mut trans_img, 6);
+        if lyt.has_alpha {
+            bleed_alpha_rgb(&mut trans_img, 6);
+        }
+        let scale = if opts.scale > 0 {
+            opts.scale.clamp(1, 8)
+        } else {
+            let inferred = (trans_img.height() as f32 / lyt.height.max(1) as f32).round() as u32;
+            inferred.clamp(1, 8)
+        };
+        let is_wide_active = lyt.is_169_outpaint && lyt.wide_w > lyt.width;
+        let hd_suffix = if scale == 4 { "_4x".to_string() } else { format!("_{scale}x") };
 
-        // If layout was assembled from multi-part/VRAM tiles, re-slice primary AND any extra CLUT assemblies!
+        // Emit Trilha C (full un-sliced 16:9 HD + wings) whenever runtime is Recomp and layout is outpainted.
+        if is_wide_active && opts.target_runtime == TargetRuntime::Recomp {
+            fs::create_dir_all(&track_c)?;
+            let tw = lyt.wide_w * scale;
+            let th = lyt.height * scale;
+            let wide_img = if trans_img.width() == tw && trans_img.height() == th {
+                trans_img.clone()
+            } else {
+                imageops::resize(&trans_img, tw, th, imageops::FilterType::Lanczos3)
+            };
+            let wide_path = track_c.join(format!("{}_{scale}x_169.png", lyt.key));
+            wide_img.save(&wide_path)?;
+            c_files.push(wide_path.to_string_lossy().into_owned());
+
+            let ax_px = (lyt.anchor_x * scale).min(tw);
+            let cw_px = (lyt.width * scale).min(tw.saturating_sub(ax_px));
+            let rw_px = tw.saturating_sub(ax_px + cw_px);
+            let mut wing_l_str = None;
+            let mut wing_r_str = None;
+            if ax_px > 0 {
+                let wl = imageops::crop_imm(&wide_img, 0, 0, ax_px, th).to_image();
+                let wp = track_c.join(format!("{}_{scale}x_wing_l.png", lyt.key));
+                wl.save(&wp)?;
+                wing_l_str = Some(wp.to_string_lossy().into_owned());
+                c_files.push(wp.to_string_lossy().into_owned());
+            }
+            if rw_px > 0 {
+                let wr = imageops::crop_imm(&wide_img, ax_px + cw_px, 0, rw_px, th).to_image();
+                let wp = track_c.join(format!("{}_{scale}x_wing_r.png", lyt.key));
+                wr.save(&wp)?;
+                wing_r_str = Some(wp.to_string_lossy().into_owned());
+                c_files.push(wp.to_string_lossy().into_owned());
+            }
+            let tile_ids: Vec<&str> = lyt
+                .tile_assembly
+                .as_ref()
+                .map(|ts| ts.slices.iter().map(|s| s.texture_id.as_str()).collect())
+                .unwrap_or_default();
+            recomp_entries.push(serde_json::json!({
+                "layout_key": lyt.key,
+                "group_id": lyt.tile_assembly.as_ref().map(|t| t.group_id.as_str()),
+                "orig_w": lyt.width,
+                "orig_h": lyt.height,
+                "wide_w": lyt.wide_w,
+                "anchor_x": lyt.anchor_x,
+                "scale": scale,
+                "display_aspect": lyt.display_aspect,
+                "left_wing_px": ax_px,
+                "right_wing_px": rw_px,
+                "uv_center_u0": (ax_px as f64) / (tw.max(1) as f64),
+                "uv_center_u1": ((ax_px + cw_px) as f64) / (tw.max(1) as f64),
+                "file": wide_path.to_string_lossy(),
+                "wing_l": wing_l_str,
+                "wing_r": wing_r_str,
+                "source_tile_ids": tile_ids
+            }));
+        }
+
+        // If layout was assembled from multi-part/VRAM tiles, ALWAYS crop exact 4:3 center before reslicing
+        // so 16:9 outpaints never get horizontally squashed into the 4:3 game tiles!
         if let Some(ref ts) = lyt.tile_assembly {
             let orig_rep = image::open(&ts.assembled_orig_path)
                 .map(|im| im.to_rgba8())
@@ -445,61 +636,84 @@ pub fn export_dual_track(
             for extra in &lyt.extra_tile_assemblies {
                 all_specs.push(extra);
             }
-
-            let is_subrect_mode = |s: &gt_core::TileAssemblySpec| -> bool {
+            let center_trans = crop_center_4_3(&trans_img, lyt);
+            let is_subrect_mode = |s: &TileAssemblySpec| -> bool {
                 s.slices
                     .iter()
-                    .any(|sl| sl.src_w > 0 || sl.src_h > 0 || sl.flip_x || sl.flip_y)
+                    .any(|sl| sl.src_w > 0 || sl.src_h > 0 || sl.flip_x || sl.flip_y || sl.rotate_deg != 0)
             };
 
             for (spec_idx, spec) in all_specs.into_iter().enumerate() {
                 let spec_trans_img = if spec_idx == 0 {
-                    trans_img.clone()
+                    center_trans.clone()
                 } else if let (Some(rep_orig), Ok(var_orig)) =
                     (&orig_rep, image::open(&spec.assembled_orig_path))
                 {
-                    propagate_clut_variant(rep_orig, &var_orig.to_rgba8(), &trans_img)
+                    propagate_clut_variant(rep_orig, &var_orig.to_rgba8(), &center_trans)
                 } else {
-                    trans_img.clone()
+                    center_trans.clone()
                 };
 
-                let slices_1x = reslice_tiles(&spec_trans_img, spec, 1)?;
-                let slices_4x = reslice_tiles(&spec_trans_img, spec, 4)?;
+                let rep_1x = reslice_tiles_checked(&spec_trans_img, spec, 1, opts.reuse_policy)?;
+                let rep_hd = reslice_tiles_checked(&spec_trans_img, spec, scale, opts.reuse_policy)?;
+                all_conflicts.extend(rep_hd.reused_conflicts.clone());
+                if rep_hd.roundtrip_mismatched_px > 0 {
+                    roundtrip_warnings.push(format!(
+                        "{}: {} px mismatched on roundtrip (max diff {})",
+                        spec.group_id, rep_hd.roundtrip_mismatched_px, rep_hd.roundtrip_max_diff
+                    ));
+                }
                 let subrects = is_subrect_mode(spec);
 
-                for (tid, img1x) in slices_1x {
-                    let p_png = track_a.join(format!("{tid}.png"));
+                for (tid, img1x) in rep_1x.outputs {
+                    let trec = tex_by_id.get(tid.as_str()).copied();
+                    let p_png = output_png_path(&track_a, &tid, trec, "", opts.preserve_tree)?;
                     let final_1x = if subrects && p_png.exists() {
                         merge_subrects_onto_existing(&p_png, &img1x, &spec.slices, &tid, 1)?
                     } else {
                         img1x
                     };
                     final_1x.save(&p_png)?;
-                    if !a_files.iter().any(|x| x == &p_png.to_string_lossy()) {
-                        a_files.push(p_png.to_string_lossy().into_owned());
+                    let ps = p_png.to_string_lossy().into_owned();
+                    if !a_files.iter().any(|x| x == &ps) {
+                        a_files.push(ps);
                     }
-                    if let Some(trec) = tex_by_id.get(tid.as_str()) {
-                        write_console_native(&final_1x, trec, &track_a, &mut a_files)?;
+                    if let Some(tr) = trec {
+                        write_console_native(&final_1x, tr, &track_a, &mut a_files)?;
                     }
                 }
-                for (tid, img4x) in slices_4x {
-                    let p_hd = track_b.join(format!("{tid}_4x.png"));
-                    let final_4x = if subrects && p_hd.exists() {
-                        merge_subrects_onto_existing(&p_hd, &img4x, &spec.slices, &tid, 4)?
+                for (tid, imghd) in rep_hd.outputs {
+                    let trec = tex_by_id.get(tid.as_str()).copied();
+                    let p_hd = output_png_path(&track_b, &tid, trec, &hd_suffix, opts.preserve_tree)?;
+                    let final_hd = if subrects && p_hd.exists() {
+                        merge_subrects_onto_existing(&p_hd, &imghd, &spec.slices, &tid, scale)?
                     } else {
-                        img4x
+                        imghd
                     };
-                    final_4x.save(&p_hd)?;
-                    if !b_files.iter().any(|x| x == &p_hd.to_string_lossy()) {
-                        b_files.push(p_hd.to_string_lossy().into_owned());
+                    final_hd.save(&p_hd)?;
+                    let ps = p_hd.to_string_lossy().into_owned();
+                    if !b_files.iter().any(|x| x == &ps) {
+                        b_files.push(ps.clone());
                     }
+                    export_entries.push(serde_json::json!({
+                        "texture_id": tid,
+                        "source_path": trec.map(|t| t.source_path.as_str()),
+                        "orig_blake3": trec.map(|t| t.blake3.as_str()),
+                        "orig_w": trec.map(|t| t.width),
+                        "orig_h": trec.map(|t| t.height),
+                        "assembled_group": spec.group_id,
+                        "scale": scale,
+                        "out_hd": ps,
+                        "is_outpainted": is_wide_active,
+                        "roundtrip_max_diff": rep_hd.roundtrip_max_diff
+                    }));
                 }
             }
             exported += 1;
             continue;
         }
 
-        // Non-tiled layout: propagate to all CLUT variants and emit both 1x and 4x.
+        // Non-tiled layout: propagate to all CLUT variants and emit 1x + HD.
         let orig_rep = image::open(&lyt.arquivo_rep)?.to_rgba8();
         for var_path in &lyt.variantes {
             let var_img = if var_path == &lyt.arquivo_rep {
@@ -515,17 +729,7 @@ pub fn export_dual_track(
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| format!("{}_var", lyt.key));
 
-            // Trilha A: exact 1x native size + native console TIM/TM2 encoding if applicable.
-            // For 16:9 widescreen outpaints, crop the exact 4:3 central region before downscaling to 1x!
-            let src_for_1x = if lyt.is_169_outpaint && lyt.wide_w > lyt.width && var_img.width() > lyt.width * 4 {
-                let scale_w = var_img.width() as f32 / lyt.wide_w.max(1) as f32;
-                let crop_x = ((lyt.anchor_x as f32) * scale_w).round() as u32;
-                let crop_w = (((lyt.width as f32) * scale_w).round() as u32)
-                    .min(var_img.width().saturating_sub(crop_x));
-                imageops::crop_imm(&var_img, crop_x, 0, crop_w.max(1), var_img.height()).to_image()
-            } else {
-                var_img.clone()
-            };
+            let src_for_1x = crop_center_4_3(&var_img, lyt);
             let img_1x = if src_for_1x.width() != lyt.width || src_for_1x.height() != lyt.height {
                 let mut resized =
                     imageops::resize(&src_for_1x, lyt.width, lyt.height, imageops::FilterType::Lanczos3);
@@ -535,48 +739,140 @@ pub fn export_dual_track(
                 bleed_alpha_rgb(&mut resized, 4);
                 resized
             } else {
-                src_for_1x
+                src_for_1x.clone()
             };
-            let a_png = track_a.join(format!("{base_id}.png"));
+            let a_png = output_png_path(&track_a, &base_id, trec, "", opts.preserve_tree)?;
             img_1x.save(&a_png)?;
             a_files.push(a_png.to_string_lossy().into_owned());
             if let Some(tr) = trec {
                 write_console_native(&img_1x, tr, &track_a, &mut a_files)?;
             }
 
-            // Trilha B: 4x HD RGBA (preserving full 16:9 width for outpainted widescreen scenes!)
-            let target_4w = if lyt.is_169_outpaint && lyt.wide_w > lyt.width {
-                lyt.wide_w * 4
-            } else {
-                lyt.width * 4
-            };
-            let target_4h = lyt.height * 4;
-            let img_4x = if var_img.width() == target_4w && var_img.height() == target_4h {
-                var_img
+            // Trilha B: emulators & ISOs MUST receive exact 4:3 cropped HD; Recomp keeps full 16:9.
+            let keep_wide_b = is_wide_active && opts.target_runtime == TargetRuntime::Recomp;
+            let src_for_b = if is_wide_active && !keep_wide_b { &src_for_1x } else { &var_img };
+            let target_bw = if keep_wide_b { lyt.wide_w * scale } else { lyt.width * scale };
+            let target_bh = lyt.height * scale;
+            let img_hd = if src_for_b.width() == target_bw && src_for_b.height() == target_bh {
+                src_for_b.clone()
             } else {
                 let mut up =
-                    imageops::resize(&var_img, target_4w, target_4h, imageops::FilterType::Lanczos3);
+                    imageops::resize(src_for_b, target_bw, target_bh, imageops::FilterType::Lanczos3);
                 if lyt.has_alpha {
                     crate::upscale::enforce_atst_cutoff(&mut up, crate::upscale::DEFAULT_ATST_CUTOFF);
                 }
                 bleed_alpha_rgb(&mut up, 4);
                 up
             };
-            let b_png = track_b.join(format!("{base_id}_4x.png"));
-            img_4x.save(&b_png)?;
-            b_files.push(b_png.to_string_lossy().into_owned());
+            let b_png = output_png_path(&track_b, &base_id, trec, &hd_suffix, opts.preserve_tree)?;
+            img_hd.save(&b_png)?;
+            let bs = b_png.to_string_lossy().into_owned();
+            b_files.push(bs.clone());
+            export_entries.push(serde_json::json!({
+                "texture_id": base_id,
+                "source_path": trec.map(|t| t.source_path.as_str()),
+                "orig_blake3": trec.map(|t| t.blake3.as_str()),
+                "orig_w": lyt.width,
+                "orig_h": lyt.height,
+                "scale": scale,
+                "out_hd": bs,
+                "is_outpainted": keep_wide_b
+            }));
         }
         exported += 1;
     }
 
+    let (trilha_c_dir, recomp_manifest_path) = if !recomp_entries.is_empty() {
+        let rm = track_c.join("recomp_widescreen_manifest.json");
+        fs::write(&rm, serde_json::to_string_pretty(&recomp_entries)?)?;
+        (
+            Some(track_c.to_string_lossy().into_owned()),
+            Some(rm.to_string_lossy().into_owned()),
+        )
+    } else {
+        (None, None)
+    };
+    let em_path = lang_root.join("export_manifest.json");
+    fs::write(
+        &em_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "target_lang": target_lang.as_str(),
+            "target_runtime": opts.target_runtime.as_str(),
+            "reuse_policy": opts.reuse_policy.as_str(),
+            "entries": export_entries,
+            "reused_tile_conflicts": all_conflicts,
+            "roundtrip_warnings": roundtrip_warnings
+        }))?,
+    )?;
+
     Ok(DualTrackExportReport {
         trilha_a_dir: track_a.to_string_lossy().into_owned(),
         trilha_b_dir: track_b.to_string_lossy().into_owned(),
+        trilha_c_dir,
         layouts_exported: exported,
         track_a_files: a_files,
         track_b_files: b_files,
+        track_c_files: c_files,
         skipped_unapproved: skipped,
+        recomp_manifest_path,
+        export_manifest_path: Some(em_path.to_string_lossy().into_owned()),
+        reused_tile_conflicts: all_conflicts,
+        roundtrip_warnings,
     })
+}
+
+/// Standalone checked disassembly of one assembled upscaled image back into individual tiles/sheets.
+pub fn disassemble_single_layout(
+    assembled_img: &RgbaImage,
+    lyt: Option<&TextureLayout>,
+    spec: &TileAssemblySpec,
+    textures: &[TextureRecord],
+    scale: u32,
+    out_dir: &Path,
+    reuse_policy: TileReusePolicy,
+    preserve_tree: bool,
+) -> Result<serde_json::Value> {
+    fs::create_dir_all(out_dir)?;
+    let tex_by_id: BTreeMap<&str, &TextureRecord> =
+        textures.iter().map(|t| (t.id.as_str(), t)).collect();
+    let cropped;
+    let src = if let Some(l) = lyt {
+        cropped = crop_center_4_3(assembled_img, l);
+        &cropped
+    } else {
+        assembled_img
+    };
+    let sc = if scale > 0 {
+        scale.clamp(1, 8)
+    } else {
+        (src.height() as f32 / spec.height.max(1) as f32).round().clamp(1.0, 8.0) as u32
+    };
+    let rep = reslice_tiles_checked(src, spec, sc, reuse_policy)?;
+    let suffix = if sc == 1 { String::new() } else { format!("_{sc}x") };
+    let mut files = Vec::with_capacity(rep.outputs.len());
+    for (tid, img) in rep.outputs {
+        let trec = tex_by_id.get(tid.as_str()).copied();
+        let p = output_png_path(out_dir, &tid, trec, &suffix, preserve_tree)?;
+        img.save(&p)?;
+        files.push(serde_json::json!({
+            "texture_id": tid,
+            "source_path": trec.map(|t| t.source_path.as_str()),
+            "width": img.width(),
+            "height": img.height(),
+            "path": p.to_string_lossy()
+        }));
+    }
+    Ok(serde_json::json!({
+        "group_id": spec.group_id,
+        "scale": sc,
+        "tiles_written": files.len(),
+        "unique_slices_checked": rep.unique_slices_checked,
+        "roundtrip_max_diff": rep.roundtrip_max_diff,
+        "roundtrip_mismatched_px": rep.roundtrip_mismatched_px,
+        "reused_tile_conflicts": rep.reused_conflicts,
+        "out_dir": out_dir.to_string_lossy(),
+        "files": files
+    }))
 }
 
 fn merge_subrects_onto_existing(

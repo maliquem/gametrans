@@ -122,7 +122,7 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     assert_eq!(init_r["result"]["serverInfo"]["name"], "gametrans");
 
     let list_r = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 32);
+    assert!(list_r["result"]["tools"].as_array().unwrap().len() >= 34);
 
     let call_tool = |rpc_fn: &mut dyn FnMut(Value) -> Value, id: u64, name: &str, args: Value| -> Value {
         let r = rpc_fn(json!({
@@ -667,22 +667,38 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     assert_eq!(cls["total_layouts"], 6);
     assert!(std::path::Path::new(cls["folders"]["05_sprites_separados"].as_str().unwrap()).exists());
 
-    // 1. Pilot sample (Step 1): only 1 per type (1x T3 + 1x T1-Wide)
+    // 0. Default target_runtime is `emulator` -> 4:3 scene stays T1 (no 16:9 outpainting!).
+    let emu_plan = call_tool(
+        &mut rpc,
+        19,
+        "tex_upscale_plan",
+        json!({ "project_dir": pdir, "target_lang": "en" }),
+    );
+    assert_eq!(emu_plan["target_runtime"], "emulator");
+    assert!(
+        emu_plan["classifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["type_code"] != "T1-Wide")
+    );
+
+    // 1. Pilot sample (Step 1) with target_runtime=recomp: 1 per type (1x T3 + 1x T1-Wide)
     let pilot = call_tool(
         &mut rpc,
         2,
         "tex_upscale_plan",
-        json!({ "project_dir": pdir, "target_lang": "en", "pilot_only": true }),
+        json!({ "project_dir": pdir, "target_lang": "en", "pilot_only": true, "target_runtime": "recomp" }),
     );
     assert_eq!(pilot["nb3_atlas_jobs_total"], 2);
     assert_eq!(pilot["skipped_3d_layouts"], 1);
 
-    // 2. Full plan: 7 textures -> 2 NB3 atlas calls (-71.4% calls!) + wave_01.py script
+    // 2. Full plan (recomp): 7 textures -> 2 NB3 atlas calls (-71.4% calls!) + wave_01.py script
     let plan = call_tool(
         &mut rpc,
         3,
         "tex_upscale_plan",
-        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4, "wave_size": 10 }),
+        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4, "wave_size": 10, "target_runtime": "recomp" }),
     );
     assert_eq!(plan["nb3_atlas_jobs_total"], 2);
     assert_eq!(plan["nb3_calls_needed"], 2);
@@ -699,14 +715,26 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     );
     assert_eq!(wave["dispatched_count"], 2);
 
-    // 4. Simulate NB3 returning raw images (using generated atlas inputs) -> ingest via `tex_upscale_ingest`!
+    // 4. Simulate NB3 returning raw images (for 16:9, replace solid mask strips with clean blue) -> ingest!
+    let clean_wide_out = tmp.path().join("clean_wide_raw.png");
     let jobs = wave["jobs"].as_array().unwrap();
     let results: Vec<Value> = jobs
         .iter()
         .map(|j| {
+            let aid = j["atlas_id"].as_str().unwrap();
+            let inp = j["input_png"].as_str().unwrap();
+            let outp = if aid.contains("t1_wide") {
+                let (w, h) = image::image_dimensions(inp).unwrap();
+                RgbaImage::from_pixel(w, h, Rgba([50, 90, 150, 255]))
+                    .save(&clean_wide_out)
+                    .unwrap();
+                clean_wide_out.to_string_lossy().into_owned()
+            } else {
+                inp.to_string()
+            };
             json!({
-                "atlas_id": j["atlas_id"],
-                "output_path": j["input_png"]
+                "atlas_id": aid,
+                "output_path": outp
             })
         })
         .collect();
@@ -718,15 +746,25 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     );
     assert_eq!(ing["atlases_ingested"], 2);
     assert_eq!(ing["layouts_updated"], 5); // 4 icons + 1 16:9 scene!
-    assert_eq!(ing["qa_alert"], 0);
+    assert_eq!(ing["qa_alert"], 0, "unexpected qa_alert: {ing}");
     assert!(std::path::Path::new(ing["qa_reports"]["en"].as_str().unwrap()).exists());
+
+    // 4b. Zero-quota `force_reingest` with `color_lock=strict` reprocesses cached atlases without NB3 calls!
+    let reing = call_tool(
+        &mut rpc,
+        51,
+        "tex_upscale_ingest",
+        json!({ "project_dir": pdir, "force_reingest": true, "color_lock": "strict" }),
+    );
+    assert_eq!(reing["atlases_ingested"], 2);
+    assert_eq!(reing["qa_alert"], 0);
 
     // 5. Re-running `tex_upscale_plan` with unchanged inputs MUST hit immutable BLAKE3 cache -> 0 NB3 calls!
     let cached_plan = call_tool(
         &mut rpc,
         6,
         "tex_upscale_plan",
-        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4 }),
+        json!({ "project_dir": pdir, "target_lang": "en", "scale": 4, "target_runtime": "recomp" }),
     );
     assert_eq!(cached_plan["nb3_cached_hits"], 2);
     assert_eq!(cached_plan["nb3_calls_needed"], 0);
@@ -744,6 +782,8 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     assert!(html_src.contains("UV IoU"));
     assert!(html_src.contains("Mapa UV Diff"));
     assert!(html_src.contains("T1-Wide"));
+    assert!(html_src.contains("toggleBlink"));
+    assert!(html_src.contains("Modo: 1 por vez"));
 
     drop(stdin);
     let _ = child.wait();

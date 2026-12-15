@@ -652,6 +652,19 @@ pub async fn invoke_image_edit(
     reference_png: &[u8],
     edit_prompt: &str,
 ) -> Result<ImageEditResponse> {
+    invoke_image_edit_with_opts(client, target, reference_png, &[], edit_prompt, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_image_edit_with_opts(
+    client: &Client,
+    target: &RoleTarget,
+    reference_png: &[u8],
+    extra_references: &[&[u8]],
+    edit_prompt: &str,
+    aspect_ratio: Option<&str>,
+    image_size: Option<&str>,
+) -> Result<ImageEditResponse> {
     let RoleTarget::Api {
         provider,
         model,
@@ -684,17 +697,34 @@ pub async fn invoke_image_edit(
                 .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
                 .trim_end_matches('/');
             let url = format!("{root}/models/{model}:generateContent");
+            let mut req_parts = vec![
+                json!({ "text": edit_prompt }),
+                json!({ "inlineData": { "mimeType": "image/png", "data": img_b64 } }),
+            ];
+            for extra in extra_references {
+                req_parts.push(json!({
+                    "inlineData": { "mimeType": "image/png", "data": B64.encode(extra) }
+                }));
+            }
+            let mut gen_cfg = json!({
+                "responseModalities": ["IMAGE", "TEXT"]
+            });
+            let mut img_cfg = serde_json::Map::new();
+            if let Some(ar) = aspect_ratio.filter(|s| !s.trim().is_empty()) {
+                img_cfg.insert("aspectRatio".into(), json!(ar.trim()));
+            }
+            if let Some(sz) = image_size.filter(|s| !s.trim().is_empty()) {
+                img_cfg.insert("imageSize".into(), json!(sz.trim()));
+            }
+            if !img_cfg.is_empty() {
+                gen_cfg["imageConfig"] = Value::Object(img_cfg);
+            }
             let body = json!({
                 "contents": [{
                     "role": "user",
-                    "parts": [
-                        { "text": edit_prompt },
-                        { "inlineData": { "mimeType": "image/png", "data": img_b64 } }
-                    ]
+                    "parts": req_parts
                 }],
-                "generationConfig": {
-                    "responseModalities": ["IMAGE", "TEXT"]
-                }
+                "generationConfig": gen_cfg
             });
 
             let resp = client

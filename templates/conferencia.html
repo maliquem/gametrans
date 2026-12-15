@@ -4,55 +4,74 @@
 <meta charset="utf-8">
 <title>{{TITULO_PAGINA}}</title>
 <style>
-  :root { --bg: #0e1015; --card: #161a23; --border: #2a3142; --fg: #e8ecf4; --muted: #98a4bc; --accent: #d8ad58; --ok: #2e8b57; --warn: #d48806; --bad: #c0392b; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font-family: "Segoe UI", system-ui, sans-serif; }
-  .topbar { position: sticky; top: 0; z-index: 20; background: rgba(14,16,21,0.96); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-  .topbar h1 { margin: 0; font-size: 17px; color: var(--accent); }
-  .stats { display: flex; gap: 10px; font-size: 13px; flex-wrap: wrap; align-items: center; }
-  .pill { padding: 4px 10px; border-radius: 999px; background: #1e2433; border: 1px solid var(--border); }
-  .pill.ok { border-color: var(--ok); color: #7ce0a7; }
-  .pill.bad { border-color: var(--bad); color: #f59b92; }
-  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
-  .btn { cursor: pointer; border: 1px solid var(--border); background: #202736; color: var(--fg); padding: 7px 13px; border-radius: 6px; font-size: 13px; font-weight: 600; }
-  .btn:hover { filter: brightness(1.15); }
-  .btn.active { border-color: var(--accent); color: var(--accent); }
-  .btn.export { background: var(--accent); color: #111; border-color: var(--accent); }
-  .btn.approve.selected { background: var(--ok); border-color: var(--ok); color: #fff; }
-  .btn.reject.selected { background: var(--bad); border-color: var(--bad); color: #fff; }
-  main { max-width: 1460px; margin: 20px auto 60px; padding: 0 20px; display: flex; flex-direction: column; gap: 20px; }
-  .card { background: var(--card); border: 2px solid var(--border); border-radius: 10px; padding: 16px; transition: border-color 0.15s; }
-  .card[data-status="aprovado"] { border-color: var(--ok); }
-  .card[data-status="recusado"] { border-color: var(--bad); }
-  .card.hidden { display: none; }
-  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
-  .card-head h2 { margin: 0 0 4px; font-size: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-  .sub { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
-  .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #232b3d; color: #c7d2e8; border: 1px solid var(--border); }
-  .badge.font { color: var(--accent); border-color: #5b4a26; background: #241e12; }
-  .badge.alpha { color: #7ce0d8; border-color: #255b57; background: #102424; }
-  .badge.type { color: #b8c7ff; border-color: #39487a; background: #151c33; }
-  .badge.qa-ok { color: #7ce0a7; border-color: var(--ok); background: #10261b; }
-  .badge.qa-inspect { color: #f6cf78; border-color: var(--warn); background: #29200e; }
-  .badge.qa-alert { color: #f59b92; border-color: var(--bad); background: #2c1212; }
-  .actions { display: flex; gap: 8px; }
-  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
-  figcaption { font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
-  figcaption a { color: var(--accent); text-decoration: none; }
+  :root { --bg:#0e1015; --card:#161a23; --border:#2a3142; --fg:#e8ecf4; --muted:#98a4bc; --accent:#d8ad58; --ok:#2e8b57; --warn:#d48806; --bad:#c0392b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:"Segoe UI", system-ui, sans-serif; }
+  .topbar { position:sticky; top:0; z-index:20; background:rgba(14,16,21,0.96); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:10px 18px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+  .topbar h1 { margin:0; font-size:16px; color:var(--accent); }
+  .stats { display:flex; gap:8px; font-size:12.5px; flex-wrap:wrap; align-items:center; }
+  .pill { padding:4px 10px; border-radius:999px; background:#1e2433; border:1px solid var(--border); }
+  .pill.ok { border-color:var(--ok); color:#7ce0a7; }
+  .pill.bad { border-color:var(--bad); color:#f59b92; }
+  .controls { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .btn { cursor:pointer; border:1px solid var(--border); background:#202736; color:var(--fg); padding:6px 12px; border-radius:6px; font-size:12.5px; font-weight:600; }
+  .btn:hover { filter:brightness(1.15); }
+  .btn:disabled { opacity:.4; cursor:not-allowed; filter:none; }
+  .btn.active { border-color:var(--accent); color:var(--accent); }
+  .btn.export { background:var(--accent); color:#111; border-color:var(--accent); }
+  .btn.approve.selected { background:var(--ok); border-color:var(--ok); color:#fff; }
+  .btn.reject.selected { background:var(--bad); border-color:var(--bad); color:#fff; }
+  .btn.blink-btn.selected { background:var(--warn); border-color:var(--warn); color:#111; }
+  main { max-width:1480px; margin:14px auto 48px; padding:0 18px; display:flex; flex-direction:column; gap:14px; }
+  .done-banner { display:none; background:#10291d; border:1.5px solid var(--ok); border-radius:10px; padding:12px 16px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .done-banner.show { display:flex; }
+  .done-banner strong { color:#7ce0a7; }
+  .nav-bar { display:flex; flex-direction:column; gap:8px; background:#121620; border:1px solid var(--border); border-radius:10px; padding:10px 14px; }
+  .nav-row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+  .nav-pos { font-size:13.5px; font-weight:700; color:var(--accent); }
+  .kbd-hints { font-size:12px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  kbd { display:inline-block; padding:2px 6px; font-size:11px; font-family:Consolas, monospace; background:#1e2536; border:1px solid #3c4760; border-bottom-width:2px; border-radius:4px; color:#eef2fa; }
+  .dots { display:flex; gap:5px; flex-wrap:wrap; max-height:88px; overflow:auto; padding:3px; }
+  .dot { min-width:28px; height:24px; padding:0 5px; border-radius:5px; border:1px solid var(--border); background:#1b2130; color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
+  .dot[data-status="aprovado"] { background:#163826; border-color:var(--ok); color:#7ce0a7; }
+  .dot[data-status="recusado"] { background:#3b1818; border-color:var(--bad); color:#f59b92; }
+  .dot.current { outline:2px solid var(--accent); outline-offset:1px; color:#fff; }
+  .empty-state { display:none; text-align:center; padding:36px 20px; background:var(--card); border:1px dashed var(--border); border-radius:10px; color:var(--muted); }
+  .empty-state.show { display:block; }
+  .card { background:var(--card); border:2px solid var(--border); border-radius:10px; padding:14px 16px; transition:border-color 0.15s; }
+  .card[data-status="aprovado"] { border-color:var(--ok); }
+  .card[data-status="recusado"] { border-color:var(--bad); }
+  .card.hidden { display:none; }
+  .card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .card-head h2 { margin:0 0 3px; font-size:15.5px; display:flex; align-items:center; flex-wrap:wrap; gap:7px; word-break:break-word; }
+  .sub { margin:0; font-size:12.5px; color:var(--muted); line-height:1.4; word-break:break-word; }
+  .badge { font-size:11px; font-weight:600; padding:2px 8px; border-radius:999px; background:#232b3d; color:#c7d2e8; border:1px solid var(--border); }
+  .badge.font { color:var(--accent); border-color:#5b4a26; background:#241e12; }
+  .badge.alpha { color:#7ce0d8; border-color:#255b57; background:#102424; }
+  .badge.type { color:#b8c7ff; border-color:#39487a; background:#151c33; }
+  .badge.series { color:#e0b8ff; border-color:#5b397a; background:#221533; }
+  .badge.qa-ok { color:#7ce0a7; border-color:var(--ok); background:#10261b; }
+  .badge.qa-inspect { color:#f6cf78; border-color:var(--warn); background:#29200e; }
+  .badge.qa-alert { color:#f59b92; border-color:var(--bad); background:#2c1212; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  figure { margin:0; display:flex; flex-direction:column; gap:5px; }
+  figcaption { font-size:12.5px; color:var(--muted); display:flex; justify-content:space-between; gap:8px; }
+  figcaption a { color:var(--accent); text-decoration:none; }
+  .hd-cap.blinking { color:#f6cf78; font-weight:700; }
   .frame {
-    background-color: #161b28;
+    background-color:#161b28;
     background-image:
       linear-gradient(45deg, #242c40 25%, transparent 25%),
       linear-gradient(-45deg, #242c40 25%, transparent 25%),
       linear-gradient(45deg, transparent 75%, #242c40 75%),
       linear-gradient(-45deg, transparent 75%, #242c40 75%);
-    background-size: 24px 24px; background-position: 0 0, 0 12px, 12px -12px, -12px 0;
-    border: 1px solid var(--border); border-radius: 6px; padding: 8px;
-    display: flex; align-items: center; justify-content: center; min-height: 240px; cursor: zoom-in;
+    background-size:24px 24px; background-position:0 0, 0 12px, 12px -12px, -12px 0;
+    border:1px solid var(--border); border-radius:6px; padding:8px;
+    display:flex; align-items:center; justify-content:center; min-height:260px; cursor:zoom-in;
   }
   body.bg-magenta .frame {
-    background-color: #348282;
+    background-color:#348282;
     background-image:
       linear-gradient(45deg, #9a2f9a 25%, transparent 25%),
       linear-gradient(-45deg, #9a2f9a 25%, transparent 25%),
@@ -60,52 +79,84 @@
       linear-gradient(-45deg, transparent 75%, #9a2f9a 75%);
   }
   body.bg-light .frame {
-    background-color: #eaeaea;
+    background-color:#eaeaea;
     background-image:
       linear-gradient(45deg, #cccccc 25%, transparent 25%),
       linear-gradient(-45deg, #cccccc 25%, transparent 25%),
       linear-gradient(45deg, transparent 75%, #cccccc 75%),
       linear-gradient(-45deg, transparent 75%, #cccccc 75%);
   }
-  .frame img { max-width: 100%; max-height: 520px; width: auto; height: auto; object-fit: contain; display: block; }
-  .pixelated { image-rendering: pixelated; }
-  .extra-details { margin-top: 12px; font-size: 12.5px; color: var(--muted); background: #11141c; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
-  .extra-details summary { cursor: pointer; color: #c8d3e8; font-weight: 600; }
-  .extra-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .extra-grid .frame { min-height: 150px; }
-  .extra-grid .frame img { max-height: 280px; }
-  .reason-wrap { margin-top: 12px; display: flex; flex-direction: column; gap: 4px; }
-  .reason-wrap label { font-size: 12px; color: var(--muted); }
-  textarea { width: 100%; background: #0f1219; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: inherit; font-size: 13px; resize: vertical; }
-  #modal { display: none; position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.88); align-items: center; justify-content: center; flex-direction: column; padding: 24px; }
-  #modal.open { display: flex; }
-  #modal-cap { color: #fff; font-size: 14px; margin-bottom: 10px; font-weight: 600; }
-  #modal-box { max-width: 92vw; max-height: 84vh; overflow: auto; border: 1px solid #444; border-radius: 8px; padding: 8px; background: #161b28; }
-  #modal img { display: block; max-width: 88vw; max-height: 80vh; object-fit: contain; }
-  @media (max-width: 920px) { .pair { grid-template-columns: 1fr; } }
+  .frame img { max-width:100%; max-height:54vh; width:100%; height:auto; object-fit:contain; display:block; }
+  .pixelated { image-rendering:pixelated; }
+  .extra-details { margin-top:10px; font-size:12.5px; color:var(--muted); background:#11141c; border:1px solid var(--border); border-radius:8px; padding:7px 12px; }
+  .extra-details summary { cursor:pointer; color:#c8d3e8; font-weight:600; }
+  .extra-grid { margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
+  .extra-grid .frame { min-height:150px; }
+  .extra-grid .frame img { max-height:280px; }
+  .reason-wrap { margin-top:10px; display:flex; flex-direction:column; gap:5px; }
+  .reason-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .reason-wrap label { font-size:12px; color:var(--muted); }
+  .reason-err { font-size:12px; color:#ff8a80; font-weight:600; display:none; }
+  .reason-err.show { display:inline; }
+  textarea { width:100%; background:#0f1219; color:var(--fg); border:1.5px solid var(--border); border-radius:6px; padding:8px 10px; font-family:inherit; font-size:13px; resize:vertical; }
+  textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 2px rgba(216,173,88,0.2); }
+  .card[data-status="recusado"] textarea { border-color:var(--bad); }
+  body.mode-list .nav-bar { display:none; }
+  #modal { display:none; position:fixed; inset:0; z-index:200; background:rgba(0,0,0,.88); align-items:center; justify-content:center; flex-direction:column; padding:24px; }
+  #modal.open { display:flex; }
+  #modal-cap { color:#fff; font-size:14px; margin-bottom:10px; font-weight:600; }
+  #modal-box { max-width:92vw; max-height:84vh; overflow:auto; border:1px solid #444; border-radius:8px; padding:8px; background:#161b28; }
+  #modal img { display:block; max-width:88vw; max-height:80vh; object-fit:contain; }
+  @media (max-width:920px) { .pair { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
   <header class="topbar">
-    <div>
-      <h1>{{TITULO_CABECALHO}}</h1>
-    </div>
+    <div><h1>{{TITULO_CABECALHO}}</h1></div>
     <div class="stats">
       <span class="pill ok" id="st-ok">Aprovadas: 0</span>
       <span class="pill bad" id="st-bad">Recusadas: 0</span>
       <span class="pill" id="st-pend">Pendentes: {{TOTAL_LAYOUTS}}</span>
     </div>
     <div class="controls">
-      <button type="button" class="btn active" onclick="setFilter('all', this)">Todas</button>
-      <button type="button" class="btn" onclick="setFilter('pending', this)">Pendentes</button>
-      <button type="button" class="btn" onclick="setFilter('aprovado', this)">Aprovadas</button>
-      <button type="button" class="btn" onclick="setFilter('recusado', this)">Recusadas</button>
+      <button type="button" class="btn active" id="mode-btn" onclick="toggleViewMode()">Modo: 1 por vez</button>
+      <button type="button" class="btn filter-btn active" onclick="setFilter('all', this)">Todas</button>
+      <button type="button" class="btn filter-btn" onclick="setFilter('pending', this)">Pendentes</button>
+      <button type="button" class="btn filter-btn" onclick="setFilter('aprovado', this)">Aprovadas</button>
+      <button type="button" class="btn filter-btn" onclick="setFilter('recusado', this)">Recusadas</button>
       <button type="button" class="btn" onclick="cycleBg()">Fundo: <span id="bg-lbl">Xadrez Escuro</span></button>
       <button type="button" class="btn" onclick="approveAllPending()">Aprovar pendentes</button>
-      <button type="button" class="btn export" onclick="exportTSV()">Exportar TSV</button>
+      <button type="button" class="btn export" onclick="exportTSV(false)">Exportar TSV</button>
     </div>
   </header>
   <main>
+    <div id="done-banner" class="done-banner">
+      <div><strong>Revisão concluída!</strong> Todas as texturas foram avaliadas e o arquivo <code id="done-file"></code> foi gerado automaticamente.</div>
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="btn" onclick="setViewMode('list')">Ver resumo completo</button>
+        <button type="button" class="btn export" onclick="exportTSV(false)">Baixar TSV novamente</button>
+      </div>
+    </div>
+
+    <div class="nav-bar" id="nav-bar">
+      <div class="nav-row">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <button type="button" class="btn" id="btn-prev" onclick="stepCard(-1)">← Anterior</button>
+          <span class="nav-pos" id="nav-pos">1 / {{TOTAL_LAYOUTS}}</span>
+          <button type="button" class="btn" id="btn-next" onclick="stepCard(1)">Próxima →</button>
+        </div>
+        <div class="kbd-hints">
+          <span><kbd>Espaço</kbd> Aprovar</span>
+          <span><kbd>R</kbd> Recusar</span>
+          <span><kbd>Enter</kbd> Confirmar motivo</span>
+          <span><kbd>B</kbd> Blink Orig↔HD</span>
+          <span><kbd>←</kbd> <kbd>→</kbd> Navegar</span>
+        </div>
+      </div>
+      <div class="dots" id="nav-dots"></div>
+    </div>
+
+    <div id="empty-state" class="empty-state">Nenhuma textura neste filtro.</div>
     {{CARDS_HTML}}
   </main>
 
@@ -120,23 +171,125 @@ const STORAGE_KEY = "{{STORAGE_KEY}}";
 const EXPORT_FILENAME = "{{EXPORT_FILENAME}}";
 let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
 let currentFilter = "all";
+let viewMode = "single";
+let currentId = null;
+let autoExported = false;
+const allCards = Array.from(document.querySelectorAll(".card"));
+
+document.getElementById("done-file").textContent = EXPORT_FILENAME;
+
+allCards.forEach(c => {
+  const id = c.dataset.id;
+  const wrap = c.querySelector(".reason-wrap");
+  const ta = c.querySelector("textarea");
+  if (!wrap || !ta) return;
+  let err = wrap.querySelector(".reason-err");
+  if (!err) {
+    const lbl = wrap.querySelector("label");
+    const head = document.createElement("div");
+    head.className = "reason-head";
+    if (lbl) head.appendChild(lbl);
+    err = document.createElement("span");
+    err.className = "reason-err";
+    err.textContent = "Escreva o motivo antes de avançar (Enter).";
+    head.appendChild(err);
+    wrap.insertBefore(head, ta);
+  }
+  ta.placeholder = "Digite o motivo e pressione Enter para avançar (Shift+Enter quebra linha)...";
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      confirmReasonAndAdvance(id);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      ta.blur();
+    }
+  });
+});
 
 function persist() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function getEntry(id) { return state[id] || { status: "pending", reason: "" }; }
+function isCardComplete(id) {
+  const e = getEntry(id);
+  return e.status === "aprovado" || (e.status === "recusado" && (e.reason || "").trim().length > 0);
+}
+function isAllComplete() { return allCards.length > 0 && allCards.every(c => isCardComplete(c.dataset.id)); }
+function getFilteredCards() {
+  return allCards.filter(c => currentFilter === "all" || getEntry(c.dataset.id).status === currentFilter);
+}
+function ensureCurrentCard(filtered) {
+  if (!filtered.length) { currentId = null; return null; }
+  if (currentId && filtered.some(c => c.dataset.id === currentId)) return currentId;
+  const firstPend = filtered.find(c => getEntry(c.dataset.id).status === "pending");
+  currentId = (firstPend || filtered[0]).dataset.id;
+  return currentId;
+}
+function findNextTargetId(fromId) {
+  const filtered = getFilteredCards();
+  if (!filtered.length) return null;
+  const idx = filtered.findIndex(c => c.dataset.id === fromId);
+  for (let i = idx + 1; i < filtered.length; i++) if (!isCardComplete(filtered[i].dataset.id)) return filtered[i].dataset.id;
+  for (let i = 0; i < idx; i++) if (!isCardComplete(filtered[i].dataset.id)) return filtered[i].dataset.id;
+  if (idx >= 0 && idx + 1 < filtered.length) return filtered[idx + 1].dataset.id;
+  return filtered[Math.max(0, idx)].dataset.id;
+}
+
+function toggleBlink(id) {
+  const card = allCards.find(c => c.dataset.id === String(id));
+  if (!card) return;
+  const img = card.querySelector(".hd-img");
+  const cap = card.querySelector(".hd-cap");
+  const btn = card.querySelector(".blink-btn");
+  if (!img || !img.dataset.orig) return;
+  const showingOrig = card.dataset.blink === "1";
+  if (showingOrig) {
+    img.src = img.dataset.trans;
+    img.classList.remove("pixelated");
+    card.dataset.blink = "0";
+    if (cap) { cap.textContent = cap.dataset.base; cap.classList.remove("blinking"); }
+    if (btn) btn.classList.remove("selected");
+  } else {
+    img.src = img.dataset.orig;
+    img.classList.add("pixelated");
+    card.dataset.blink = "1";
+    if (cap) { cap.textContent = "BLINK: Original 1× (pressione B para voltar)"; cap.classList.add("blinking"); }
+    if (btn) btn.classList.add("selected");
+  }
+  if (document.activeElement && document.activeElement.tagName === "BUTTON") document.activeElement.blur();
+}
 
 function applyCard(card) {
   const id = card.dataset.id;
-  const entry = state[id] || { status: "pending", reason: "" };
+  const entry = getEntry(id);
   card.dataset.status = entry.status;
   card.querySelector(".approve").classList.toggle("selected", entry.status === "aprovado");
   card.querySelector(".reject").classList.toggle("selected", entry.status === "recusado");
   const ta = card.querySelector("textarea");
-  if (ta.value !== (entry.reason || "")) ta.value = entry.reason || "";
-  card.classList.toggle("hidden", !(currentFilter === "all" || entry.status === currentFilter));
+  if (ta && ta.value !== (entry.reason || "")) ta.value = entry.reason || "";
+  const err = card.querySelector(".reason-err");
+  if (err && (entry.status !== "recusado" || (entry.reason || "").trim().length > 0)) err.classList.remove("show");
+}
+
+function renderDots(filtered) {
+  const box = document.getElementById("nav-dots");
+  box.innerHTML = "";
+  filtered.forEach(c => {
+    const id = c.dataset.id;
+    const st = getEntry(id).status;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "dot" + (id === currentId ? " current" : "");
+    b.dataset.status = st;
+    b.textContent = "#" + String(id).padStart(2, "0");
+    b.title = "#" + id + " (" + st + ")";
+    b.onclick = () => { currentId = id; refresh(); b.blur(); };
+    box.appendChild(b);
+  });
 }
 
 function refresh() {
   let ok = 0, bad = 0, pend = 0;
-  document.querySelectorAll(".card").forEach(c => {
+  allCards.forEach(c => {
     applyCard(c);
     const st = c.dataset.status;
     if (st === "aprovado") ok++; else if (st === "recusado") bad++; else pend++;
@@ -144,78 +297,169 @@ function refresh() {
   document.getElementById("st-ok").textContent = "Aprovadas: " + ok;
   document.getElementById("st-bad").textContent = "Recusadas: " + bad;
   document.getElementById("st-pend").textContent = "Pendentes: " + pend;
+
+  const filtered = getFilteredCards();
+  const emptyEl = document.getElementById("empty-state");
+  document.body.classList.toggle("mode-list", viewMode === "list");
+  document.getElementById("mode-btn").textContent = viewMode === "single" ? "Modo: 1 por vez" : "Modo: Lista";
+
+  if (viewMode === "single") {
+    ensureCurrentCard(filtered);
+    allCards.forEach(c => c.classList.toggle("hidden", c.dataset.id !== currentId));
+    emptyEl.classList.toggle("show", filtered.length === 0);
+    const pos = filtered.findIndex(c => c.dataset.id === currentId);
+    document.getElementById("nav-pos").textContent = filtered.length
+      ? ("Imagem " + (pos + 1) + " de " + filtered.length + " (#" + String(currentId).padStart(2, "0") + ")")
+      : "0 / 0";
+    document.getElementById("btn-prev").disabled = pos <= 0;
+    document.getElementById("btn-next").disabled = pos < 0 || pos >= filtered.length - 1;
+    renderDots(filtered);
+    if (pos >= 0 && pos + 1 < filtered.length) {
+      filtered[pos + 1].querySelectorAll("img").forEach(im => { const p = new Image(); p.src = im.getAttribute("src"); });
+    }
+  } else {
+    allCards.forEach(c => c.classList.toggle("hidden", !filtered.includes(c)));
+    emptyEl.classList.toggle("show", filtered.length === 0);
+  }
+
+  const allDone = isAllComplete();
+  document.getElementById("done-banner").classList.toggle("show", allDone);
+  if (!allDone) autoExported = false;
 }
 
-function setStatus(id, st) {
+function maybeAutoExport(wasAllDone) {
+  if (!wasAllDone && isAllComplete() && !autoExported) { autoExported = true; exportTSV(true); }
+}
+function approveCard(id, advance) {
+  const wasAllDone = isAllComplete();
   state[id] = state[id] || { status: "pending", reason: "" };
-  state[id].status = (state[id].status === st) ? "pending" : st;
-  persist(); refresh();
-  if (state[id].status === "recusado") document.getElementById("reason-" + id).focus();
+  state[id].status = "aprovado";
+  persist();
+  if (advance && viewMode === "single") currentId = findNextTargetId(id);
+  refresh();
+  if (document.activeElement && document.activeElement.tagName === "BUTTON") document.activeElement.blur();
+  maybeAutoExport(wasAllDone);
 }
-
+function rejectCard(id) {
+  state[id] = state[id] || { status: "pending", reason: "" };
+  state[id].status = "recusado";
+  persist(); refresh();
+  const ta = document.getElementById("reason-" + id);
+  if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+}
+function confirmReasonAndAdvance(id) {
+  const ta = document.getElementById("reason-" + id);
+  const val = ta ? ta.value : "";
+  const wasAllDone = isAllComplete();
+  state[id] = state[id] || { status: "recusado", reason: "" };
+  state[id].reason = val;
+  if (state[id].status !== "aprovado") state[id].status = "recusado";
+  persist();
+  if (state[id].status === "recusado" && !val.trim()) {
+    const card = allCards.find(c => c.dataset.id === id);
+    const err = card && card.querySelector(".reason-err");
+    if (err) err.classList.add("show");
+    if (ta) ta.focus();
+    return;
+  }
+  if (ta) ta.blur();
+  if (viewMode === "single") currentId = findNextTargetId(id);
+  refresh();
+  maybeAutoExport(wasAllDone);
+}
+function setStatus(id, st) { st === "aprovado" ? approveCard(id, true) : rejectCard(id); }
 function saveReason(id, val) {
   state[id] = state[id] || { status: "pending", reason: "" };
   state[id].reason = val;
   persist();
+  const card = allCards.find(c => c.dataset.id === id);
+  const err = card && card.querySelector(".reason-err");
+  if (err && val.trim()) err.classList.remove("show");
 }
-
+function stepCard(delta) {
+  const filtered = getFilteredCards();
+  if (!filtered.length) return;
+  const idx = filtered.findIndex(c => c.dataset.id === currentId);
+  const nextIdx = Math.max(0, Math.min(filtered.length - 1, (idx < 0 ? 0 : idx) + delta));
+  currentId = filtered[nextIdx].dataset.id;
+  refresh();
+  if (document.activeElement && document.activeElement.tagName === "BUTTON") document.activeElement.blur();
+}
+function setViewMode(m) { viewMode = m; refresh(); }
+function toggleViewMode() { setViewMode(viewMode === "single" ? "list" : "single"); if (document.activeElement) document.activeElement.blur(); }
 function setFilter(f, btn) {
   currentFilter = f;
-  document.querySelectorAll(".controls .btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("active"));
   if (btn) btn.classList.add("active");
-  refresh();
+  currentId = null; refresh();
+  if (btn) btn.blur();
 }
-
 function approveAllPending() {
-  document.querySelectorAll(".card").forEach(c => {
+  const wasAllDone = isAllComplete();
+  allCards.forEach(c => {
     const id = c.dataset.id;
-    if (!state[id] || state[id].status === "pending") {
-      state[id] = { status: "aprovado", reason: (state[id] && state[id].reason) || "" };
-    }
+    if (!state[id] || state[id].status === "pending") state[id] = { status: "aprovado", reason: (state[id] && state[id].reason) || "" };
   });
-  persist(); refresh();
+  persist(); refresh(); maybeAutoExport(wasAllDone);
 }
-
 const bgs = [["", "Xadrez Escuro"], ["bg-magenta", "Magenta/Ciano"], ["bg-light", "Xadrez Claro"]];
 let bgIdx = 0;
 function cycleBg() {
   bgIdx = (bgIdx + 1) % bgs.length;
-  document.body.className = bgs[bgIdx][0];
+  document.body.classList.remove("bg-magenta", "bg-light");
+  if (bgs[bgIdx][0]) document.body.classList.add(bgs[bgIdx][0]);
   document.getElementById("bg-lbl").textContent = bgs[bgIdx][1];
+  if (document.activeElement) document.activeElement.blur();
 }
-
 function openZoom(src, cap, pix) {
   const m = document.getElementById("modal");
   const img = document.getElementById("modal-img");
-  img.src = src;
-  img.className = pix ? "pixelated" : "";
+  img.src = src; img.className = pix ? "pixelated" : "";
   document.getElementById("modal-cap").textContent = cap + " (clique fora ou ESC para fechar)";
   m.classList.add("open");
 }
 function closeZoom() { document.getElementById("modal").classList.remove("open"); }
-document.addEventListener("keydown", e => { if (e.key === "Escape") closeZoom(); });
 
-function exportTSV() {
+document.addEventListener("keydown", e => {
+  const modalOpen = document.getElementById("modal").classList.contains("open");
+  if (e.key === "Escape" && modalOpen) { closeZoom(); return; }
+  if (modalOpen) return;
+  const active = document.activeElement;
+  if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) return;
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  if (viewMode === "single" && currentId) {
+    if (e.code === "Space" || e.key === " ") { e.preventDefault(); approveCard(currentId, true); }
+    else if (e.key === "r" || e.key === "R") { e.preventDefault(); rejectCard(currentId); }
+    else if (e.key === "b" || e.key === "B") { e.preventDefault(); toggleBlink(currentId); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepCard(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); stepCard(-1); }
+  }
+});
+
+function exportTSV(isAuto) {
   const missing = [];
   const lines = ["id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa"];
-  document.querySelectorAll(".card").forEach(c => {
+  allCards.forEach(c => {
     const id = c.dataset.id;
-    const e = state[id] || { status: "pending", reason: "" };
+    const e = getEntry(id);
     const r = (e.reason || "").replace(/[\t\r\n]+/g, " ").trim();
     if (e.status === "recusado" && !r) missing.push("#" + id + " (" + c.dataset.key + ")");
     lines.push([id, c.dataset.key, c.dataset.rep, c.dataset.count, e.status, r].join("\t"));
   });
   if (missing.length) {
-    alert("Escreva a justificativa antes de exportar para os itens recusados:\n" + missing.join("\n"));
+    if (!isAuto) alert("Escreva a justificativa antes de exportar para os itens recusados:\n" + missing.join("\n"));
     return;
   }
   const blob = new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = EXPORT_FILENAME || "conferencia_traducao.tsv";
+  document.body.appendChild(a);
   a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
 
+autoExported = isAllComplete();
 refresh();
 </script>
 </body>
