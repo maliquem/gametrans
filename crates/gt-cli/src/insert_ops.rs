@@ -84,6 +84,13 @@ pub(crate) fn apply_profile_to_lint_cfg(project_dir: &Path, cfg: &mut gt_context
     if profile.normalization.width_mode == "to_fullwidth" {
         cfg.allow_fullwidth_ascii = true;
     }
+    let default_slots = insertion_dir(project_dir).join("slots.json");
+    if default_slots.is_file()
+        && let Ok(slots) = load_slot_list(&default_slots)
+    {
+        cfg.insertion_slots = slots;
+    }
+    cfg.insertion_profile = Some((profile, project_dir.to_path_buf()));
 }
 
 /// Optional compact insertion hints injected into `op_scene_context` when a profile exists.

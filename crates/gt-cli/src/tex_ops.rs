@@ -710,7 +710,8 @@ pub fn op_tex_export_pack(
         .into_iter()
         .rev()
         .find(|r| r.kind == BackupKind::Textures);
-    // Drop ProjectDb before zipping so Windows releases exclusive redb lock!
+    // Evict from MCP pool and drop ProjectDb before zipping so Windows releases exclusive redb lock!
+    db.evict_from_pool();
     drop(db);
 
     let mut backup: Option<BackupSyncResult> = None;

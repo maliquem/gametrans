@@ -1,19 +1,42 @@
-use crate::editorial_html::generate_editorial_html;
+use crate::editorial_html::{draft_lines_hash, generate_editorial_html};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use gt_context::{
-    EditorialSamplePack, FontMetrics, LintConfig, build_editorial_sample, route_context,
-    compute_vitality_report, lint_scene, scan_directory, sync_project_markdown,
+    EditorialSamplePack, FontMetrics, LintConfig, build_editorial_sample, compute_vitality_report,
+    lint_scene, route_context, scan_directory, sync_inventory_markdown_only, sync_project_markdown,
     sync_series_markdown,
 };
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, KnowledgeScope, ProjectDb,
-    ProjectMeta, RelationEdge, RoleExecutionMode, SceneState, SeriesDb, SeriesMeta, SourceLang, Step1Fidelity,
-    Step2Localization, Step3Audit, Step4Tiebreak, TargetLang, VoiceProfile, estimate_project_cost,
+    ProjectMeta, RelationEdge, RoleExecutionMode, SceneState, SeriesDb, SeriesMeta, SourceLang,
+    Step1Fidelity, Step2Localization, Step3Audit, Step4Tiebreak, TargetLang, VoiceProfile,
+    estimate_project_cost,
 };
 use gt_llm::{
-    ProvidersConfig, RoleTarget, export_stage_batch_jsonl, is_provider_unavailable, run_scene_locked,
+    ProvidersConfig, RoleTarget, export_stage_batch_jsonl, import_stage_batch_jsonl,
+    is_provider_unavailable, run_scene_locked,
 };
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+static LAST_INV_SYNC: OnceLock<Mutex<BTreeMap<PathBuf, Instant>>> = OnceLock::new();
+
+fn maybe_sync_inventory_debounced(db: &ProjectDb, docs_dir: &Path, force: bool) {
+    let map_lock = LAST_INV_SYNC.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let now = Instant::now();
+    if !force
+        && let Ok(guard) = map_lock.lock()
+        && let Some(&prev) = guard.get(docs_dir)
+        && now.duration_since(prev) < Duration::from_secs(2)
+    {
+        return;
+    }
+    if sync_inventory_markdown_only(db, docs_dir).is_ok()
+        && let Ok(mut guard) = map_lock.lock()
+    {
+        guard.insert(docs_dir.to_path_buf(), now);
+    }
+}
 use gt_prisma::{
     BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root, restore_backup_pack,
 };
@@ -411,20 +434,83 @@ fn with_insertion_hints(project_dir: &Path, sc: &gt_core::Scene, mut val: Value)
     val
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SceneNextOptions<'a> {
+    pub lang_filter: Option<TargetLang>,
+    pub scene_id: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
+    pub lease_secs: Option<u64>,
+    pub exclude_scenes: Vec<String>,
+    pub limit: usize,
+}
+
+#[allow(dead_code)]
 pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Result<Value> {
+    op_scene_next_ext(
+        project_dir,
+        SceneNextOptions {
+            lang_filter,
+            limit: 1,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let meta = db.get_meta()?;
     let scenes = db.list_scenes()?;
     let knowledge = db.merged_knowledge()?;
-    let langs: Vec<TargetLang> = match lang_filter {
+    let langs: Vec<TargetLang> = match opts.lang_filter {
         Some(l) => vec![l],
         None => meta.target_langs.clone(),
     };
+    let max_items = opts.limit.max(1);
+    let want_lease = opts.agent_id.is_some() || opts.lease_secs.unwrap_or(0) > 0;
+    let effective_agent = opts.agent_id.unwrap_or("mcp_agent");
+    let ttl = opts.lease_secs.unwrap_or(300).max(5);
+
+    let try_take_task = |task_key: &str,
+                         scene_id: &str,
+                         step: &str,
+                         tlang: Option<TargetLang>,
+                         mut payload: Value|
+     -> Result<Option<Value>> {
+        if db.is_leased_by_other(task_key, opts.agent_id)? {
+            return Ok(None);
+        }
+        if want_lease {
+            let Some(lease) =
+                db.try_claim_lease(task_key, scene_id, step, tlang, effective_agent, ttl)?
+            else {
+                return Ok(None);
+            };
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("lease".into(), serde_json::to_value(lease)?);
+            }
+        }
+        Ok(Some(payload))
+    };
+
+    let mut picked: Vec<Value> = Vec::new();
 
     for sc in &scenes {
+        if picked.len() >= max_items {
+            break;
+        }
+        if let Some(wanted) = opts.scene_id
+            && sc.id != wanted
+        {
+            continue;
+        }
+        if opts.exclude_scenes.iter().any(|x| x == &sc.id) {
+            continue;
+        }
+
         if db.get_step1(&sc.id)?.is_none() {
+            let tkey = format!("{}|step1", sc.id);
             let ctx = route_context(&db, &scenes, sc, &knowledge, None)?;
-            return Ok(with_insertion_hints(
+            let item = with_insertion_hints(
                 project_dir,
                 sc,
                 json!({
@@ -435,11 +521,19 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                     "scene": sc,
                     "context": ctx
                 }),
-            ));
+            );
+            if let Some(claimed) = try_take_task(&tkey, &sc.id, "step1", None, item)? {
+                picked.push(claimed);
+            }
+            continue;
         }
+
         let s1 = db.get_step1(&sc.id)?.unwrap();
         let ctx = route_context(&db, &scenes, sc, &knowledge, Some(&s1))?;
         for &lang in &langs {
+            if picked.len() >= max_items {
+                break;
+            }
             let st = sc
                 .state_by_lang
                 .get(&lang)
@@ -447,12 +541,15 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                 .unwrap_or(SceneState::Pending);
             match st {
                 SceneState::Pending | SceneState::Step1Done | SceneState::LintFailed => {
+                    let tkey = format!("{}|step2|{}", sc.id, lang.as_str());
                     let lint = db.get_lint(&sc.id, lang)?;
                     let previous = db.get_step2(&sc.id, lang)?;
-                    let archived:Option<Step2Localization> = db.editorial(&format!("previous/{}|{}",sc.id,lang.as_str()))?;
-                    let rejection = db.get_step3(&sc.id, lang)?
+                    let archived: Option<Step2Localization> =
+                        db.editorial(&format!("previous/{}|{}", sc.id, lang.as_str()))?;
+                    let rejection = db
+                        .get_step3(&sc.id, lang)?
                         .filter(|a| !a.approved && !a.has_real_conflict);
-                    return Ok(with_insertion_hints(
+                    let item = with_insertion_hints(
                         project_dir,
                         sc,
                         json!({
@@ -467,38 +564,75 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                             "previous_lint": lint,
                             "context": ctx
                         }),
-                    ));
+                    );
+                    if let Some(claimed) = try_take_task(&tkey, &sc.id, "step2", Some(lang), item)? {
+                        picked.push(claimed);
+                    }
                 }
                 SceneState::Step2Done | SceneState::LintPassed => {
                     let s2 = db.get_step2(&sc.id, lang)?;
-                    let draft=s2.as_ref().context("missing Step 2")?;
-                    let key=gt_context::blind_key(draft);
-                    let feedback:Option<String>=db.editorial(&key)?;
+                    let draft = s2.as_ref().context("missing Step 2")?;
+                    let key = gt_context::blind_key(draft);
+                    let feedback: Option<String> = db.editorial(&key)?;
                     if knowledge.editorial.blind_review && feedback.is_none() {
-                        return Ok(json!({"next_step":"blind","scene_id":sc.id,"target_lang":lang,
-                            "task":gt_context::BLIND_TASK,"draft_id":key,"reading":gt_context::blind_lines(sc,draft)}));
+                        let tkey = format!("{}|blind|{}", sc.id, lang.as_str());
+                        let item = json!({
+                            "next_step": "blind",
+                            "scene_id": sc.id,
+                            "target_lang": lang,
+                            "task": gt_context::BLIND_TASK,
+                            "draft_id": key,
+                            "reading": gt_context::blind_lines(sc, draft)
+                        });
+                        if let Some(claimed) =
+                            try_take_task(&tkey, &sc.id, "blind", Some(lang), item)?
+                        {
+                            picked.push(claimed);
+                        }
+                        continue;
                     }
-                    return Ok(with_insertion_hints(
+                    let tkey = format!("{}|step3|{}", sc.id, lang.as_str());
+                    let sibling_draft = if sc.is_key_scene {
+                        let other = match lang {
+                            TargetLang::En => TargetLang::PtBr,
+                            TargetLang::PtBr => TargetLang::En,
+                        };
+                        db.get_step2(&sc.id, other)?
+                    } else {
+                        None
+                    };
+                    let item = with_insertion_hints(
                         project_dir,
                         sc,
                         json!({
                             "next_step": "step3",
-                            "blind_feedback":feedback,
+                            "blind_feedback": feedback,
                             "editorial_direction": gt_llm::editorial_direction(lang),
                             "lint": db.get_lint(&sc.id, lang)?,
                             "target_lang": lang,
-                            "recommended_role": "fast",
+                            "recommended_role": if sc.is_key_scene { "writer" } else { "fast" },
+                            "sibling_parity_draft": sibling_draft,
                             "scene": sc,
                             "step1": s1,
                             "step2": s2,
                             "context": ctx
                         }),
-                    ));
+                    );
+                    if let Some(claimed) = try_take_task(&tkey, &sc.id, "step3", Some(lang), item)? {
+                        picked.push(claimed);
+                    }
                 }
                 SceneState::Step4Conflict => {
+                    if db
+                        .get_step4(&sc.id, lang)?
+                        .is_some_and(|v| v.needs_user_decision)
+                    {
+                        continue;
+                    }
+                    let tkey = format!("{}|step4|{}", sc.id, lang.as_str());
                     let s2 = db.get_step2(&sc.id, lang)?;
                     let s3 = db.get_step3(&sc.id, lang)?;
-                    return Ok(with_insertion_hints(
+                    let item = with_insertion_hints(
                         project_dir,
                         sc,
                         json!({
@@ -513,14 +647,32 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                             "previous_tiebreak": db.get_step4(&sc.id, lang)?,
                             "context": ctx
                         }),
-                    ));
+                    );
+                    if let Some(claimed) = try_take_task(&tkey, &sc.id, "step4", Some(lang), item)? {
+                        picked.push(claimed);
+                    }
                 }
                 SceneState::Step3Done | SceneState::Reviewed | SceneState::Audited => {}
             }
         }
     }
 
-    Ok(json!({ "next_step": "global_pass_ready", "message": "All scenes completed Steps 1-3 (and 4 if needed)." }))
+    if picked.is_empty() {
+        maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), true);
+        return Ok(json!({
+            "next_step": "global_pass_ready",
+            "message": "All unlocked scenes completed Steps 1-3 (and 4 if needed)."
+        }));
+    }
+    if max_items == 1 {
+        return Ok(picked.into_iter().next().unwrap());
+    }
+    let mut head = picked[0].clone();
+    if let Some(obj) = head.as_object_mut() {
+        obj.insert("batch_count".into(), json!(picked.len()));
+        obj.insert("batch_items".into(), json!(picked));
+    }
+    Ok(head)
 }
 
 /// Submit Step 1, Step 2 (automatically runs 0-token Rust Lint!), Step 3, or Step 4.
@@ -531,7 +683,7 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
         "step1" => {
             let s1: Step1Fidelity = serde_json::from_value(payload)?;
             let sc = db.submit_step1(s1)?;
-            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), false);
             Ok(json!({ "accepted": "step1", "scene_id": sc.id, "states": sc.state_by_lang }))
         }
         "step2" => {
@@ -544,7 +696,7 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
                 lint_scene(&sc, s2.target_lang, &s2.lines, &knowledge, &recent, &lint_cfg);
             let sc_after = db.record_lint(report.clone())?;
             db.record_crutch_hits(&crutch_log)?;
-            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), false);
             Ok(json!({
                 "accepted": "step2",
                 "scene_id": sc_after.id,
@@ -561,7 +713,7 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
             }
             let lang = s3.target_lang;
             let sc = db.submit_step3(s3)?;
-            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), false);
             Ok(json!({
                 "accepted": "step3",
                 "scene_id": sc.id,
@@ -578,7 +730,7 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
             let sc = db.submit_step4(s4, |scene, draft| {
                 lint_scene(scene, lang, &draft.lines, &knowledge, &recent, &cfg)
             })?;
-            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), false);
             Ok(json!({
                 "accepted": "step4",
                 "scene_id": sc.id,
@@ -592,7 +744,7 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
                 .ok_or_else(|| anyhow!("missing scene_id"))?;
             let lang: TargetLang = serde_json::from_value(payload["target_lang"].clone())?;
             let sc = db.mark_audited(scene_id, lang)?;
-            let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
+            maybe_sync_inventory_debounced(&db, Path::new(&meta.docs_dir), true);
             Ok(json!({ "accepted": "mark_audited", "scene_id": sc.id, "state": sc.state_by_lang.get(&lang) }))
         }
         other => Err(anyhow!("unknown step '{other}'; expected step1|step2|step3|step4|mark_audited")),
@@ -657,11 +809,22 @@ pub fn op_vitality_report(project_dir: &Path, lang: TargetLang) -> Result<Value>
     Ok(serde_json::to_value(report)?)
 }
 
+#[allow(dead_code)]
 pub async fn op_batch_run(
     project_dir: &Path,
     mode: &str,
     stage: Option<&str>,
     limit_scenes: usize,
+) -> Result<Value> {
+    op_batch_run_ext(project_dir, mode, stage, limit_scenes, None).await
+}
+
+pub async fn op_batch_run_ext(
+    project_dir: &Path,
+    mode: &str,
+    stage: Option<&str>,
+    limit_scenes: usize,
+    jsonl_path: Option<&Path>,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let meta = db.get_meta()?;
@@ -669,11 +832,27 @@ pub async fn op_batch_run(
 
     if mode == "export_jsonl" {
         let st = stage.unwrap_or("step1");
-        let out = project_dir
-            .join(".gametrans")
-            .join("batches")
-            .join(format!("{}_{st}.jsonl", meta.slug));
+        let out = jsonl_path.map(PathBuf::from).unwrap_or_else(|| {
+            project_dir
+                .join(".gametrans")
+                .join("batches")
+                .join(format!("{}_{st}.jsonl", meta.slug))
+        });
         let summary = export_stage_batch_jsonl(&db, &cfg, st, &out)?;
+        return Ok(serde_json::to_value(summary)?);
+    }
+
+    if mode == "import_jsonl" {
+        let st = stage.unwrap_or("step1");
+        let inp = jsonl_path.map(PathBuf::from).unwrap_or_else(|| {
+            project_dir
+                .join(".gametrans")
+                .join("batches")
+                .join(format!("{}_{st}_output.jsonl", meta.slug))
+        });
+        let lint_cfg = load_lint_config(project_dir, false);
+        let summary = import_stage_batch_jsonl(&db, &lint_cfg, &inp)?;
+        let _ = sync_inventory_markdown_only(&db, Path::new(&meta.docs_dir));
         return Ok(serde_json::to_value(summary)?);
     }
 
@@ -751,6 +930,203 @@ pub fn op_review_editorial_html(
     Ok(json!({ "html_path": path, "scenes_included": count }))
 }
 
+/// Import human editorial decisions from `revisao_editorial_<slug>.tsv` (supports both per-lang 5-col
+/// TSV with anti-stale `draft_hash` and legacy 3-col TSV).
+pub fn op_review_editorial_import_tsv(
+    project_dir: &Path,
+    tsv_path: &Path,
+    filter_lang: Option<TargetLang>,
+) -> Result<Value> {
+    let raw = fs::read_to_string(tsv_path)
+        .with_context(|| format!("reading editorial review TSV {}", tsv_path.display()))?;
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let meta = db.get_meta()?;
+    let knowledge = db.merged_knowledge()?;
+    let lint_cfg = load_lint_config(project_dir, false);
+
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return Ok(json!({
+            "approved_count": 0,
+            "rejected_count": 0,
+            "pending_skipped": 0,
+            "ignored_rows": []
+        }));
+    };
+    let headers: Vec<String> = header
+        .trim_start_matches('\u{feff}')
+        .split('\t')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let col = |names: &[&str]| headers.iter().position(|h| names.iter().any(|n| h == n));
+    let idx_scene = col(&["scene_id", "cena", "id"]).unwrap_or(0);
+    let idx_lang = col(&["target_lang", "lang", "idioma"]);
+    let idx_status = col(&["status", "decisao"]).unwrap_or(1);
+    let idx_hash = col(&["draft_hash", "hash"]);
+    let idx_reason = col(&["justificativa", "reason", "feedback", "nota"]).unwrap_or(headers.len().saturating_sub(1));
+
+    let mut approved_count = 0usize;
+    let mut rejected_count = 0usize;
+    let mut pending_skipped = 0usize;
+    let mut ignored_rows = Vec::new();
+
+    for (row_no, row) in lines.enumerate() {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = row.split('\t').collect();
+        let scene_id = cols.get(idx_scene).copied().unwrap_or("").trim();
+        let status = cols.get(idx_status).copied().unwrap_or("").trim().to_ascii_lowercase();
+        let expected_hash = idx_hash.and_then(|i| cols.get(i)).copied().unwrap_or("").trim();
+        let reason = cols.get(idx_reason).copied().unwrap_or("").trim();
+
+        if scene_id.is_empty() {
+            ignored_rows.push(json!({ "row": row_no + 2, "reason": "missing_scene_id" }));
+            continue;
+        }
+        if matches!(status.as_str(), "" | "pending" | "pendente") {
+            pending_skipped += 1;
+            continue;
+        }
+        let Ok(sc) = db.get_scene(scene_id) else {
+            ignored_rows.push(json!({ "row": row_no + 2, "scene_id": scene_id, "reason": "unknown_scene" }));
+            continue;
+        };
+
+        let target_langs: Vec<TargetLang> = if let Some(il) = idx_lang {
+            let lstr = cols.get(il).copied().unwrap_or("").trim();
+            match TargetLang::parse(lstr) {
+                Some(parsed) => {
+                    if let Some(fl) = filter_lang
+                        && fl != parsed
+                    {
+                        ignored_rows.push(json!({
+                            "row": row_no + 2,
+                            "scene_id": scene_id,
+                            "target_lang": lstr,
+                            "reason": "filtered_other_lang"
+                        }));
+                        continue;
+                    }
+                    vec![parsed]
+                }
+                None => {
+                    ignored_rows.push(json!({
+                        "row": row_no + 2,
+                        "scene_id": scene_id,
+                        "target_lang": lstr,
+                        "reason": "invalid_target_lang"
+                    }));
+                    continue;
+                }
+            }
+        } else {
+            match filter_lang {
+                Some(fl) => vec![fl],
+                None => meta.target_langs.clone(),
+            }
+        };
+
+        for lang in target_langs {
+            let Some(s2) = db.get_step2(scene_id, lang)? else {
+                ignored_rows.push(json!({
+                    "row": row_no + 2,
+                    "scene_id": scene_id,
+                    "target_lang": lang,
+                    "reason": "missing_step2_draft"
+                }));
+                continue;
+            };
+            let cur_hash = draft_lines_hash(&s2);
+            if !expected_hash.is_empty() && expected_hash != cur_hash {
+                ignored_rows.push(json!({
+                    "row": row_no + 2,
+                    "scene_id": scene_id,
+                    "target_lang": lang,
+                    "reason": "stale_draft_changed_since_html"
+                }));
+                continue;
+            }
+
+            if matches!(status.as_str(), "aprovado" | "approved" | "ok") {
+                if db.get_step1(scene_id)?.is_none() {
+                    ignored_rows.push(json!({
+                        "row": row_no + 2,
+                        "scene_id": scene_id,
+                        "target_lang": lang,
+                        "reason": "missing_step1"
+                    }));
+                    continue;
+                }
+                let recent = db.recent_crutch_counts(lang, sc.order_index, 12)?;
+                let (rep, clog) = lint_scene(&sc, lang, &s2.lines, &knowledge, &recent, &lint_cfg);
+                db.record_lint(rep.clone())?;
+                db.record_crutch_hits(&clog)?;
+                if !rep.passed {
+                    ignored_rows.push(json!({
+                        "row": row_no + 2,
+                        "scene_id": scene_id,
+                        "target_lang": lang,
+                        "reason": "lint_failed",
+                        "hard_errors": rep.hard_errors.len()
+                    }));
+                    continue;
+                }
+                let cur_state = db
+                    .get_scene(scene_id)?
+                    .state_by_lang
+                    .get(&lang)
+                    .copied()
+                    .unwrap_or(SceneState::Pending);
+                if !matches!(cur_state, SceneState::Reviewed | SceneState::Audited) {
+                    if cur_state == SceneState::Step4Conflict {
+                        // Resolve pending tie-break conflict by keeping current/human-approved draft.
+                        let mut s2_clean = s2.clone();
+                        s2_clean.attempt += 1;
+                        db.submit_step2(s2_clean)?;
+                        db.record_lint(rep)?;
+                    }
+                    db.submit_step3(Step3Audit {
+                        scene_id: scene_id.to_string(),
+                        target_lang: lang,
+                        approved: true,
+                        has_real_conflict: false,
+                        issues: vec![],
+                        summary: if reason.is_empty() {
+                            "Approved via editorial HTML TSV.".into()
+                        } else {
+                            reason.to_string()
+                        },
+                        model_used: "human_editorial_tsv".into(),
+                        created_at: Utc::now(),
+                    })?;
+                }
+                db.mark_audited(scene_id, lang)?;
+                approved_count += 1;
+            } else if matches!(status.as_str(), "recusado" | "ajustar" | "rejected") {
+                db.reject_for_editorial_revision(scene_id, lang, reason, "human_editorial_tsv")?;
+                rejected_count += 1;
+            } else {
+                ignored_rows.push(json!({
+                    "row": row_no + 2,
+                    "scene_id": scene_id,
+                    "target_lang": lang,
+                    "reason": format!("unknown_status:{status}")
+                }));
+            }
+        }
+    }
+
+    let _ = sync_inventory_markdown_only(&db, Path::new(&meta.docs_dir));
+    Ok(json!({
+        "tsv_path": tsv_path.to_string_lossy(),
+        "approved_count": approved_count,
+        "rejected_count": rejected_count,
+        "pending_skipped": pending_skipped,
+        "ignored_rows": ignored_rows
+    }))
+}
+
 /// Export finalized translation packs (EN & PT-BR JSON + Markdown docs) and auto-backup via Prisma!
 /// Only reviewed or audited scenes go out, unless `include_drafts`; the others come back in `left_out`.
 pub fn op_export_translation_pack(
@@ -801,7 +1177,8 @@ pub fn op_export_translation_pack(
         .into_iter()
         .rev()
         .find(|r| r.kind == BackupKind::Translation);
-    // Drop `ProjectDb` so Windows releases the exclusive redb lock before zipping `project.redb`!
+    // Evict from MCP pool and drop `ProjectDb` so Windows releases the exclusive redb lock before zipping!
+    db.evict_from_pool();
     drop(db);
 
     let mut backup: Option<BackupSyncResult> = None;
@@ -863,6 +1240,7 @@ pub fn op_backup_sync(
         .into_iter()
         .rev()
         .find(|r| r.kind == kind);
+    db.evict_from_pool();
     drop(db);
 
     let mut include = vec![PathBuf::from(&meta.docs_dir)];

@@ -11,8 +11,112 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpProfile {
+    #[default]
+    Full,
+    Editorial,
+    Textures,
+    Fmv,
+    Insert,
+}
+
+impl McpProfile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "full" | "all" => Ok(Self::Full),
+            "editorial" | "writer" | "auditor" | "translation" | "traducao" => Ok(Self::Editorial),
+            "textures" | "tex" | "ocr" | "upscale" => Ok(Self::Textures),
+            "fmv" | "undub" | "audio" => Ok(Self::Fmv),
+            "insert" | "iso" | "disc" | "inserir-iso" => Ok(Self::Insert),
+            other => Err(anyhow!(
+                "unknown MCP profile '{other}'; use full|editorial|textures|fmv|insert"
+            )),
+        }
+    }
+
+    pub fn allows(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Editorial => matches!(
+                tool_name,
+                "editorial"
+                    | "series_init"
+                    | "project_init"
+                    | "project_scan"
+                    | "project_sample"
+                    | "project_status"
+                    | "cost_estimate"
+                    | "providers_config"
+                    | "bible_sync"
+                    | "glossary_upsert"
+                    | "glossary_promote_to_series"
+                    | "gold_samples_manage"
+                    | "scene_context_pack"
+                    | "scene_next"
+                    | "scene_submit_step"
+                    | "text_lint"
+                    | "vitality_report"
+                    | "batch_run"
+                    | "review_editorial_html"
+                    | "export_translation_pack"
+                    | "vwf_shorten_overflows"
+                    | "backup_sync"
+            ),
+            Self::Textures => matches!(
+                tool_name,
+                "project_status"
+                    | "cost_estimate"
+                    | "providers_config"
+                    | "tex_extract"
+                    | "tex_assemble"
+                    | "tex_disassemble"
+                    | "tex_classify"
+                    | "tex_ocr_run"
+                    | "tex_recreate"
+                    | "tex_upscale_plan"
+                    | "tex_upscale_run_wave"
+                    | "tex_upscale_ingest"
+                    | "tex_review_html"
+                    | "tex_review_import_tsv"
+                    | "tex_colab_pack"
+                    | "tex_export_pack"
+                    | "backup_sync"
+            ),
+            Self::Fmv => matches!(
+                tool_name,
+                "project_status"
+                    | "project_scan"
+                    | "scene_next"
+                    | "scene_submit_step"
+                    | "text_lint"
+                    | "fmv_init"
+                    | "fmv_align"
+                    | "fmv_review_html"
+                    | "fmv_apply_edits"
+            ),
+            Self::Insert => matches!(
+                tool_name,
+                "project_status"
+                    | "text_lint"
+                    | "vwf_shorten_overflows"
+                    | "export_translation_pack"
+                    | "tex_export_pack"
+                    | "insert_init"
+                    | "insert_rules"
+                    | "insert_font_plan"
+                    | "insert_prepare"
+                    | "insert_apply"
+                    | "disc_pack"
+                    | "backup_sync"
+            ),
+        }
+    }
+}
+
 /// Lightweight MCP stdio JSON-RPC 2.0 server (compatible with Antigravity, Claude Code, Codex, Gemini CLI).
-pub async fn serve_stdio() -> Result<()> {
+pub async fn serve_stdio(profile: McpProfile) -> Result<()> {
+    gt_core::db::enable_process_db_pool(true);
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -62,7 +166,7 @@ pub async fn serve_stdio() -> Result<()> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": tool_definitions() }
+                "result": { "tools": tool_definitions_for(profile) }
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -93,7 +197,9 @@ pub async fn serve_stdio() -> Result<()> {
         };
 
         write_line(&mut stdout, &reply).await?;
+        gt_core::db::clear_process_db_pool();
     }
+    gt_core::db::clear_process_db_pool();
     Ok(())
 }
 
@@ -236,7 +342,36 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("target_lang")
                 .and_then(|v| v.as_str())
                 .and_then(TargetLang::parse);
-            ops::op_scene_next(pdir, lang)
+            let scene_id = args
+                .get("scene_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let agent_id = args
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let lease_secs = args.get("lease_secs").and_then(|v| v.as_u64());
+            let exclude_scenes: Vec<String> = args
+                .get("exclude_scenes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            ops::op_scene_next_ext(
+                pdir,
+                ops::SceneNextOptions {
+                    lang_filter: lang,
+                    scene_id,
+                    agent_id,
+                    lease_secs,
+                    exclude_scenes,
+                    limit,
+                },
+            )
         }
         "scene_submit_step" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -263,10 +398,26 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("run");
             let stage = args.get("stage").and_then(|v| v.as_str());
             let limit = args.get("limit_scenes").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-            ops::op_batch_run(pdir, mode, stage, limit).await
+            let jsonl_path = args
+                .get("jsonl_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            ops::op_batch_run_ext(pdir, mode, stage, limit, jsonl_path).await
         }
         "review_editorial_html" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
+            if let Some(tsv) = args
+                .get("import_tsv_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let lang = args
+                    .get("target_lang")
+                    .and_then(|v| v.as_str())
+                    .and_then(TargetLang::parse);
+                return ops::op_review_editorial_import_tsv(pdir, Path::new(tsv), lang);
+            }
             let only_key = args
                 .get("only_key_or_conflicts")
                 .and_then(|v| v.as_bool())
@@ -872,17 +1023,36 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
     }
 }
 
+fn tool_definitions_for(profile: McpProfile) -> Value {
+    let all = tool_definitions();
+    if profile == McpProfile::Full {
+        return all;
+    }
+    let filtered: Vec<Value> = all
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| profile.allows(n))
+        })
+        .collect();
+    Value::Array(filtered)
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
             "name":"editorial",
-            "description":"Manage narrative continuity, glossary variants, blind readings and A/B scoring. configure replaces supplied sections. parents maps scene IDs to earlier scene IDs or null. variants entries require source, lang, forms and optional scene_id/arc_id. blind returns a target-only reading. Send feedback with draft_id before Step 3 when enabled. compare takes an unused id, optional first (defaults to saved draft) and second line maps. Give ballot to a fresh reader. score records A and B integer scores 1-5 for voice, naturalness, clarity and timing, line_id and evidence. result reveals mapping after scoring. impact reopens changed scenes. previous retrieves archived draft.",
+            "description":"Manage narrative continuity, glossary variants, blind readings, A/B scoring, and editorial TSV import. configure replaces supplied sections. parents maps scene IDs to earlier scene IDs or null. variants entries require source, lang, forms and optional scene_id/arc_id. blind returns a target-only reading. Send feedback with draft_id before Step 3 when enabled. compare/ballot/score/result run blinded A/B evaluation. impact selectively reopens changed scenes/languages. previous retrieves archived draft. import_tsv ingests revisao_editorial_<slug>.tsv (with draft_hash staleness check).",
             "inputSchema":{"type":"object","required":["project_dir","action"],"properties":{
-                "project_dir":{"type":"string"},"action":{"enum":["configure","settings","impact","previous","blind","feedback","compare","ballot","score","result"]},
+                "project_dir":{"type":"string"},"action":{"enum":["configure","settings","impact","previous","blind","feedback","compare","ballot","score","result","import_tsv"]},
                 "scene_id":{"type":"string"},"target_lang":{"enum":["en","pt-BR"]},"parents":{"type":"object"},"variants":{"type":"array"},
                 "blind_review":{"type":"boolean"},"draft_id":{"type":"string"},"feedback":{"type":"string"},
                 "id":{"type":"string"},"first":{"type":"object"},"second":{"type":"object"},"scores":{"type":"object"},
-                "line_id":{"type":"string"},"evidence":{"type":"string"}
+                "line_id":{"type":"string"},"evidence":{"type":"string"},"tsv_path":{"type":"string"}
             }}
         },
         {
@@ -1031,10 +1201,18 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "scene_next",
-            "description": "Return the next scene, required step, editorial_direction and context. On revision, address previous_audit and previous_lint using previous_step2. Preserve unaffected lines and submit the complete Step 2 map. Cite line IDs and concrete fixes for Step 3 issues.",
+            "description": "Return the next scene(s), required step, editorial_direction and context. Pass agent_id (and optional lease_secs) when running parallel subagents so each claims an atomic lease without collisions; pass limit>1 to pull a batch of independent scene steps in one call.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "project_dir": {"type":"string"}, "target_lang": {"type":"string"} },
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "scene_id": {"type":"string"},
+                    "agent_id": {"type":"string"},
+                    "lease_secs": {"type":"integer"},
+                    "exclude_scenes": {"type":"array", "items":{"type":"string"}},
+                    "limit": {"type":"integer"}
+                },
                 "required": ["project_dir"]
             }
         },
@@ -1076,27 +1254,30 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "batch_run",
-            "description": "Run locked translation pipeline via configured API/CLI backends (mode='run') or export 50%-off Batch API JSONL (mode='export_jsonl'). A scene that fails is reported in failed_scenes and goes to the end of the queue.",
+            "description": "Run locked translation pipeline via configured API/CLI backends (mode='run'), export 50%-off Batch API JSONL (mode='export_jsonl'), or ingest completed Gemini/Anthropic/OpenAI Batch API response JSONL through all FSM/lint gates (mode='import_jsonl').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_dir": {"type":"string"},
-                    "mode": {"type":"string", "enum":["run","export_jsonl"]},
-                    "stage": {"type":"string", "enum":["step1","step2_general","step2_key","step3"]},
-                    "limit_scenes": {"type":"integer"}
+                    "mode": {"type":"string", "enum":["run","export_jsonl","import_jsonl"]},
+                    "stage": {"type":"string", "enum":["step1","step2_general","step2_key","step3","step3_general","step3_key"]},
+                    "limit_scenes": {"type":"integer"},
+                    "jsonl_path": {"type":"string"}
                 },
                 "required": ["project_dir"]
             }
         },
         {
             "name": "review_editorial_html",
-            "description": "Generate standalone dark-theme HTML side-by-side editorial review (CJK | Step 1 | EN | PT-BR) with TSV export.",
+            "description": "Generate standalone dark-theme HTML side-by-side editorial review (CJK | Step 1 | EN | PT-BR) with per-language approval/rejection and anti-stale TSV export, OR pass import_tsv_path to apply a reviewed TSV back into project.redb.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_dir": {"type":"string"},
                     "only_key_or_conflicts": {"type":"boolean"},
-                    "limit": {"type":"integer"}
+                    "limit": {"type":"integer"},
+                    "import_tsv_path": {"type":"string"},
+                    "target_lang": {"type":"string"}
                 },
                 "required": ["project_dir"]
             }

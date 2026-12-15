@@ -35,11 +35,17 @@ enum Cmd {
         request: PathBuf,
     },
     /// Start MCP stdio JSON-RPC 2.0 server (for Antigravity, Claude Code, Codex, Gemini CLI).
-    Mcp,
+    Mcp {
+        /// Optional tool surface filter for specialized subagents (`full` | `editorial` | `textures` | `fmv` | `insert`).
+        #[arg(long, default_value = "full")]
+        profile: String,
+    },
     /// Print ready-to-paste MCP server configuration for supported AI agents.
     SetupMcp {
         #[arg(long, default_value = "all")]
         target: String,
+        #[arg(long, default_value = "full")]
+        profile: String,
     },
     /// Initialize a shared Series/Universe database (for trilogies/sequels).
     SeriesInit {
@@ -124,7 +130,7 @@ enum Cmd {
         #[arg(long, default_value = "en")]
         lang: String,
     },
-    /// Run locked pipeline via configured APIs or CLIs, or export 50%-off Batch JSONL.
+    /// Run locked pipeline via configured APIs or CLIs, export 50%-off Batch JSONL, or import Batch response JSONL.
     Batch {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
@@ -134,6 +140,8 @@ enum Cmd {
         stage: Option<String>,
         #[arg(long, default_value_t = 5)]
         limit_scenes: usize,
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
     },
     /// Generate standalone dark-theme editorial review HTML (CJK | Step 1 | EN | PT-BR).
     ReviewHtml {
@@ -143,6 +151,15 @@ enum Cmd {
         only_key_or_conflicts: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Import editorial review TSV (approving scenes to Audited or re-queuing rejected drafts with feedback).
+    ReviewImportTsv {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        tsv: PathBuf,
+        #[arg(long)]
+        lang: Option<String>,
     },
     /// Export finalized EN + PT-BR translation packs and trigger automatic Prisma Drive backup.
     Export {
@@ -609,23 +626,31 @@ async fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let out = match cli.cmd {
         Cmd::Editorial {project_dir,request} => editorial::run(&project_dir, serde_json::from_slice(&std::fs::read(request)?)?)?,
-        Cmd::Mcp => {
-            Box::pin(mcp::serve_stdio()).await?;
+        Cmd::Mcp { profile } => {
+            let parsed = mcp::McpProfile::parse(&profile)?;
+            Box::pin(mcp::serve_stdio(parsed)).await?;
             return Ok(());
         }
-        Cmd::SetupMcp { target } => {
+        Cmd::SetupMcp { target, profile } => {
+            let parsed = mcp::McpProfile::parse(&profile)?;
             let exe = std::env::current_exe()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "gametrans.exe".into());
+            let args = if parsed == mcp::McpProfile::Full {
+                json!(["mcp"])
+            } else {
+                json!(["mcp", "--profile", profile])
+            };
             let entry = json!({
                 "command": exe,
-                "args": ["mcp"]
+                "args": args
             });
             json!({
                 "target": target,
+                "profile": profile,
                 "mcpServers": { "gametrans": entry },
-                "claude_cli_cmd": format!("claude mcp add gametrans -- \"{exe}\" mcp"),
-                "codex_toml_hint": format!("[mcp_servers.gametrans]\ncommand = \"{}\"\nargs = [\"mcp\"]", exe.replace('\\', "\\\\"))
+                "claude_cli_cmd": format!("claude mcp add gametrans -- \"{exe}\" mcp --profile {profile}"),
+                "codex_toml_hint": format!("[mcp_servers.gametrans]\ncommand = \"{}\"\nargs = [\"mcp\", \"--profile\", \"{}\"]", exe.replace('\\', "\\\\"), profile)
             })
         }
         Cmd::SeriesInit {
@@ -702,12 +727,36 @@ async fn run_main() -> Result<()> {
             mode,
             stage,
             limit_scenes,
-        } => ops::op_batch_run(&project_dir, &mode, stage.as_deref(), limit_scenes).await?,
+            jsonl,
+        } => {
+            ops::op_batch_run_ext(
+                &project_dir,
+                &mode,
+                stage.as_deref(),
+                limit_scenes,
+                jsonl.as_deref(),
+            )
+            .await?
+        }
         Cmd::ReviewHtml {
             project_dir,
             only_key_or_conflicts,
             limit,
         } => ops::op_review_editorial_html(&project_dir, only_key_or_conflicts, limit)?,
+        Cmd::ReviewImportTsv {
+            project_dir,
+            tsv,
+            lang,
+        } => {
+            let tl = lang
+                .as_deref()
+                .map(|s| {
+                    TargetLang::parse(s)
+                        .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))
+                })
+                .transpose()?;
+            ops::op_review_editorial_import_tsv(&project_dir, &tsv, tl)?
+        }
         Cmd::Export {
             project_dir,
             out_dir,

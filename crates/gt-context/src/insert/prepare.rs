@@ -482,6 +482,63 @@ pub fn prepare_insertion(
     Ok((report, entries))
 }
 
+/// Validate a single scene's translated lines directly against an `InsertionProfile` so `lint_scene`
+/// catches byte budgets, SOV->SVO `ordered_tags`, `speaker_line_cost`, `page_token`, `.tbl` unmapped
+/// glyphs, and `custom_checks` during Step 2 instead of failing late at `insert_prepare`.
+pub fn lint_scene_against_profile(
+    profile: &InsertionProfile,
+    base_dir: &Path,
+    scene: &Scene,
+    lang: TargetLang,
+    translations: &BTreeMap<String, String>,
+    slots: &[SlotOverride],
+    font_override: Option<FontMetrics>,
+) -> Result<Vec<gt_core::LintIssue>> {
+    let mut lookup = TranslationLookup::default();
+    for (line_id, text) in translations {
+        lookup.insert_scoped(scene.id.clone(), line_id.clone(), text.clone());
+    }
+    let gate_ctx = GlobalGateContext {
+        fmv_manifest_present: false,
+        fmv_approved: true,
+        check_review_state: false,
+        max_issues_in_report: 500,
+    };
+    let (prep_rep, _) = prepare_insertion(
+        profile,
+        base_dir,
+        lang,
+        std::slice::from_ref(scene),
+        &lookup,
+        slots,
+        font_override,
+        &gate_ctx,
+    )?;
+    let mut out = Vec::with_capacity(prep_rep.issues.len());
+    for iss in prep_rep.issues {
+        let mapped_code = match iss.code.as_str() {
+            "MISSING_TRANSLATION" => "MISSING_LINE".to_string(),
+            "WIDTH_OVERFLOW" => "VWF_WIDTH_OVERFLOW".to_string(),
+            "LINE_OVERFLOW" => "VWF_LINE_OVERFLOW".to_string(),
+            "RESIDUAL_EASTERN_CHAR" => "RESIDUAL_CJK".to_string(),
+            other => other.to_string(),
+        };
+        let severity = if iss.blocking {
+            IssueSeverity::Error
+        } else {
+            IssueSeverity::Warning
+        };
+        out.push(gt_core::LintIssue {
+            line_id: iss.line_id,
+            code: mapped_code,
+            severity,
+            message: iss.message,
+            suggestion: iss.hint,
+        });
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_single_line(
     profile: &InsertionProfile,

@@ -13,12 +13,14 @@
   .pill { padding:4px 10px; border-radius:999px; background:#1e2433; border:1px solid var(--border); }
   .pill.ok { border-color:var(--ok); color:#7ce0a7; }
   .pill.bad { border-color:var(--bad); color:#f59b92; }
-  .btn { cursor:pointer; border:1px solid var(--border); background:#202736; color:var(--fg); padding:6px 12px; border-radius:6px; font-size:13px; font-weight:600; }
+  .btn { cursor:pointer; border:1px solid var(--border); background:#202736; color:var(--fg); padding:5px 11px; border-radius:6px; font-size:12.5px; font-weight:600; }
   .btn:hover { filter:brightness(1.15); }
   .btn.active { border-color:var(--accent); color:var(--accent); }
   .btn.export { background:var(--accent); color:#111; border-color:var(--accent); }
   .btn.approve.selected { background:var(--ok); border-color:var(--ok); color:#fff; }
   .btn.reject.selected { background:var(--bad); border-color:var(--bad); color:#fff; }
+  .lang-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .lang-tag { font-size:11px; color:var(--muted); font-weight:700; margin-left:4px; }
   main { max-width:1520px; margin:20px auto 60px; padding:0 20px; display:flex; flex-direction:column; gap:18px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
   .card[data-status="aprovado"] { border-color:var(--ok); }
@@ -35,7 +37,8 @@
   th { background:#1c2231; color:var(--accent); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
   .sp { font-size:11px; color:var(--muted); display:block; margin-bottom:2px; }
   .cjk { font-family:"Yu Gothic UI","Meiryo","Malgun Gothic",sans-serif; color:#d8e1f0; }
-  .reason { margin-top:10px; }
+  .reason { margin-top:10px; display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  @media (max-width: 820px) { .reason { grid-template-columns:1fr; } }
   textarea { width:100%; background:#0f1219; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:inherit; font-size:13px; }
 </style>
 </head>
@@ -61,16 +64,35 @@ const STORAGE_KEY = "{{STORAGE_KEY}}";
 const EXPORT_FILENAME = "{{EXPORT_FILENAME}}";
 let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
 let curFilter = "all";
+function entryFor(id){
+  if(!state[id]) state[id] = {};
+  if(!state[id]["en"]) state[id]["en"] = {status: state[id].status || "pending", reason: state[id].reason || ""};
+  if(!state[id]["pt-BR"]) state[id]["pt-BR"] = {status: state[id].status || "pending", reason: state[id].reason || ""};
+  return state[id];
+}
 function persist(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function cardAggregateStatus(c, e){
+  const langs = (c.dataset.langs || "en,pt-BR").split(",").filter(Boolean);
+  const statuses = langs.map(l => (e[l] && e[l].status) || "pending");
+  if(statuses.some(s => s === "recusado")) return "recusado";
+  if(statuses.length > 0 && statuses.every(s => s === "aprovado")) return "aprovado";
+  return "pending";
+}
 function applyCard(c){
   const id = c.dataset.id;
-  const e = state[id] || {status:"pending", reason:""};
-  c.dataset.status = e.status;
-  c.querySelector(".approve").classList.toggle("selected", e.status==="aprovado");
-  c.querySelector(".reject").classList.toggle("selected", e.status==="recusado");
-  const ta = c.querySelector("textarea");
-  if(ta.value !== e.reason) ta.value = e.reason;
-  c.classList.toggle("hidden", curFilter!=="all" && e.status!==curFilter);
+  const e = entryFor(id);
+  const agg = cardAggregateStatus(c, e);
+  c.dataset.status = agg;
+  ["en", "pt-BR"].forEach(lang => {
+    const appBtn = c.querySelector(`.approve[data-lang="${lang}"]`);
+    const rejBtn = c.querySelector(`.reject[data-lang="${lang}"]`);
+    const ta = c.querySelector(`textarea[data-lang="${lang}"]`);
+    const st = (e[lang] && e[lang].status) || "pending";
+    if(appBtn) appBtn.classList.toggle("selected", st === "aprovado");
+    if(rejBtn) rejBtn.classList.toggle("selected", st === "recusado");
+    if(ta && ta.value !== (e[lang].reason || "")) ta.value = e[lang].reason || "";
+  });
+  c.classList.toggle("hidden", curFilter !== "all" && agg !== curFilter);
 }
 function refresh(){
   let ok=0,bad=0,pend=0;
@@ -83,13 +105,20 @@ function refresh(){
   document.getElementById("st-bad").textContent = "Ajustar: "+bad;
   document.getElementById("st-pend").textContent = "Pendentes: "+pend;
 }
-function setStatus(id, st){
-  state[id] = state[id] || {status:"pending", reason:""};
-  state[id].status = st; persist(); refresh();
+function setLangStatus(id, lang, st){
+  const e = entryFor(id);
+  e[lang].status = st;
+  persist(); refresh();
 }
-function setReason(id, val){
-  state[id] = state[id] || {status:"pending", reason:""};
-  state[id].reason = val; persist();
+function setBothStatus(id, st){
+  const e = entryFor(id);
+  ["en", "pt-BR"].forEach(l => { e[l].status = st; });
+  persist(); refresh();
+}
+function setLangReason(id, lang, val){
+  const e = entryFor(id);
+  e[lang].reason = val;
+  persist();
 }
 function setFilter(f, btn){
   curFilter = f;
@@ -98,11 +127,16 @@ function setFilter(f, btn){
   refresh();
 }
 function exportTSV(){
-  const rows = [["scene_id","status","justificativa"].join("\t")];
+  const rows = [["scene_id","target_lang","status","draft_hash","justificativa"].join("\t")];
   document.querySelectorAll(".card").forEach(c=>{
     const id = c.dataset.id;
-    const e = state[id] || {status:"pending", reason:""};
-    rows.push([id, e.status, (e.reason||"").replace(/[\t\r\n]+/g," ")].join("\t"));
+    const e = entryFor(id);
+    const langs = (c.dataset.langs || "en,pt-BR").split(",").filter(Boolean);
+    langs.forEach(lang => {
+      const h = lang === "en" ? (c.dataset.hashEn || "") : (c.dataset.hashPt || "");
+      const item = e[lang] || {status:"pending", reason:""};
+      rows.push([id, lang, item.status, h, (item.reason||"").replace(/[\t\r\n]+/g," ")].join("\t"));
+    });
   });
   const blob = new Blob([rows.join("\n")], {type:"text/tab-separated-values;charset=utf-8"});
   const a = document.createElement("a");

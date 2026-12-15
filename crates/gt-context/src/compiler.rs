@@ -11,6 +11,8 @@ pub struct PrevSceneTail {
     pub scene_id: String,
     pub summary: Option<String>,
     pub last_lines: Vec<String>,
+    #[serde(default)]
+    pub translated_last_lines: std::collections::BTreeMap<gt_core::TargetLang, Vec<String>>,
 }
 
 /// Minimal, surgical context compiled exclusively for one scene (saves 50%-80% input tokens).
@@ -132,6 +134,7 @@ pub fn compile_surgical_context(
                 None => l.source.clone(),
             })
             .collect(),
+        translated_last_lines: std::collections::BTreeMap::new(),
     });
 
     // 7. Compact cacheable Bible core.
@@ -246,7 +249,7 @@ pub fn match_glossary(text: &str, glossary: &[GlossaryEntry]) -> Vec<GlossaryEnt
     hit_indices.into_iter().map(|i| glossary[i].clone()).collect()
 }
 
-fn match_callbacks(text: &str, callbacks: &[CallbackEntry]) -> Vec<CallbackEntry> {
+pub(crate) fn match_callbacks(text: &str, callbacks: &[CallbackEntry]) -> Vec<CallbackEntry> {
     if callbacks.is_empty() || text.is_empty() {
         return vec![];
     }
@@ -338,6 +341,9 @@ fn format_bible_core(series_name: Option<&str>, b: &gt_core::BibleData) -> Strin
     }
     if !b.en_contractions_policy.is_empty() {
         s.push_str(&format!("EN Contractions: {}\n", b.en_contractions_policy));
+    }
+    if !b.pt_register_policy.is_empty() {
+        s.push_str(&format!("PT-BR Register: {}\n", b.pt_register_policy));
     }
     if !b.cjk_honorifics_policy.is_empty() {
         s.push_str(&format!("CJK Honorifics: {}\n", b.cjk_honorifics_policy));

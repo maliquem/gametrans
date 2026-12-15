@@ -193,6 +193,7 @@ fn pipe_disabled_by_env() -> bool {
 }
 
 /// Guard against ever sending ephemeral OS temp directories to the user's live Prisma backup config.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_ephemeral_temp_dir(path: &Path) -> bool {
     let tmp = std::env::temp_dir();
     if path.starts_with(&tmp) {

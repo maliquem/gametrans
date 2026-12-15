@@ -448,7 +448,7 @@ fn make_graphic_scene(
             speaker_id: None,
             source: b.text.clone(),
             box_index: i as u32,
-            max_px: Some(lyt.width),
+            max_px: Some(b.w.max(1).min(lyt.width.max(1))),
             max_lines: None,
             tags: Vec::new(),
             notes: Some(format!(
@@ -597,5 +597,42 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(!found[0].vertical);
         assert!(found[1].vertical);
+    }
+
+    #[test]
+    fn graphic_scene_uses_detected_bbox_width_instead_of_full_texture_width() {
+        let mut lyt = serde_json::from_value::<TextureLayout>(serde_json::json!({
+            "id": 1,
+            "key": "btn_start",
+            "description": "Start button",
+            "rep_texture_id": "t1",
+            "arquivo_rep": "ui/start.png",
+            "variantes": [],
+            "width": 512,
+            "height": 128,
+            "has_alpha": true,
+            "ps2_alpha": false,
+            "font_used": "",
+            "tile_assembly": null,
+            "source_text": "開始",
+            "recreation_tier": "rust_typography",
+            "review_status": "pending",
+            "round": 1,
+            "propagated_variants": []
+        }))
+        .unwrap();
+        lyt.width = 512;
+        let boxes = vec![TextBBox {
+            x: 40,
+            y: 20,
+            w: 96,
+            h: 28,
+            text: "開始".into(),
+            confidence: 0.95,
+            vertical: false,
+        }];
+        let sc = make_graphic_scene("gfx_btn_start", &lyt, &boxes, &[TargetLang::En, TargetLang::PtBr]);
+        assert_eq!(sc.lines.len(), 1);
+        assert_eq!(sc.lines[0].max_px, Some(96));
     }
 }

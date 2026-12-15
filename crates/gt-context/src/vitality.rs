@@ -10,6 +10,9 @@ pub struct SpeakerVitality {
     pub total_words: usize,
     pub unique_words: usize,
     pub lexical_diversity_ttr: f64,
+    /// Length-invariant Moving-Average Type-Token Ratio (100-word sliding window).
+    #[serde(default)]
+    pub mattr_100: f64,
     pub avg_words_per_line: f64,
     pub std_dev_words: f64,
 }
@@ -67,7 +70,8 @@ pub fn compute_vitality_report(
                 continue;
             };
             total_translated_lines += 1;
-            let words: Vec<String> = txt
+            let clean_txt = crate::lint::strip_tags(txt);
+            let words: Vec<String> = clean_txt
                 .unicode_words()
                 .map(|w| w.to_lowercase())
                 .collect();
@@ -97,7 +101,8 @@ pub fn compute_vitality_report(
         let mut all_words = Vec::new();
         let mut lens = Vec::new();
         for l in lines {
-            let ws: Vec<String> = l.unicode_words().map(|w| w.to_lowercase()).collect();
+            let clean = crate::lint::strip_tags(l);
+            let ws: Vec<String> = clean.unicode_words().map(|w| w.to_lowercase()).collect();
             lens.push(ws.len() as f64);
             all_words.extend(ws);
         }
@@ -107,10 +112,11 @@ pub fn compute_vitality_report(
         } else {
             uniq.len() as f64 / all_words.len() as f64
         };
+        let mattr = compute_mattr(&all_words, 100);
         let (avg, sd) = mean_and_stddev(&lens);
-        if lines.len() >= 15 && ttr < 0.30 {
+        if lines.len() >= 15 && mattr < 0.38 {
             monotony_alerts.push(format!(
-                "Speaker '{sp}' shows low lexical diversity (TTR={ttr:.2} over {} lines)",
+                "Speaker '{sp}' shows low lexical diversity (MATTR-100={mattr:.2}, TTR={ttr:.2} over {} lines)",
                 lines.len()
             ));
         }
@@ -120,6 +126,7 @@ pub fn compute_vitality_report(
             total_words: all_words.len(),
             unique_words: uniq.len(),
             lexical_diversity_ttr: (ttr * 1000.0).round() / 1000.0,
+            mattr_100: (mattr * 1000.0).round() / 1000.0,
             avg_words_per_line: (avg * 10.0).round() / 10.0,
             std_dev_words: (sd * 10.0).round() / 10.0,
         });
@@ -182,6 +189,36 @@ pub fn compute_vitality_report(
         monotony_alerts,
         blinded_voice_test,
     }
+}
+
+fn compute_mattr(words: &[String], window: usize) -> f64 {
+    if words.is_empty() {
+        return 0.0;
+    }
+    let w = window.max(1);
+    if words.len() <= w {
+        let uniq: BTreeSet<&str> = words.iter().map(String::as_str).collect();
+        return uniq.len() as f64 / words.len() as f64;
+    }
+    let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in &words[..w] {
+        *freq.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let mut sum_unique = freq.len();
+    let num_windows = words.len() - w + 1;
+    for i in w..words.len() {
+        let outgoing = words[i - w].as_str();
+        if let Some(c) = freq.get_mut(outgoing) {
+            *c -= 1;
+            if *c == 0 {
+                freq.remove(outgoing);
+            }
+        }
+        let incoming = words[i].as_str();
+        *freq.entry(incoming).or_insert(0) += 1;
+        sum_unique += freq.len();
+    }
+    (sum_unique as f64 / num_windows as f64) / (w as f64)
 }
 
 fn mean_and_stddev(values: &[f64]) -> (f64, f64) {

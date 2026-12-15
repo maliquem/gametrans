@@ -26,6 +26,27 @@ impl BuiltPrompt {
         }
         self
     }
+
+    /// On key scenes when the sibling target language already has a draft, expose it strictly for
+    /// factual/reveal parity auditing (never syntactic imitation).
+    pub fn with_sibling_parity_reference(
+        mut self,
+        scene: &Scene,
+        sibling_lang: TargetLang,
+        sibling_draft: &Step2Localization,
+    ) -> Self {
+        self.user_prompt.push_str(&format!(
+            "\nPARALLEL SIBLING DRAFT ({}) — CHECK FACTUAL, SUBJECT/ADDRESSEE & REVEAL PARITY ONLY (NEVER COPY SYNTAX):\n",
+            sibling_lang.as_str()
+        ));
+        for l in &scene.lines {
+            if let Some(txt) = sibling_draft.lines.get(&l.line_id) {
+                self.user_prompt
+                    .push_str(&format!("- {}: {txt}\n", l.line_id));
+            }
+        }
+        self
+    }
 }
 
 fn cjk_playbook(lang: SourceLang) -> &'static str {
@@ -89,15 +110,15 @@ pub fn build_step1_prompt(
     source_lang: SourceLang,
 ) -> BuiltPrompt {
     let system_cacheable = format!(
-        "You are a Master CJK Game Script Analyst (Step 1 — Fidelity & Intention).\n\
+        "GAME BIBLE CORE:\n{}\n\n\
+        ROLE — Master CJK Game Script Analyst (Step 1 — Fidelity & Intention):\n\
         Your output is shared across BOTH English and Brazilian Portuguese localization passes.\n\
         Do NOT translate into final literary prose yet; dissect exact meaning, subtext, emotional temperature, beat shifts, and inviolable invariants.\n\n\
         {}\n\n\
-        GAME BIBLE CORE:\n{}\n\
         Return ONLY valid JSON matching:\n\
         {{\"summary\":\"...\",\"tone_profile\":\"e.g. dry_comedy -> sudden_dread\",\"beats\":[{{\"start_line_id\":\"L1\",\"end_line_id\":\"L3\",\"mood\":\"...\",\"pacing_hint\":\"...\"}}],\"invariants\":[\"...\"],\"cjk_notes\":[{{\"line_id\":\"L1\",\"resolved_subject\":\"...\",\"addressee\":\"...\",\"register_level\":\"...\",\"register_shift\":null,\"idiom_or_pun\":null,\"subtext\":\"...\"}}]}}",
+        ctx.cacheable_bible_core,
         analysis_direction(source_lang),
-        ctx.cacheable_bible_core
     );
 
     let mut user = format!(
@@ -177,14 +198,15 @@ pub fn build_step2_prompt(
 ) -> BuiltPrompt {
     let direction = editorial_direction(lang);
     let system_cacheable = format!(
-        "You are a game script localizer (Step 2). Write in {} directly from the CJK original.\n\
+        "GAME BIBLE CORE:\n{}\n\n\
+        ROLE — Game Script Localizer (Step 2):\n\
+        Write in {} directly from the CJK original.\n\
         {direction}\n\
         Return every requested line_id exactly once. Preserve tags and placeholders verbatim.\n\
-        Note any unresolved ambiguity or justified glossary variation in translator_notes.\n\n\
-        GAME BIBLE CORE:\n{}\n\
+        Note any unresolved ambiguity or justified glossary variation in translator_notes.\n\
         Return ONLY valid JSON: {{\"lines\":{{\"L001\":\"...\"}},\"translator_notes\":\"...\"}}",
+        ctx.cacheable_bible_core,
         lang.display_name(),
-        ctx.cacheable_bible_core
     );
 
     let mut user = editorial_context(scene, ctx, step1, lang);
@@ -276,6 +298,15 @@ fn editorial_context(
             "PRECEDING SCENE (check continuity before relying on it): {:?} {:?}\n",
             prev.summary, prev.last_lines
         ));
+        if let Some(tr_prev) = prev.translated_last_lines.get(&lang)
+            && !tr_prev.is_empty()
+        {
+            user.push_str(&format!(
+                "PRECEDING SCENE TRANSLATED ({}): {:?}\n",
+                lang.as_str(),
+                tr_prev
+            ));
+        }
     }
     for turn in ctx.approved_memory.iter().filter(|turn| turn.lang == lang) {
         user.push_str(&format!("APPROVED EARLIER TURN [{}] {}: {} => {}\n",
@@ -367,10 +398,20 @@ fn editorial_context(
                 v.pronouns_cjk,
                 v.notes
             ));
+            if let Some(ref gender) = v.grammatical_gender
+                && !gender.trim().is_empty()
+            {
+                user.push_str(&format!("  grammatical_gender: {gender}\n"));
+            }
             if lang == TargetLang::En
                 && let Some(use_them) = v.uses_en_contractions
             {
                 user.push_str(&format!("  EN contractions: {use_them}\n"));
+            }
+            if lang == TargetLang::PtBr
+                && let Some(use_oral) = v.uses_pt_oral_reductions
+            {
+                user.push_str(&format!("  PT-BR oral reductions (pra/tá/né): {use_oral}\n"));
             }
         }
     }
@@ -381,9 +422,18 @@ fn editorial_context(
                 TargetLang::En => &r.address_en,
                 TargetLang::PtBr => &r.address_pt,
             };
+            let pt_pron = if lang == TargetLang::PtBr {
+                r.pt_address_pronoun
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|p| format!(", pt_pronoun='{p}'"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             user.push_str(&format!(
-                "- {} -> {}: tone={}, address='{}' ({})\n",
-                r.from_speaker, r.to_speaker, r.tone, addr, r.notes
+                "- {} -> {}: tone={}, address='{}'{} ({})\n",
+                r.from_speaker, r.to_speaker, r.tone, addr, pt_pron, r.notes
             ));
         }
     }
@@ -416,17 +466,17 @@ pub fn build_step3_prompt(
     lang: TargetLang,
 ) -> BuiltPrompt {
     let system_cacheable = format!(
-        "You are the localization editor for {} (Step 3).\n{}\n\
+        "GAME BIBLE CORE:\n{}\n\n\
+        ROLE — Localization Editor for {} (Step 3):\n{}\n\
         Compare the source to the draft independently. Check the whole exchange, then each turn \
         against the voice profile, relationship, timing, terminology and register shifts.\n\
         For each issue cite the line_id, the evidence and a concrete revision in the target language. \
         Mark preferences as nonblocking. Reject if any issue blocks approval. \
-        Flag has_real_conflict only for irreconcilable fidelity vs. style conflicts.\n\n\
-        GAME BIBLE CORE:\n{}\n\
+        Flag has_real_conflict only for irreconcilable fidelity vs. style conflicts.\n\
         Return ONLY valid JSON: {{\"approved\":true,\"has_real_conflict\":false,\"issues\":[{{\"line_id\":\"L1\",\"kind\":\"fidelity|voice|tone|style\",\"detail\":\"...\",\"blocks_approval\":false}}],\"summary\":\"...\"}}",
+        ctx.cacheable_bible_core,
         lang.display_name(),
         editorial_direction(lang),
-        ctx.cacheable_bible_core
     );
 
     let mut user = editorial_context(scene, ctx, step1, lang);
@@ -448,15 +498,15 @@ pub fn build_step4_vote_prompt(
     lang: TargetLang,
 ) -> BuiltPrompt {
     let system_cacheable = format!(
-        "You are an Independent Blind Tie-Breaker (Step 4 — 1 of 3 independent votes).\n\
+        "GAME BIBLE CORE:\n{}\n\n\
+        ROLE — Independent Blind Tie-Breaker (Step 4 — 1 of 3 independent votes):\n\
         A real conflict was flagged between Step 1 Fidelity and Step 2 Localization in {}.\n\
         {}\n\
-        Without seeing other voters, decide the definitive highest-craft lines that satisfy BOTH Step 1 invariants AND natural literary prose.\n\n\
-        GAME BIBLE CORE:\n{}\n\
+        Without seeing other voters, decide the definitive highest-craft lines that satisfy BOTH Step 1 invariants AND natural literary prose.\n\
         Return ONLY valid JSON: {{\"chosen_lines\":{{\"L001\":\"...\"}},\"rationale\":\"...\"}}",
+        ctx.cacheable_bible_core,
         lang.display_name(),
         editorial_direction(lang),
-        ctx.cacheable_bible_core
     );
 
     let mut user = editorial_context(scene, ctx, step1, lang);

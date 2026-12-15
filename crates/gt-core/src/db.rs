@@ -6,6 +6,36 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static PROCESS_DB_POOL_ENABLED: AtomicBool = AtomicBool::new(false);
+static PROCESS_DB_POOL: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Database>>>> = OnceLock::new();
+
+fn db_pool() -> &'static Mutex<BTreeMap<PathBuf, Arc<Database>>> {
+    PROCESS_DB_POOL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn pool_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Enable or disable in-process `Arc<Database>` handle pooling (enabled automatically in `gametrans mcp`
+/// so concurrent/rapid JSON-RPC calls share one `redb::Database` handle without OS lock contention).
+pub fn enable_process_db_pool(enabled: bool) {
+    PROCESS_DB_POOL_ENABLED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        clear_process_db_pool();
+    }
+}
+
+/// Release all pooled `Arc<Database>` handles when an MCP server returns to idle `stdin` wait,
+/// allowing sibling MCP processes and CLI commands to access `project.redb` concurrently without OS lock contention.
+pub fn clear_process_db_pool() {
+    if let Ok(mut guard) = db_pool().lock() {
+        guard.clear();
+    }
+}
 
 // ---- Project DB tables ----
 const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -85,6 +115,167 @@ fn read_all<T: DeserializeOwned>(
         out.push(dec(v.value())?);
     }
     Ok(out)
+}
+
+fn open_redb_with_retry(path: &Path) -> CoreResult<Database> {
+    let mut wait_ms = 20u64;
+    for attempt in 1..=10 {
+        match Database::create(path) {
+            Ok(db) => return Ok(db),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                wait_ms = (wait_ms * 2).min(200);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Database::create(path)?)
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyBibleData {
+    tone_overview: String,
+    era_setting: String,
+    core_themes: Vec<String>,
+    leitmotifs: Vec<String>,
+    arc_tones: BTreeMap<String, String>,
+    prose_guidelines: String,
+    style_anchors: Vec<String>,
+    forbidden_anachronisms_en: Vec<String>,
+    forbidden_anachronisms_pt: Vec<String>,
+    custom_slop_blacklist_en: Vec<String>,
+    custom_slop_blacklist_pt: Vec<String>,
+    en_contractions_policy: String,
+    cjk_honorifics_policy: String,
+    technical_rules: String,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyVoiceProfile {
+    speaker_id: String,
+    display_name_en: String,
+    display_name_pt: String,
+    formality: String,
+    vocabulary: String,
+    cadence: String,
+    verbal_tics: Vec<String>,
+    pronouns_cjk: String,
+    uses_en_contractions: Option<bool>,
+    signature_lines_en: Vec<String>,
+    signature_lines_pt: Vec<String>,
+    notes: String,
+    locked_by_user: bool,
+    scope: KnowledgeScope,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyRelationEdge {
+    from_speaker: String,
+    to_speaker: String,
+    arc_id: String,
+    tone: String,
+    address_en: String,
+    address_pt: String,
+    notes: String,
+}
+
+fn dec_bible_compat(bytes: &[u8]) -> CoreResult<BibleData> {
+    if let Ok(b) = dec::<BibleData>(bytes) {
+        return Ok(b);
+    }
+    let old: LegacyBibleData = dec(bytes)?;
+    Ok(BibleData {
+        tone_overview: old.tone_overview,
+        era_setting: old.era_setting,
+        core_themes: old.core_themes,
+        leitmotifs: old.leitmotifs,
+        arc_tones: old.arc_tones,
+        prose_guidelines: old.prose_guidelines,
+        style_anchors: old.style_anchors,
+        forbidden_anachronisms_en: old.forbidden_anachronisms_en,
+        forbidden_anachronisms_pt: old.forbidden_anachronisms_pt,
+        custom_slop_blacklist_en: old.custom_slop_blacklist_en,
+        custom_slop_blacklist_pt: old.custom_slop_blacklist_pt,
+        en_contractions_policy: old.en_contractions_policy,
+        pt_register_policy: String::new(),
+        cjk_honorifics_policy: old.cjk_honorifics_policy,
+        technical_rules: old.technical_rules,
+    })
+}
+
+fn dec_voice_compat(bytes: &[u8]) -> CoreResult<VoiceProfile> {
+    if let Ok(v) = dec::<VoiceProfile>(bytes) {
+        return Ok(v);
+    }
+    let old: LegacyVoiceProfile = dec(bytes)?;
+    Ok(VoiceProfile {
+        speaker_id: old.speaker_id,
+        display_name_en: old.display_name_en,
+        display_name_pt: old.display_name_pt,
+        formality: old.formality,
+        vocabulary: old.vocabulary,
+        cadence: old.cadence,
+        verbal_tics: old.verbal_tics,
+        pronouns_cjk: old.pronouns_cjk,
+        uses_en_contractions: old.uses_en_contractions,
+        signature_lines_en: old.signature_lines_en,
+        signature_lines_pt: old.signature_lines_pt,
+        notes: old.notes,
+        locked_by_user: old.locked_by_user,
+        scope: old.scope,
+        grammatical_gender: None,
+        uses_pt_oral_reductions: None,
+    })
+}
+
+fn dec_relation_compat(bytes: &[u8]) -> CoreResult<RelationEdge> {
+    if let Ok(r) = dec::<RelationEdge>(bytes) {
+        return Ok(r);
+    }
+    let old: LegacyRelationEdge = dec(bytes)?;
+    Ok(RelationEdge {
+        from_speaker: old.from_speaker,
+        to_speaker: old.to_speaker,
+        arc_id: old.arc_id,
+        tone: old.tone,
+        address_en: old.address_en,
+        address_pt: old.address_pt,
+        notes: old.notes,
+        pt_address_pronoun: None,
+    })
+}
+
+fn read_one_with<T>(
+    db: &Database,
+    table_def: TableDefinition<&str, &[u8]>,
+    key: &str,
+    decode: fn(&[u8]) -> CoreResult<T>,
+) -> CoreResult<Option<T>> {
+    let rtx = db.begin_read()?;
+    let table = rtx.open_table(table_def)?;
+    match table.get(key)? {
+        Some(v) => Ok(Some(decode(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+fn read_all_with<T>(
+    db: &Database,
+    table_def: TableDefinition<&str, &[u8]>,
+    decode: fn(&[u8]) -> CoreResult<T>,
+) -> CoreResult<Vec<T>> {
+    let rtx = db.begin_read()?;
+    let table = rtx.open_table(table_def)?;
+    let mut out = Vec::new();
+    for item in table.iter()? {
+        let (_, v) = item?;
+        out.push(decode(v.value())?);
+    }
+    Ok(out)
+}
+
+fn lease_storage_key(task_key: &str) -> String {
+    format!("lease/{task_key}")
 }
 
 #[derive(serde::Deserialize)]
@@ -551,7 +742,7 @@ impl SeriesDb {
             std::fs::create_dir_all(parent)
                 .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", parent.display())))?;
         }
-        let db = Database::create(&path)?;
+        let db = open_redb_with_retry(&path)?;
         let this = Self { path, db };
         this.ensure_tables()?;
         Ok(this)
@@ -615,7 +806,7 @@ impl SeriesDb {
     }
 
     pub fn get_bible(&self) -> CoreResult<BibleData> {
-        Ok(read_one(&self.db, S_BIBLE, "bible")?.unwrap_or_default())
+        Ok(read_one_with(&self.db, S_BIBLE, "bible", dec_bible_compat)?.unwrap_or_default())
     }
 
     pub fn upsert_glossary(&self, entry: GlossaryEntry) -> CoreResult<()> {
@@ -654,7 +845,7 @@ impl SeriesDb {
     pub fn write_voice(&self, mut voice: VoiceProfile, allow_override_locked: bool) -> CoreResult<()> {
         voice.scope = KnowledgeScope::Series;
         if !allow_override_locked
-            && let Some(old) = read_one::<VoiceProfile>(&self.db, S_VOICES, &voice.speaker_id)?
+            && let Some(old) = read_one_with(&self.db, S_VOICES, &voice.speaker_id, dec_voice_compat)?
             && old.locked_by_user && old != voice
         {
             return Err(CoreError::LockedConflict(format!("series voice '{}' is locked", voice.speaker_id)));
@@ -670,7 +861,7 @@ impl SeriesDb {
     }
 
     pub fn list_voices(&self) -> CoreResult<Vec<VoiceProfile>> {
-        read_all(&self.db, S_VOICES)
+        read_all_with(&self.db, S_VOICES, dec_voice_compat)
     }
 
     pub fn upsert_relation(&self, edge: RelationEdge) -> CoreResult<()> {
@@ -686,7 +877,7 @@ impl SeriesDb {
     }
 
     pub fn list_relations(&self) -> CoreResult<Vec<RelationEdge>> {
-        read_all(&self.db, S_RELATIONS)
+        read_all_with(&self.db, S_RELATIONS, dec_relation_compat)
     }
 
     pub fn upsert_callback(&self, mut cb: CallbackEntry) -> CoreResult<()> {
@@ -721,7 +912,7 @@ impl SeriesDb {
 /// Game-level pure-Rust ACID database (`project.redb`).
 pub struct ProjectDb {
     path: PathBuf,
-    db: Database,
+    db: Arc<Database>,
 }
 
 impl ProjectDb {
@@ -731,10 +922,43 @@ impl ProjectDb {
             std::fs::create_dir_all(parent)
                 .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", parent.display())))?;
         }
-        let db = Database::create(&path)?;
+        if PROCESS_DB_POOL_ENABLED.load(Ordering::SeqCst) {
+            if path.exists() {
+                let key = pool_key(&path);
+                if let Ok(guard) = db_pool().lock()
+                    && let Some(existing) = guard.get(&key)
+                {
+                    return Ok(Self {
+                        path,
+                        db: Arc::clone(existing),
+                    });
+                }
+            }
+            let db = Arc::new(open_redb_with_retry(&path)?);
+            let this = Self {
+                path: path.clone(),
+                db: Arc::clone(&db),
+            };
+            this.ensure_tables()?;
+            let key = pool_key(&path);
+            if let Ok(mut guard) = db_pool().lock() {
+                guard.insert(key, db);
+            }
+            return Ok(this);
+        }
+        let db = Arc::new(open_redb_with_retry(&path)?);
         let this = Self { path, db };
         this.ensure_tables()?;
         Ok(this)
+    }
+
+    /// Evict this database path from the process-wide MCP pool so dropping `Self` releases OS file locks
+    /// immediately (required on Windows right before zipping `project.redb` for Prisma backup).
+    pub fn evict_from_pool(&self) {
+        if let Ok(mut guard) = db_pool().lock() {
+            guard.remove(&self.path);
+            guard.remove(&pool_key(&self.path));
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -783,30 +1007,208 @@ impl ProjectDb {
     }
 
     pub fn reopen_editorial(&self, ids: &[String]) -> CoreResult<()> {
+        self.reopen_editorial_selective(ids, &[])
+    }
+
+    /// Selectively reopen full scenes (Step 1 + all languages) and/or specific `(scene_id, lang)` pairs
+    /// without discarding Step 1 or unaffected sibling languages.
+    pub fn reopen_editorial_selective(
+        &self,
+        full_scene_ids: &[String],
+        lang_only: &[(String, TargetLang)],
+    ) -> CoreResult<()> {
         let langs = self.get_meta()?.target_langs;
+        let full_set: std::collections::BTreeSet<&str> =
+            full_scene_ids.iter().map(String::as_str).collect();
         let tx = self.db.begin_write()?;
-        for id in ids {
+        for id in full_scene_ids {
             let mut scene = self.get_scene(id)?;
-            let archive = format!("history/{}/{}",id,Utc::now().timestamp_nanos_opt().unwrap_or_default());
-            if let Some(step1)=self.get_step1(id)? {
-                tx.open_table(EDITORIAL)?.insert(archive.as_str(),enc(&step1)?.as_slice())?;
+            let archive = format!(
+                "history/{}/{}",
+                id,
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            if let Some(step1) = self.get_step1(id)? {
+                tx.open_table(EDITORIAL)?
+                    .insert(archive.as_str(), enc(&step1)?.as_slice())?;
             }
             tx.open_table(T_STEP1)?.remove(id.as_str())?;
+            let _ = tx
+                .open_table(EDITORIAL)?
+                .remove(lease_storage_key(&format!("{id}|step1")).as_str());
             for lang in &langs {
                 scene.state_by_lang.insert(*lang, SceneState::Pending);
                 let key = lang_key(id, *lang);
                 if let Some(draft) = self.get_step2(id, *lang)? {
-                    let history=(&draft,self.get_lint(id,*lang)?,self.get_step3(id,*lang)?,self.get_step4(id,*lang)?);
-                    tx.open_table(EDITORIAL)?.insert(format!("{archive}/{}",lang.as_str()).as_str(),enc(&history)?.as_slice())?;
-                    tx.open_table(EDITORIAL)?.insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
+                    let history = (
+                        &draft,
+                        self.get_lint(id, *lang)?,
+                        self.get_step3(id, *lang)?,
+                        self.get_step4(id, *lang)?,
+                    );
+                    tx.open_table(EDITORIAL)?.insert(
+                        format!("{archive}/{}", lang.as_str()).as_str(),
+                        enc(&history)?.as_slice(),
+                    )?;
+                    tx.open_table(EDITORIAL)?
+                        .insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
                 }
                 for table in [T_STEP2, T_LINT, T_STEP3, T_STEP4] {
                     tx.open_table(table)?.remove(key.as_str())?;
                 }
+                for step_lbl in ["step2", "blind", "step3", "step4"] {
+                    let _ = tx.open_table(EDITORIAL)?.remove(
+                        lease_storage_key(&format!("{id}|{step_lbl}|{}", lang.as_str())).as_str(),
+                    );
+                }
             }
-            tx.open_table(T_SCENES)?.insert(id.as_str(), enc(&scene)?.as_slice())?;
+            tx.open_table(T_SCENES)?
+                .insert(id.as_str(), enc(&scene)?.as_slice())?;
+        }
+
+        // Group language-only reopens by scene_id so multiple updates to one scene coalesce cleanly.
+        let mut by_scene: BTreeMap<&str, Vec<TargetLang>> = BTreeMap::new();
+        for (id, lang) in lang_only {
+            if full_set.contains(id.as_str()) {
+                continue;
+            }
+            let list = by_scene.entry(id.as_str()).or_default();
+            if !list.contains(lang) {
+                list.push(*lang);
+            }
+        }
+        for (id, target_langs) in by_scene {
+            let mut scene = self.get_scene(id)?;
+            let has_s1 = self.get_step1(id)?.is_some();
+            let reset_state = if has_s1 {
+                SceneState::Step1Done
+            } else {
+                SceneState::Pending
+            };
+            let archive = format!(
+                "history/{}/{}",
+                id,
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            for lang in target_langs {
+                scene.state_by_lang.insert(lang, reset_state);
+                let key = lang_key(id, lang);
+                if let Some(draft) = self.get_step2(id, lang)? {
+                    let history = (
+                        &draft,
+                        self.get_lint(id, lang)?,
+                        self.get_step3(id, lang)?,
+                        self.get_step4(id, lang)?,
+                    );
+                    tx.open_table(EDITORIAL)?.insert(
+                        format!("{archive}/{}", lang.as_str()).as_str(),
+                        enc(&history)?.as_slice(),
+                    )?;
+                    tx.open_table(EDITORIAL)?
+                        .insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
+                }
+                for table in [T_STEP2, T_LINT, T_STEP3, T_STEP4] {
+                    tx.open_table(table)?.remove(key.as_str())?;
+                }
+                for step_lbl in ["step2", "blind", "step3", "step4"] {
+                    let _ = tx.open_table(EDITORIAL)?.remove(
+                        lease_storage_key(&format!("{id}|{step_lbl}|{}", lang.as_str())).as_str(),
+                    );
+                }
+            }
+            tx.open_table(T_SCENES)?
+                .insert(id, enc(&scene)?.as_slice())?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically claim a time-bounded lease on a scene step for multi-agent parallel execution.
+    pub fn try_claim_lease(
+        &self,
+        task_key: &str,
+        scene_id: &str,
+        step: &str,
+        target_lang: Option<TargetLang>,
+        agent_id: &str,
+        ttl_secs: u64,
+    ) -> CoreResult<Option<SceneLease>> {
+        let now_ms = Utc::now().timestamp_millis();
+        let expires_at_ms = now_ms + (ttl_secs.max(1) as i64) * 1000;
+        let skey = lease_storage_key(task_key);
+        let wtx = self.db.begin_write()?;
+        let existing: Option<SceneLease> = {
+            let t = wtx.open_table(EDITORIAL)?;
+            match t.get(skey.as_str())? {
+                Some(g) => dec(g.value()).ok(),
+                None => None,
+            }
+        };
+        if let Some(ref cur) = existing
+            && cur.expires_at_ms > now_ms
+            && cur.agent_id != agent_id
+        {
+            return Ok(None);
+        }
+        let lease = SceneLease {
+            task_key: task_key.to_string(),
+            scene_id: scene_id.to_string(),
+            step: step.to_string(),
+            target_lang,
+            agent_id: agent_id.to_string(),
+            expires_at_ms,
+        };
+        {
+            let mut t = wtx.open_table(EDITORIAL)?;
+            t.insert(skey.as_str(), enc(&lease)?.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(Some(lease))
+    }
+
+    /// Check whether `task_key` is currently leased by a DIFFERENT agent.
+    pub fn is_leased_by_other(
+        &self,
+        task_key: &str,
+        requester_agent: Option<&str>,
+    ) -> CoreResult<bool> {
+        let skey = lease_storage_key(task_key);
+        let Some(lease) = self.editorial::<SceneLease>(&skey)? else {
+            return Ok(false);
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        if lease.expires_at_ms <= now_ms {
+            return Ok(false);
+        }
+        Ok(requester_agent != Some(lease.agent_id.as_str()))
+    }
+
+    /// Release a specific task lease (or all leases for a scene/language).
+    pub fn release_scene_leases(
+        &self,
+        scene_id: &str,
+        target_lang: Option<TargetLang>,
+    ) -> CoreResult<()> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut t = wtx.open_table(EDITORIAL)?;
+            if let Some(lang) = target_lang {
+                for step_lbl in ["step2", "blind", "step3", "step4"] {
+                    let k = lease_storage_key(&format!("{scene_id}|{step_lbl}|{}", lang.as_str()));
+                    let _ = t.remove(k.as_str());
+                }
+            } else {
+                let _ = t.remove(lease_storage_key(&format!("{scene_id}|step1")).as_str());
+                for lang in [TargetLang::En, TargetLang::PtBr] {
+                    for step_lbl in ["step2", "blind", "step3", "step4"] {
+                        let k =
+                            lease_storage_key(&format!("{scene_id}|{step_lbl}|{}", lang.as_str()));
+                        let _ = t.remove(k.as_str());
+                    }
+                }
+            }
+        }
+        wtx.commit()?;
         Ok(())
     }
 
@@ -847,7 +1249,7 @@ impl ProjectDb {
     }
 
     pub fn get_bible(&self) -> CoreResult<BibleData> {
-        Ok(read_one(&self.db, T_BIBLE, "bible")?.unwrap_or_default())
+        Ok(read_one_with(&self.db, T_BIBLE, "bible", dec_bible_compat)?.unwrap_or_default())
     }
 
     pub fn upsert_glossary(&self, mut entry: GlossaryEntry, allow_override_locked: bool) -> CoreResult<()> {
@@ -905,7 +1307,7 @@ impl ProjectDb {
 
     pub fn upsert_voice(&self, voice: VoiceProfile, allow_override_locked: bool) -> CoreResult<()> {
         if !allow_override_locked
-            && let Some(existing) = read_one::<VoiceProfile>(&self.db, T_VOICES, &voice.speaker_id)?
+            && let Some(existing) = read_one_with(&self.db, T_VOICES, &voice.speaker_id, dec_voice_compat)?
             && existing.locked_by_user
             && existing != voice
         {
@@ -916,7 +1318,7 @@ impl ProjectDb {
         }
         if !allow_override_locked
             && let Some(series) = self.open_linked_series()?
-            && let Some(mut old) = read_one::<VoiceProfile>(&series.db, S_VOICES, &voice.speaker_id)?
+            && let Some(mut old) = read_one_with(&series.db, S_VOICES, &voice.speaker_id, dec_voice_compat)?
             && old.locked_by_user
         {
             old.scope = voice.scope;
@@ -935,14 +1337,14 @@ impl ProjectDb {
     }
 
     pub fn list_voices(&self) -> CoreResult<Vec<VoiceProfile>> {
-        read_all(&self.db, T_VOICES)
+        read_all_with(&self.db, T_VOICES, dec_voice_compat)
     }
 
     pub fn promote_voice_to_series(&self, speaker_id: &str, lock: bool) -> CoreResult<VoiceProfile> {
         let series = self.open_linked_series()?.ok_or_else(|| {
             CoreError::InvalidArgument("project is not linked to a shared series".into())
         })?;
-        let mut voice = read_one::<VoiceProfile>(&self.db, T_VOICES, speaker_id)?
+        let mut voice = read_one_with(&self.db, T_VOICES, speaker_id, dec_voice_compat)?
             .ok_or_else(|| CoreError::InvalidArgument(format!("voice not found: {speaker_id}")))?;
         voice.scope = KnowledgeScope::Series;
         if lock {
@@ -965,7 +1367,7 @@ impl ProjectDb {
     }
 
     pub fn list_relations(&self) -> CoreResult<Vec<RelationEdge>> {
-        read_all(&self.db, T_RELATIONS)
+        read_all_with(&self.db, T_RELATIONS, dec_relation_compat)
     }
 
     pub fn upsert_gold_sample(&self, sample: GoldSample) -> CoreResult<()> {
@@ -1173,6 +1575,9 @@ impl ProjectDb {
             t1.insert(step1.scene_id.as_str(), s1_bytes.as_slice())?;
             let mut ts = wtx.open_table(T_SCENES)?;
             ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+            let _ = wtx
+                .open_table(EDITORIAL)?
+                .remove(lease_storage_key(&format!("{}|step1", scene.id)).as_str());
         }
         wtx.commit()?;
         Ok(scene)
@@ -1239,6 +1644,10 @@ impl ProjectDb {
             wtx.open_table(T_STEP4)?.remove(key.as_str())?;
             let mut ts = wtx.open_table(T_SCENES)?;
             ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+            let _ = wtx.open_table(EDITORIAL)?.remove(
+                lease_storage_key(&format!("{}|step2|{}", scene.id, step2.target_lang.as_str()))
+                    .as_str(),
+            );
         }
         wtx.commit()?;
         Ok(scene)
@@ -1358,6 +1767,17 @@ impl ProjectDb {
             t3.insert(key.as_str(), s3_bytes.as_slice())?;
             let mut ts = wtx.open_table(T_SCENES)?;
             ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+            let mut te = wtx.open_table(EDITORIAL)?;
+            for step_lbl in ["blind", "step3"] {
+                let _ = te.remove(
+                    lease_storage_key(&format!(
+                        "{}|{step_lbl}|{}",
+                        scene.id,
+                        audit.target_lang.as_str()
+                    ))
+                    .as_str(),
+                );
+            }
         }
         wtx.commit()?;
         Ok(scene)
@@ -1440,6 +1860,89 @@ impl ProjectDb {
             t2.insert(key.as_str(), s2_bytes.as_slice())?;
             let mut ts = wtx.open_table(T_SCENES)?;
             ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
+            let _ = wtx.open_table(EDITORIAL)?.remove(
+                lease_storage_key(&format!(
+                    "{}|step4|{}",
+                    scene.id,
+                    tiebreak.target_lang.as_str()
+                ))
+                .as_str(),
+            );
+        }
+        wtx.commit()?;
+        Ok(scene)
+    }
+
+    /// Reject an existing draft (including an already Reviewed/Audited scene) from human HTML TSV review,
+    /// archiving the draft into `previous/` and returning the scene to `Step1Done` with `Step3Audit` feedback.
+    pub fn reject_for_editorial_revision(
+        &self,
+        scene_id: &str,
+        lang: TargetLang,
+        feedback: &str,
+        reviewer_model: &str,
+    ) -> CoreResult<Scene> {
+        let mut scene = self.get_scene(scene_id)?;
+        let draft = self.get_step2(scene_id, lang)?.ok_or_else(|| {
+            CoreError::GateViolation(format!(
+                "cannot record editorial rejection for '{scene_id}' ({}) without Step 2 draft",
+                lang.as_str()
+            ))
+        })?;
+        let first_line_id = scene
+            .lines
+            .first()
+            .map(|l| l.line_id.clone())
+            .unwrap_or_else(|| "L1".into());
+        let note = if feedback.trim().is_empty() {
+            "Ajuste solicitado na revisão editorial HTML."
+        } else {
+            feedback.trim()
+        };
+        let rejection = Step3Audit {
+            scene_id: scene_id.to_string(),
+            target_lang: lang,
+            approved: false,
+            has_real_conflict: false,
+            issues: vec![AuditIssue {
+                line_id: first_line_id,
+                kind: "editorial_review".into(),
+                detail: note.to_string(),
+                blocks_approval: true,
+            }],
+            summary: note.to_string(),
+            model_used: reviewer_model.to_string(),
+            created_at: Utc::now(),
+        };
+        scene.state_by_lang.insert(lang, SceneState::Step1Done);
+        let key = lang_key(scene_id, lang);
+        let archive = format!(
+            "history/{}/{}/{}",
+            scene_id,
+            Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            lang.as_str()
+        );
+        let history = (
+            &draft,
+            self.get_lint(scene_id, lang)?,
+            self.get_step3(scene_id, lang)?,
+            self.get_step4(scene_id, lang)?,
+        );
+        let wtx = self.db.begin_write()?;
+        {
+            let mut te = wtx.open_table(EDITORIAL)?;
+            te.insert(archive.as_str(), enc(&history)?.as_slice())?;
+            te.insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
+            for step_lbl in ["step2", "blind", "step3", "step4"] {
+                let _ = te.remove(
+                    lease_storage_key(&format!("{scene_id}|{step_lbl}|{}", lang.as_str())).as_str(),
+                );
+            }
+            wtx.open_table(T_STEP4)?.remove(key.as_str())?;
+            wtx.open_table(T_STEP3)?
+                .insert(key.as_str(), enc(&rejection)?.as_slice())?;
+            wtx.open_table(T_SCENES)?
+                .insert(scene.id.as_str(), enc(&scene)?.as_slice())?;
         }
         wtx.commit()?;
         Ok(scene)
@@ -1937,6 +2440,11 @@ fn merge_bibles(series: &BibleData, game: &BibleData) -> BibleData {
             series.en_contractions_policy.clone()
         } else {
             game.en_contractions_policy.clone()
+        },
+        pt_register_policy: if game.pt_register_policy.is_empty() {
+            series.pt_register_policy.clone()
+        } else {
+            game.pt_register_policy.clone()
         },
         cjk_honorifics_policy: if game.cjk_honorifics_policy.is_empty() {
             series.cjk_honorifics_policy.clone()

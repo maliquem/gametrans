@@ -6,14 +6,23 @@ use gt_core::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     hash::{BuildHasher, RandomState},
     path::Path,
 };
 
 type Fingerprints = BTreeMap<String, String>;
 
+fn s1_key(scene_id: &str) -> String {
+    format!("s1|{scene_id}")
+}
+
+fn lang_fp_key(scene_id: &str, lang: TargetLang) -> String {
+    format!("lang|{scene_id}|{}", lang.as_str())
+}
+
 fn snapshot(db: &ProjectDb) -> Result<Fingerprints> {
+    let meta = db.get_meta()?;
     let all = db.list_scenes()?;
     let k = db.merged_knowledge()?;
     let mut map = Fingerprints::default();
@@ -23,43 +32,155 @@ fn snapshot(db: &ProjectDb) -> Result<Fingerprints> {
         };
         let ctx = route_context(db, &all, sc, &k, Some(&s1))?;
         let b = &k.bible;
-        let data = json!([
+
+        // 1. Shared Step 1 fingerprint (source lines, arc, core Bible, paired glossary, base voices/relations/callbacks).
+        let base_voices: Vec<_> = ctx
+            .active_voices
+            .iter()
+            .map(|v| {
+                (
+                    &v.speaker_id,
+                    &v.display_name_en,
+                    &v.display_name_pt,
+                    &v.pronouns_cjk,
+                    &v.formality,
+                    &v.cadence,
+                    &v.notes,
+                )
+            })
+            .collect();
+        let base_relations: Vec<_> = ctx
+            .active_relations
+            .iter()
+            .map(|r| {
+                (
+                    &r.from_speaker,
+                    &r.to_speaker,
+                    &r.arc_id,
+                    &r.tone,
+                    &r.address_en,
+                    &r.address_pt,
+                    &r.notes,
+                )
+            })
+            .collect();
+        let s1_data = json!([
             sc.lines,
             sc.arc_id,
             sc.category,
             ctx.cacheable_bible_core,
             ctx.arc_tone,
             ctx.matched_glossary,
-            ctx.variants,
-            ctx.active_voices,
-            ctx.active_relations,
+            base_voices,
+            base_relations,
             ctx.active_callbacks,
-            ctx.matched_gold_samples,
             ctx.prev_scene_tail
                 .as_ref()
                 .map(|p| (&p.scene_id, &p.last_lines)),
-            b.forbidden_anachronisms_en,
-            b.forbidden_anachronisms_pt,
-            b.custom_slop_blacklist_en,
-            b.custom_slop_blacklist_pt
         ]);
-        map.insert(sc.id.clone(), blake3_hex(&data.to_string()));
+        map.insert(s1_key(&sc.id), blake3_hex(&s1_data.to_string()));
+
+        // 2. Per-language Step 2/3 fingerprint (changing PT-BR variants/slop/gold/pronouns never discards EN or Step 1!).
+        for &lang in &meta.target_langs {
+            let lang_variants: Vec<_> = ctx.variants.iter().filter(|v| v.lang == lang).collect();
+            let lang_golds: Vec<_> = ctx
+                .matched_gold_samples
+                .iter()
+                .map(|g| match lang {
+                    TargetLang::En => (&g.id, &g.mood_tag, &g.source_excerpt, &g.en_gold, &g.why_it_works),
+                    TargetLang::PtBr => (&g.id, &g.mood_tag, &g.source_excerpt, &g.pt_br_gold, &g.why_it_works),
+                })
+                .collect();
+            let lang_voice_ext: Vec<_> = ctx
+                .active_voices
+                .iter()
+                .map(|v| match lang {
+                    TargetLang::En => json!([
+                        &v.speaker_id,
+                        &v.vocabulary,
+                        &v.verbal_tics,
+                        &v.signature_lines_en,
+                        &v.uses_en_contractions,
+                        &v.grammatical_gender,
+                    ]),
+                    TargetLang::PtBr => json!([
+                        &v.speaker_id,
+                        &v.vocabulary,
+                        &v.verbal_tics,
+                        &v.signature_lines_pt,
+                        &v.uses_pt_oral_reductions,
+                        &v.grammatical_gender,
+                    ]),
+                })
+                .collect();
+            let lang_rel_ext: Vec<_> = ctx
+                .active_relations
+                .iter()
+                .map(|r| match lang {
+                    TargetLang::En => (&r.from_speaker, &r.to_speaker, None::<&String>),
+                    TargetLang::PtBr => (&r.from_speaker, &r.to_speaker, r.pt_address_pronoun.as_ref()),
+                })
+                .collect();
+            let (anach, slop) = match lang {
+                TargetLang::En => (&b.forbidden_anachronisms_en, &b.custom_slop_blacklist_en),
+                TargetLang::PtBr => (&b.forbidden_anachronisms_pt, &b.custom_slop_blacklist_pt),
+            };
+            let l_data = json!([
+                lang_variants,
+                lang_golds,
+                lang_voice_ext,
+                lang_rel_ext,
+                anach,
+                slop,
+            ]);
+            map.insert(lang_fp_key(&sc.id, lang), blake3_hex(&l_data.to_string()));
+        }
     }
     Ok(map)
 }
 
 pub fn track(db: &ProjectDb) -> Result<Vec<String>> {
     let old: Fingerprints = db.editorial("impact")?.unwrap_or_default();
+    let meta = db.get_meta()?;
+    let all = db.list_scenes()?;
     let mut current = snapshot(db)?;
-    let affected: Vec<_> = current
-        .iter()
-        .filter(|(id, hash)| old.get(*id).is_some_and(|v| v != *hash))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if !affected.is_empty() {
-        db.reopen_editorial(&affected)?;
-        for id in &affected {
-            current.remove(id);
+
+    let mut full_reopen: Vec<String> = Vec::new();
+    let mut lang_reopen: Vec<(String, TargetLang)> = Vec::new();
+    let mut affected_set: BTreeSet<String> = BTreeSet::new();
+
+    for sc in &all {
+        let sk = s1_key(&sc.id);
+        let Some(cur_s1) = current.get(&sk) else {
+            continue;
+        };
+        if old.get(&sk).is_some_and(|prev| prev != cur_s1) {
+            full_reopen.push(sc.id.clone());
+            affected_set.insert(sc.id.clone());
+            continue;
+        }
+        for &lang in &meta.target_langs {
+            let lk = lang_fp_key(&sc.id, lang);
+            if let Some(cur_l) = current.get(&lk)
+                && old.get(&lk).is_some_and(|prev| prev != cur_l)
+            {
+                lang_reopen.push((sc.id.clone(), lang));
+                affected_set.insert(sc.id.clone());
+            }
+        }
+    }
+
+    let affected: Vec<String> = affected_set.into_iter().collect();
+    if !full_reopen.is_empty() || !lang_reopen.is_empty() {
+        db.reopen_editorial_selective(&full_reopen, &lang_reopen)?;
+        for id in &full_reopen {
+            current.remove(&s1_key(id));
+            for &lang in &meta.target_langs {
+                current.remove(&lang_fp_key(id, lang));
+            }
+        }
+        for (id, lang) in &lang_reopen {
+            current.remove(&lang_fp_key(id, *lang));
         }
         db.save_editorial("last_impact", &affected)?;
     }
@@ -87,8 +208,16 @@ fn required<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 
 pub fn run(dir: &Path, args: Value) -> Result<Value> {
-    let db = ProjectDb::open(crate::ops::project_db_path(dir))?;
     let action = required(&args, "action")?;
+    if action == "import_tsv" {
+        let tsv = Path::new(required(&args, "tsv_path")?);
+        let lang = args
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .and_then(TargetLang::parse);
+        return crate::ops::op_review_editorial_import_tsv(dir, tsv, lang);
+    }
+    let db = ProjectDb::open(crate::ops::project_db_path(dir))?;
     let mut cfg: EditorialSettings = db.editorial("settings")?.unwrap_or_default();
     if action == "settings" {
         return Ok(json!(cfg));
@@ -139,6 +268,8 @@ pub fn run(dir: &Path, args: Value) -> Result<Value> {
         let mut reopened = track(&db)?;
         db.save_editorial("settings", &cfg)?;
         reopened.extend(track(&db)?);
+        reopened.sort();
+        reopened.dedup();
         return Ok(json!({"settings":cfg,"reopened":reopened}));
     }
     if matches!(action, "ballot" | "score" | "result") {

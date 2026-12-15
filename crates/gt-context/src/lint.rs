@@ -1,4 +1,4 @@
-use crate::compiler::match_glossary;
+use crate::compiler::{match_callbacks, match_glossary};
 use crate::scanner::extract_tags;
 use aho_corasick::AhoCorasickBuilder;
 use chrono::Utc;
@@ -182,6 +182,11 @@ pub struct LintConfig {
     pub allow_eastern_chars: BTreeSet<char>,
     /// Allow fullwidth ASCII (`U+FF01..=U+FF5E`) when the game renders Shift-JIS zenkaku Latin.
     pub allow_fullwidth_ascii: bool,
+    /// Optional active `InsertionProfile` + project root so `lint_scene` enforces the exact same
+    /// box/page/byte/tag-order/codec rules as `insert_prepare`.
+    pub insertion_profile: Option<(crate::insert::InsertionProfile, std::path::PathBuf)>,
+    /// Optional per-slot overrides loaded alongside `insertion_profile`.
+    pub insertion_slots: Vec<crate::insert::SlotOverride>,
 }
 
 impl Default for LintConfig {
@@ -193,6 +198,8 @@ impl Default for LintConfig {
             ignored_tags: BTreeSet::new(),
             allow_eastern_chars: BTreeSet::new(),
             allow_fullwidth_ascii: false,
+            insertion_profile: None,
+            insertion_slots: Vec::new(),
         }
     }
 }
@@ -319,56 +326,89 @@ pub fn lint_scene(
     let mut failing_ids: BTreeSet<String> = BTreeSet::new();
     let mut scene_crutches: BTreeMap<String, u32> = BTreeMap::new();
 
-    // Build case-insensitive slop & anachronism automatons once per scene.
-    let mut slop_patterns: Vec<String> = match lang {
+    // Build full Unicode case-folded slop & anachronism automatons once per scene
+    // (catches accented uppercase sentence starters in PT-BR such as "É um testemunho", "Às vezes", "Óbvio").
+    let mut raw_slop: Vec<String> = match lang {
         TargetLang::En => BUILTIN_SLOP_EN.iter().map(|s| (*s).to_string()).collect(),
         TargetLang::PtBr => BUILTIN_SLOP_PT.iter().map(|s| (*s).to_string()).collect(),
     };
     match lang {
         TargetLang::En => {
-            slop_patterns.extend(knowledge.bible.custom_slop_blacklist_en.iter().cloned());
-            slop_patterns.extend(knowledge.bible.forbidden_anachronisms_en.iter().cloned());
+            raw_slop.extend(knowledge.bible.custom_slop_blacklist_en.iter().cloned());
+            raw_slop.extend(knowledge.bible.forbidden_anachronisms_en.iter().cloned());
         }
         TargetLang::PtBr => {
-            slop_patterns.extend(knowledge.bible.custom_slop_blacklist_pt.iter().cloned());
-            slop_patterns.extend(knowledge.bible.forbidden_anachronisms_pt.iter().cloned());
+            raw_slop.extend(knowledge.bible.custom_slop_blacklist_pt.iter().cloned());
+            raw_slop.extend(knowledge.bible.forbidden_anachronisms_pt.iter().cloned());
         }
     }
-    slop_patterns.retain(|s| !s.is_empty());
+    let slop_patterns: Vec<String> = raw_slop
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let slop_ac = if slop_patterns.is_empty() {
         None
     } else {
         AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(&slop_patterns)
             .ok()
     };
 
-    let crutch_list = match lang {
+    let crutch_patterns: Vec<String> = match lang {
         TargetLang::En => CRUTCHES_EN,
         TargetLang::PtBr => CRUTCHES_PT,
-    };
+    }
+    .iter()
+    .map(|s| s.to_lowercase())
+    .collect();
     let crutch_ac = AhoCorasickBuilder::new()
-        .ascii_case_insensitive(true)
         .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-        .build(crutch_list)
+        .build(&crutch_patterns)
         .ok();
+
+    // When an InsertionProfile is attached, run unified box/tag-order/codec/byte checks once for the scene.
+    let profile_delegated = if let Some((ref profile, ref base_dir)) = cfg.insertion_profile
+        && let Ok(issues) = crate::insert::lint_scene_against_profile(
+            profile,
+            base_dir,
+            scene,
+            lang,
+            translations,
+            &cfg.insertion_slots,
+            cfg.font.clone(),
+        )
+    {
+        for iss in issues {
+            if iss.severity == IssueSeverity::Error {
+                failing_ids.insert(iss.line_id.clone());
+                hard_errors.push(iss);
+            } else {
+                style_warnings.push(iss);
+            }
+        }
+        true
+    } else {
+        false
+    };
 
     for line in &scene.lines {
         let Some(target) = translations.get(&line.line_id) else {
-            hard_errors.push(LintIssue {
-                line_id: line.line_id.clone(),
-                code: "MISSING_LINE".into(),
-                severity: IssueSeverity::Error,
-                message: "Translated line is missing".into(),
-                suggestion: None,
-            });
-            failing_ids.insert(line.line_id.clone());
+            if !profile_delegated {
+                hard_errors.push(LintIssue {
+                    line_id: line.line_id.clone(),
+                    code: "MISSING_LINE".into(),
+                    severity: IssueSeverity::Error,
+                    message: "Translated line is missing".into(),
+                    suggestion: None,
+                });
+                failing_ids.insert(line.line_id.clone());
+            }
             continue;
         };
 
-        if target.trim().is_empty() && !line.source.trim().is_empty() {
+        if !profile_delegated && target.trim().is_empty() && !line.source.trim().is_empty() {
             hard_errors.push(LintIssue {
                 line_id: line.line_id.clone(),
                 code: "EMPTY_TRANSLATION".into(),
@@ -380,6 +420,7 @@ pub fn lint_scene(
             continue;
         }
 
+        if !profile_delegated {
         // 1. Exact control tag / placeholder parity (excluding profile-ignored layout tags).
         let mut src_tags = if line.tags.is_empty() {
             extract_tags(&line.source)
@@ -511,6 +552,8 @@ pub fn lint_scene(
             }
         }
 
+        } // end if !profile_delegated
+
         // 4. Glossary & Series-locked term compliance check.
         let hit_terms = match_glossary(&line.source, &knowledge.glossary);
         let low_target = strip_tags(target).to_lowercase();
@@ -560,11 +603,42 @@ pub fn lint_scene(
             }
         }
 
-        // 5. Anti-AI-slop & forbidden anachronisms (0-token, whole-word boundary).
+        // 4b. Narrative callback / cross-game echo verification.
+        if !knowledge.callbacks.is_empty() {
+            for cb in match_callbacks(&line.source, &knowledge.callbacks) {
+                if cb.origin_scene_id == scene.id {
+                    continue;
+                }
+                let canon = match lang {
+                    TargetLang::En => cb.canonical_en.trim(),
+                    TargetLang::PtBr => cb.canonical_pt_br.trim(),
+                };
+                if canon.is_empty() {
+                    continue;
+                }
+                let canon_low = canon.to_lowercase();
+                if !low_target.contains(&canon_low) {
+                    style_warnings.push(LintIssue {
+                        line_id: line.line_id.clone(),
+                        code: "CALLBACK_ECHO_DIVERGENCE".into(),
+                        severity: IssueSeverity::Warning,
+                        message: format!(
+                            "Callback ({:?}, origin '{}') expects canonical echo '{}'",
+                            cb.kind, cb.origin_scene_id, canon
+                        ),
+                        suggestion: Some(format!("Echo '{}' if contextually appropriate ({}).", canon, cb.notes)),
+                    });
+                }
+            }
+        }
+
+        let lower_full_target = target.to_lowercase();
+
+        // 5. Anti-AI-slop & forbidden anachronisms (0-token, Unicode case-folded, whole-word boundary).
         if let Some(ac) = &slop_ac {
-            for m in ac.find_iter(target) {
+            for m in ac.find_iter(&lower_full_target) {
                 let pat = &slop_patterns[m.pattern().as_usize()];
-                if !word_boundary_ok(target, m.start(), m.end(), pat) {
+                if !word_boundary_ok(&lower_full_target, m.start(), m.end(), pat) {
                     continue;
                 }
                 let issue = LintIssue {
@@ -587,11 +661,11 @@ pub fn lint_scene(
             }
         }
 
-        // 6. Sliding-window crutch repetition tracker (whole-word boundary so "watch"/"catch" never hit "tch").
+        // 6. Sliding-window crutch repetition tracker (Unicode case-folded, whole-word boundary so "watch"/"catch" never hit "tch").
         if let Some(ac) = &crutch_ac {
-            for m in ac.find_iter(target) {
-                let pat = crutch_list[m.pattern().as_usize()];
-                if !word_boundary_ok(target, m.start(), m.end(), pat) {
+            for m in ac.find_iter(&lower_full_target) {
+                let pat = crutch_patterns[m.pattern().as_usize()].as_str();
+                if !word_boundary_ok(&lower_full_target, m.start(), m.end(), pat) {
                     continue;
                 }
                 let phrase = pat.to_string();

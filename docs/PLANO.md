@@ -72,3 +72,11 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 - Backup: o zip é relido e comparado por BLAKE3 antes de valer.
 - `backup_restore`: confere o pacote e desempacota só em pasta nova ou vazia; o banco guarda caminhos absolutos, então o projeto precisa voltar à pasta de origem.
 - Opções ligadas por padrão na CLI aceitam `=false` (ex.: `--auto-backup=false`).
+
+## 6. Refinamentos Multi-Agente & Qualidade Editorial (2026-12-15)
+
+- **Continuidade ativa por padrão:** `route_context` propaga `approved_memory` automaticamente entre cenas do mesmo arquivo/arco mesmo sem `editorial.parents` explícito, e `PrevSceneTail` entrega também as últimas falas traduzidas (`translated_last_lines`) da cena anterior.
+- **Metadados estruturados PT-BR:** `pt_register_policy` em `BibleData`, `grammatical_gender` e `uses_pt_oral_reductions` em `VoiceProfile`, e `pt_address_pronoun` em `RelationEdge` (com decodificadores `postcard` retrocompatíveis em `series.redb` e `project.redb`).
+- **Orquestração multi-agente sem colisão:** `gametrans mcp --profile <full|editorial|textures|fmv|insert>`, pool `Arc<Database>` em sessão MCP + retry anti-lock, leases atômicos (`agent_id` + `lease_secs`) e pull em lote (`limit`) em `scene_next`, e sync debounced de `inventario.md`.
+- **Ciclos fechados (TSV Editorial & Batch JSONL):** `review_editorial_html` com decisão por idioma (`en`/`pt-BR`), hash anti-stale `draft_hash` e importação via `import_tsv_path` / `gametrans review-import-tsv` / `editorial(action=import_tsv)`; `batch_run(mode=import_jsonl)` ingerindo respostas Gemini, Anthropic e OpenAI Batch API pelas travas anti-atalho.
+- **Lint unificado, OCR tight, MATTR e prefixo cacheável:** `lint_scene` aplica diretamente `InsertionProfile` (`ordered_tags`, `max_bytes`, `speaker_line_cost`, `.tbl`, `page_token`), case-folding Unicode completo em PT-BR e verificação de `CallbackEntry`; `gt-ocr` usa `b.w` da `TextBBox`; `scanner` fatia arquivos planos `>40` linhas; `vitality_report` remove tags e calcula `mattr_100`; `editorial::track` reabre seletivamente apenas o idioma alterado; `prompts` posicionam `GAME BIBLE CORE` no prefixo estático e `Step 3` escala para `writer` + paridade EN/PT-BR em `is_key_scene`.
