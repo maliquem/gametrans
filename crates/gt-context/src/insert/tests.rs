@@ -323,6 +323,25 @@ fn binary_patch_pointer_table_dedup_reserved_and_fixed_slots() {
     let sp1 = u32::from_le_bytes(seq_out[4..8].try_into().unwrap()) as usize;
     assert_eq!(&seq_out[sp1..sp1 + 2], b"2\0", "slot 1 must be L2, not L10");
 
+    // Lines without a prepared entry keep their original bytes: not cleared, not reused as free space.
+    let one = vec![make_entry("L1", b"Hi\0")];
+    let keep_target = TargetSpec {
+        id: "keep".into(),
+        kind: "pointer_table".into(),
+        pointer_kind: "u32_le".into(),
+        align: 1,
+        clear_old_byte: Some(0),
+        regions: vec![ByteRange { start: 8, end: 64 }],
+        ..Default::default()
+    };
+    let keep_slots = vec![
+        SlotOverride { line_id: "KEPT".into(), pointer_offset: Some(4), orig_offset: Some(8), orig_len: Some(8), ..Default::default() },
+        SlotOverride { line_id: "L1".into(), pointer_offset: Some(0), orig_offset: Some(16), orig_len: Some(8), ..Default::default() },
+    ];
+    let (kept, _) = apply_binary_target(&keep_target, &src, &keep_slots, &PreparedIndex::build(&one)).unwrap();
+    assert!(kept[4..16].iter().all(|&b| b == 0xAA), "untranslated line lost its text or pointer");
+    assert_eq!(&kept[16..24], b"Hi\0\0\0\0\0\0");
+
     // Fixed slot overflow fails loudly.
     target.kind = "fixed_slots".into();
     let bad_slots = vec![SlotOverride {
@@ -356,6 +375,7 @@ fn regressions_scene_collision_crlf_tbl_override_dte_tags_and_default_box() {
     assert_eq!(&r_tag.bytes[0..2], &[0x80, 0x00]); // outside uses DTE
     assert_ne!(&r_tag.bytes[6..8], &[0x80, 0x00]); // inside <hero> stays literal 'h' (0300)
     assert_eq!(&r_tag.bytes[6..8], &[0x03, 0x00]);
+    assert_eq!(codec.tags_without_code("he <hero>"), ["<hero>"]);
 
     // #1, #2, #9: identical L0001 across 2 scenes stay isolated, crlf does not add phantom \r px,
     // and explicit box_name = "default" bypasses dialogue category box.
@@ -423,4 +443,16 @@ fn regressions_scene_collision_crlf_tbl_override_dte_tags_and_default_box() {
     assert!(!rep7.counts_by_code.contains_key("WIDTH_OVERFLOW"), "{:?}", rep7.issues);
     assert!(rep7.counts_by_code.contains_key("LINE_OVERFLOW"));
     assert_eq!(ent7[0].line_count, 3);
+}
+
+#[test]
+fn slot_list_keeps_file_order_and_rows_without_id() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path().join("slots.json");
+    let ids = |raw: &str| -> Vec<String> {
+        fs::write(&p, raw).unwrap();
+        load_slot_list(&p).unwrap().into_iter().map(|s| s.line_id).collect()
+    };
+    assert_eq!(ids(r#"{"L1":{},"L2":{},"L10":{}}"#), ["L1", "L2", "L10"]);
+    assert_eq!(ids(r#"[{"id":"L1"},{},{"line_id":"L3"}]"#), ["L1", "", "L3"]);
 }

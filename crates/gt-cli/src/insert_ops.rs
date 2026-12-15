@@ -3,7 +3,7 @@ use crate::ops::{font_metrics_path, project_db_path};
 use anyhow::{Context, Result, anyhow, bail};
 use gt_context::FontMetrics;
 use gt_context::insert::{
-    GlobalGateContext, InsertionProfile, PRESET_NAMES, PreparedEntry, PreparedIndex, SlotOverride,
+    ByteRange, GlobalGateContext, InsertionProfile, PRESET_NAMES, PreparedEntry, PreparedIndex, SlotOverride,
     TextCodec, TranslationLookup, apply_binary_target, apply_json_map, audit_corpus_glyphs,
     build_effective_font, build_glyph_remap, evaluate_project_risks, expand_hex_slot_range,
     insertion_dir, insertion_profile_path, is_safe_id, load_profile_merged, load_slot_list,
@@ -708,6 +708,15 @@ fn blake3_file(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+struct PatchedFile {
+    src: PathBuf,
+    dst: PathBuf,
+    /// `None` for `json_map` targets, which never share their output.
+    compression: Option<String>,
+    bytes: Vec<u8>,
+    written: Vec<ByteRange>,
+}
+
 pub fn op_insert_apply(
     project_dir: &Path,
     lang: TargetLang,
@@ -758,11 +767,22 @@ pub fn op_insert_apply(
         }
     }
 
+    // Targets that share an output file patch it in sequence; nothing reaches disk until all succeed.
+    let mut patched_files: Vec<PatchedFile> = Vec::new();
     let mut results = Vec::new();
     for target in &profile.targets {
         if let Some(ref flt) = filter
             && !flt.contains(&target.id)
         {
+            let out = resolve_rel_path(project_dir, &target.output_file);
+            if let Some(t) = profile.targets.iter().find(|t| {
+                flt.contains(&t.id) && same_canonical_path(&resolve_rel_path(project_dir, &t.output_file), &out)
+            }) {
+                bail!(
+                    "targets '{}' and '{}' share output {}: apply both in the same run, or the one left out loses its patches",
+                    t.id, target.id, out.display()
+                );
+            }
             continue;
         }
         if !is_safe_id(&target.id) {
@@ -776,6 +796,19 @@ pub fn op_insert_apply(
                 target.id, src.display()
             );
         }
+        let earlier = patched_files.iter().position(|p| same_canonical_path(&p.dst, &dst));
+        if let Some(i) = earlier {
+            let p = &patched_files[i];
+            if target.kind == "json_map"
+                || p.compression.as_deref() != Some(target.compression.as_str())
+                || !same_canonical_path(&p.src, &src)
+            {
+                bail!(
+                    "target '{}' shares output {} with another target but not its source_file, compression or kind",
+                    target.id, dst.display()
+                );
+            }
+        }
         if target.kind == "json_map" {
             let src_txt = if src.is_file() {
                 fs::read_to_string(&src)?
@@ -784,15 +817,19 @@ pub fn op_insert_apply(
             };
             let layout = target.json_layout.as_deref().unwrap_or("nested");
             let (out_txt, rep) = apply_json_map(&target.id, &src_txt, layout, &entries)?;
-            if !dry_run {
-                atomic_write(&dst, out_txt.as_bytes())?;
-            }
             results.push(json!({
                 "report": rep,
                 "output_file": dst.to_string_lossy(),
                 "dry_run": dry_run,
                 "blake3": blake3::hash(out_txt.as_bytes()).to_hex().to_string(),
             }));
+            patched_files.push(PatchedFile {
+                src,
+                dst,
+                compression: None,
+                bytes: out_txt.into_bytes(),
+                written: Vec::new(),
+            });
             continue;
         }
 
@@ -801,11 +838,18 @@ pub fn op_insert_apply(
             .as_deref()
             .ok_or_else(|| anyhow!("binary target '{}' requires slot_map_path", target.id))?;
         let slots: Vec<SlotOverride> = load_slot_list(&resolve_rel_path(project_dir, slot_p))?;
-        let raw_src = fs::read(&src)
-            .with_context(|| format!("target '{}': reading {}", target.id, src.display()))?;
+        let raw_src = match earlier {
+            Some(i) => patched_files[i].bytes.clone(),
+            None => fs::read(&src)
+                .with_context(|| format!("target '{}': reading {}", target.id, src.display()))?,
+        };
         let work_src = decompress_by_name(&target.compression, &raw_src)
             .with_context(|| format!("target '{}': decompressing ({})", target.id, target.compression))?;
-        let (patched_work, rep) = apply_binary_target(target, &work_src, &slots, &by_id)?;
+        let mut guarded = target.clone();
+        if let Some(i) = earlier {
+            guarded.reserved_ranges.extend_from_slice(&patched_files[i].written);
+        }
+        let (patched_work, rep) = apply_binary_target(&guarded, &work_src, &slots, &by_id)?;
         let final_bytes = compress_and_verify_roundtrip(&target.compression, &patched_work)
             .with_context(|| format!("target '{}': compressing ({})", target.id, target.compression))?;
         if let Some(mc) = target.max_compressed_size
@@ -816,9 +860,6 @@ pub fn op_insert_apply(
                 target.id, final_bytes.len(), mc
             );
         }
-        if !dry_run {
-            atomic_write(&dst, &final_bytes)?;
-        }
         results.push(json!({
             "report": rep,
             "compression": target.compression,
@@ -827,6 +868,24 @@ pub fn op_insert_apply(
             "dry_run": dry_run,
             "blake3": blake3::hash(&final_bytes).to_hex().to_string(),
         }));
+        match earlier {
+            Some(i) => {
+                patched_files[i].bytes = final_bytes;
+                patched_files[i].written.extend(rep.written_ranges);
+            }
+            None => patched_files.push(PatchedFile {
+                src,
+                dst,
+                compression: Some(target.compression.clone()),
+                bytes: final_bytes,
+                written: rep.written_ranges,
+            }),
+        }
+    }
+    if !dry_run {
+        for p in &patched_files {
+            atomic_write(&p.dst, &p.bytes)?;
+        }
     }
 
     let rep_path = insertion_dir(project_dir).join(format!("apply_report_{}.json", lang.as_str()));
@@ -868,7 +927,8 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
         .as_deref()
         .map(insertion_profile_path)
         .filter(|p| p.is_file())
-        .and_then(|p| load_profile_merged(&p).ok())
+        .map(|p| load_profile_merged(&p))
+        .transpose()?
         .and_then(|p| p.disc);
 
     match args.action.as_str() {

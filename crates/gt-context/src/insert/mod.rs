@@ -147,20 +147,46 @@ pub fn load_slot_list(path: &Path) -> Result<Vec<SlotOverride>> {
             {
                 slot.line_id = id.to_string();
             }
-            if !slot.line_id.is_empty() {
-                out.push(slot);
-            }
+            // A slot without an id still occupies its row of a sequential pointer table.
+            out.push(slot);
         }
         return Ok(out);
     }
-    if let Some(obj) = val.as_object() {
-        for (k, v) in obj {
-            let mut slot: SlotOverride = serde_json::from_value(v.clone())?;
+    if val.is_object() {
+        let OrderedSlots(named) = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing slot map {}", path.display()))?;
+        for (k, mut slot) in named {
             if slot.line_id.is_empty() {
-                slot.line_id = k.clone();
+                slot.line_id = k;
             }
             out.push(slot);
         }
     }
     Ok(out)
+}
+
+/// `{ "L1": {...}, "L2": {...} }` in file order (`serde_json::Value` would sort "L10" before "L2").
+struct OrderedSlots(Vec<(String, SlotOverride)>);
+
+impl<'de> serde::Deserialize<'de> for OrderedSlots {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct InOrder;
+        impl<'de> serde::de::Visitor<'de> for InOrder {
+            type Value = OrderedSlots;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of line_id to slot")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OrderedSlots, A::Error> {
+                let mut v = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    v.push(entry);
+                }
+                Ok(OrderedSlots(v))
+            }
+        }
+        d.deserialize_map(InOrder)
+    }
 }

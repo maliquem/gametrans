@@ -703,6 +703,17 @@ fn process_single_line(
         apply_line_endings(&wrapped.text, &norm_cfg.line_endings)
     };
     let enc_res = rt.codec_for(profile, &enc_kind)?.encode_and_verify(&text_to_encode)?;
+    let literal_tags = rt.codec_for(profile, &enc_kind)?.tags_without_code(&text_to_encode);
+    if !literal_tags.is_empty() {
+        // Only a warning: engines that parse printf-style tags at run time do want the letters.
+        flag(
+            "UNMAPPED_TAG",
+            IssueSeverity::Warning,
+            false,
+            format!("No .tbl code for {literal_tags:?}: the game will show the tag as plain text"),
+            Some("Add HEX=<TAG> to the .tbl or to encoding.extra_entries, unless the engine reads the tag as text.".into()),
+        );
+    }
     let mut full_bytes = Vec::with_capacity(prefix.len() + enc_res.bytes.len() + suffix.len());
     full_bytes.extend_from_slice(&prefix);
     full_bytes.extend_from_slice(&enc_res.bytes);

@@ -18,6 +18,9 @@ pub struct TargetApplyReport {
     pub orig_size: usize,
     pub new_size: usize,
     pub verified_readback: usize,
+    /// Bytes this target owns in the output, off limits to the next target patching the same file.
+    #[serde(skip)]
+    pub written_ranges: Vec<ByteRange>,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +274,7 @@ fn apply_fixed_slots(
     let mut written = 0usize;
     let mut bytes_written = 0usize;
     let mut checks: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut written_ranges = Vec::new();
     for slot in slots {
         let lid = &slot.line_id;
         let Some(entry) = prepared.resolve(slot, &target.id)? else {
@@ -299,6 +303,7 @@ fn apply_fixed_slots(
         check_not_reserved(off, cap, &target.reserved_ranges, lid)?;
         out[off..off + bytes.len()].copy_from_slice(&bytes);
         out[off + bytes.len()..end].fill(target.pad_byte);
+        written_ranges.push(ByteRange { start: off, end });
         written += 1;
         bytes_written += bytes.len();
         checks.push((off, bytes));
@@ -322,6 +327,7 @@ fn apply_fixed_slots(
             orig_size,
             new_size: out.len(),
             verified_readback: checks.len(),
+            written_ranges,
         },
     ))
 }
@@ -355,21 +361,32 @@ fn apply_relocatable(
         None
     };
 
+    // Lines that stay as they are keep their original text: never clear it, never allocate over it.
+    let mut reserved = target.reserved_ranges.clone();
+    let mut replaced = Vec::new();
+    for slot in slots {
+        if let (Some(start), Some(len)) = (slot.orig_offset, slot.orig_len)
+            && let Some(end) = start.checked_add(len)
+        {
+            if prepared.resolve(slot, &target.id)?.is_some() {
+                replaced.push((start, len, end));
+            } else {
+                reserved.push(ByteRange { start, end });
+            }
+        }
+    }
     if let Some(fill) = target.clear_old_byte {
-        for slot in slots {
-            if let (Some(oo), Some(ol)) = (slot.orig_offset, slot.orig_len)
-                && let Some(end) = oo.checked_add(ol)
-                && end <= out.len()
-                && check_not_reserved(oo, ol, &target.reserved_ranges, &slot.line_id).is_ok()
-            {
-                out[oo..end].fill(fill);
+        for (start, len, end) in replaced {
+            if end <= out.len() && find_overlapping_reserved(&reserved, start, len).is_none() {
+                out[start..end].fill(fill);
             }
         }
     }
 
+    let mut written_ranges = Vec::new();
     let mut alloc = RegionAllocator::new(
         &target.regions,
-        &target.reserved_ranges,
+        &reserved,
         target.allow_append,
         target.max_file_size,
     );
@@ -422,9 +439,10 @@ fn apply_relocatable(
             if payload.len() > cap || off + cap > out.len() {
                 bail!("target '{}' in-place length_prefixed slot '{lid}' overflow", target.id);
             }
-            check_not_reserved(off, cap, &target.reserved_ranges, lid)?;
+            check_not_reserved(off, cap, &reserved, lid)?;
             out[off..off + payload.len()].copy_from_slice(&payload);
             out[off + payload.len()..off + cap].fill(target.pad_byte);
+            written_ranges.push(ByteRange { start: off, end: off + cap });
             written += 1;
             bytes_written += payload.len();
             checks.push(ReadbackExpect {
@@ -455,8 +473,9 @@ fn apply_relocatable(
             if end > out.len() {
                 bail!("target '{}' allocated {pos:#x}..{end:#x} past EOF {:#x}", target.id, out.len());
             }
-            check_not_reserved(pos, payload.len(), &target.reserved_ranges, lid)?;
+            check_not_reserved(pos, payload.len(), &reserved, lid)?;
             out[pos..end].copy_from_slice(&payload);
+            written_ranges.push(ByteRange { start: pos, end });
             bytes_written += payload.len();
             if target.deduplicate {
                 dedup.insert(payload.clone(), pos);
@@ -470,7 +489,8 @@ fn apply_relocatable(
             if p_off + pw > out.len() {
                 bail!("target '{}' pointer {p_off:#x} past EOF for '{lid}'", target.id);
             }
-            check_not_reserved(p_off, pw, &target.reserved_ranges, lid)?;
+            check_not_reserved(p_off, pw, &reserved, lid)?;
+            written_ranges.push(ByteRange { start: p_off, end: p_off + pw });
             let base = slot.base_offset.unwrap_or(target.base_offset)
                 + match target.base_mode.as_str() {
                     "table_start" => target.table_start as i64,
@@ -492,7 +512,7 @@ fn apply_relocatable(
                 .with_context(|| format!("writing pointer for '{lid}' at {p_off:#x}"))?;
 
             if let Some(ref sf) = target.size_field {
-                write_size_field(sf, out, p_off, entry, &target.reserved_ranges, lid)?;
+                written_ranges.push(write_size_field(sf, out, p_off, entry, &reserved, lid)?);
             }
             checks.push(ReadbackExpect {
                 line_id: lid.clone(),
@@ -552,6 +572,7 @@ fn apply_relocatable(
             orig_size,
             new_size: out.len(),
             verified_readback: checks.len(),
+            written_ranges,
         },
     ))
 }
@@ -563,7 +584,7 @@ fn write_size_field(
     entry: &PreparedEntry,
     reserved: &[ByteRange],
     lid: &str,
-) -> Result<()> {
+) -> Result<ByteRange> {
     let sk = IntKind::parse(&sf.kind)?;
     let off = usize::try_from((p_off as i64) + sf.offset_delta)
         .map_err(|_| anyhow!("size_field offset underflow for '{lid}'"))?;
@@ -582,8 +603,10 @@ fn write_size_field(
             }
         }
     };
-    sk.write_signed(&mut out[off..off + sk.width()], val as i64, 0)
-        .with_context(|| format!("writing size_field for '{lid}'"))
+    let end = off + sk.width();
+    sk.write_signed(&mut out[off..end], val as i64, 0)
+        .with_context(|| format!("writing size_field for '{lid}'"))?;
+    Ok(ByteRange { start: off, end })
 }
 
 /// Apply prepared wrapped text into a flat (`{line_id: text}`) or nested (`{scene_id: {line_id: text}}`) JSON map.
@@ -635,6 +658,7 @@ pub fn apply_json_map(
         orig_size: source_json.len(),
         new_size: out_str.len(),
         verified_readback: written,
+        written_ranges: Vec::new(),
     };
     Ok((out_str, report))
 }

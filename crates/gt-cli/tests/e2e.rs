@@ -1164,6 +1164,7 @@ fn western_insertion_pipeline_and_disc_pack() {
         .unwrap(),
     )
     .unwrap();
+    fs::write(pdir_p.join("slots_menu.json"), r#"{"L2":{"pointer_offset":88}}"#).unwrap();
     let prof_toml = format!(
         r#"
 [game]
@@ -1193,8 +1194,18 @@ compression = "lzss"
 slot_map_path = "slots.json"
 pointer_kind = "u32_le"
 align = 4
-regions = [{{ start = 8, end = 96 }}]
+regions = [{{ start = 8, end = 80 }}]
 reserved_ranges = []
+[[targets]]
+id = "menu"
+kind = "pointer_table"
+source_file = "clean.lzss"
+output_file = "patched.lzss"
+compression = "lzss"
+slot_map_path = "slots_menu.json"
+pointer_kind = "u32_le"
+align = 4
+regions = [{{ start = 8, end = 80 }}]
 "#
     );
     fs::write(pdir_p.join(".gametrans/insertion_profile.toml"), prof_toml).unwrap();
@@ -1209,11 +1220,18 @@ reserved_ranges = []
     let app = rpc(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR"}}}));
     assert_ne!(app["result"]["isError"], true, "{app}");
     let app_v: Value = serde_json::from_str(app["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(app_v["targets_processed"], 1);
+    assert_eq!(app_v["targets_processed"], 2);
     assert_eq!(fs::read(&in_file).unwrap(), clean_bin_lzss);
     let dec = gt_tex::decompress_by_name("lzss", &fs::read(&out_file).unwrap()).unwrap();
     let p1 = u32::from_le_bytes(dec[0..4].try_into().unwrap()) as usize;
-    assert!(dec[p1..].starts_with("\"%s, %d poções!\"".as_bytes()));
+    assert!(dec[p1..].starts_with("\"%s, %d poções!\"".as_bytes()), "second target erased the first one's patches");
+    for ptr in [4, 88] {
+        let at = u32::from_le_bytes(dec[ptr..ptr + 4].try_into().unwrap()) as usize;
+        assert!(dec[at..].starts_with(b"Sim\0"), "pointer {ptr}");
+    }
+    // Applying only one of the targets that share an output would drop the other's patches.
+    let half = rpc(json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR","target_ids":"menu"}}}));
+    assert_eq!(half["result"]["isError"], true, "{half}");
 
     // 8. disc_pack inspect + verify on a tiny valid MODE2/2352 disc via MCP.
     let mut disc = vec![0u8; 22 * gt_tex::disc_write::SECTOR_2352];

@@ -558,6 +558,25 @@ impl TextCodec {
         }
     }
 
+    /// Tags with no code in a `.tbl`: they are encoded letter by letter and show up as text in the game.
+    pub fn tags_without_code(&self, text: &str) -> Vec<String> {
+        if self.cfg.kind != "tbl" {
+            return Vec::new();
+        }
+        crate::scanner::extract_tag_spans(text)
+            .into_iter()
+            .map(|(s, e)| &text[s..e])
+            .filter(|t| {
+                !self.table.encode_map.contains_key(*t)
+                    && *t != self.cfg.page_token
+                    && *t != self.cfg.newline_token
+                    && !(self.cfg.allow_raw_escapes
+                        && matches!(parse_raw_escape(t, &self.cfg.u16_escape_endian), Ok(Some(_))))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
     pub fn encode_and_verify(&self, text: &str) -> Result<EncodeOutcome> {
         let mut payload = Vec::with_capacity(text.len() * 2);
         let mut unmapped = Vec::new();
