@@ -43,7 +43,7 @@ pub use render::{
     ClearMode, FontPresetsConfig, TypographySpec, load_font_preset, render_truetype_font_grid,
     render_typography_tier1, upscale_bitmap_font_sdf,
 };
-pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv};
+pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv, shown_image_hash};
 pub use upscale::{
     ATLAS_CANVAS_SIZE, ClassifyReport, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
     PlanClassificationItem, UpscalePlanOptions, UpscalePlanReport, WaveScriptInfo,
@@ -463,11 +463,23 @@ mod tests {
         assert!(html.contains("Montada (2 peças)"));
 
         let tsv_path = out_dir.join("r1.tsv");
+        let hashes: Vec<_> =
+            layouts.iter().map(|l| shown_image_hash(l, TargetLang::En).unwrap()).collect();
+        assert!(html.contains(&format!(r#"data-img="{}""#, hashes[0])));
         let tsv = format!(
-            "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\n{}\t{}\trep\t2\taprovado\t\n{}\t{}\trep2\t2\trecusado\tCentralizar título\n",
-            layouts[0].id, layouts[0].key, layouts[1].id, layouts[1].key
+            "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\timagem\n{}\t{}\trep\t2\taprovado\t\t{}\n{}\t{}\trep2\t2\trecusado\tCentralizar título\t{}\n",
+            layouts[0].id, layouts[0].key, hashes[0], layouts[1].id, layouts[1].key, hashes[1]
         );
         fs::write(&tsv_path, tsv).unwrap();
+
+        // An approval given to an older image, or to another language, is not accepted.
+        RgbaImage::new(8, 8).save(&trans_png).unwrap();
+        let old = import_review_tsv(&tsv_path, TargetLang::En, &mut layouts.clone()).unwrap();
+        assert_eq!((old.approved_count, old.ignored_rows.len()), (0, 1), "{:?}", old.ignored_rows);
+        rendered.save(&trans_png).unwrap();
+        let pt = import_review_tsv(&tsv_path, TargetLang::PtBr, &mut layouts.clone()).unwrap();
+        assert_eq!(pt.approved_count, 0);
+
         let imp = import_review_tsv(&tsv_path, TargetLang::En, &mut layouts).unwrap();
         assert_eq!(imp.approved_count, 1);
         assert_eq!(imp.rejected_count, 1);

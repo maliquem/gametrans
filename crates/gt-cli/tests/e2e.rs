@@ -541,14 +541,25 @@ fn end_to_end_textures_ocr_recreate_conference_colab_dual_track_and_prisma_backu
     assert!(html_str.contains("RGBA Transparente (PS2 0..128)"));
     assert!(html_str.contains("/en/"));
 
-    let tsv_path = tmp.path().join("r1.tsv");
-    fs::write(
-        &tsv_path,
-        format!(
-            "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\n1\t{tm2_layout_key}\trep\t1\taprovado\t\n2\t{tile_layout_key}\trep\t2\taprovado\t\n"
-        ),
-    )
-    .unwrap();
+    // The user's TSV names the image each card showed.
+    let write_tsv = |html: &str| {
+        let image_of = |key: &str| {
+            let card = html.split("<article").find(|c| c.contains(&format!("data-key=\"{key}\""))).unwrap();
+            card.split("data-img=\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+        };
+        let path = tmp.path().join("r1.tsv");
+        fs::write(
+            &path,
+            format!(
+                "id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\timagem\n1\t{tm2_layout_key}\trep\t1\taprovado\t\t{}\n2\t{tile_layout_key}\trep\t2\taprovado\t\t{}\n",
+                image_of(&tm2_layout_key),
+                image_of(&tile_layout_key)
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let tsv_path = write_tsv(&html_str);
     let imp_en = call_tool(
         &mut rpc,
         7,
@@ -557,6 +568,13 @@ fn end_to_end_textures_ocr_recreate_conference_colab_dual_track_and_prisma_backu
     );
     assert_eq!(imp_en["approved_count"], 2);
 
+    let conf_pt = call_tool(
+        &mut rpc,
+        72,
+        "tex_review_html",
+        json!({ "project_dir": pdir, "target_lang": "pt-BR", "round": 1 }),
+    );
+    let tsv_path = write_tsv(&fs::read_to_string(conf_pt["html_path"].as_str().unwrap()).unwrap());
     let imp_pt = call_tool(
         &mut rpc,
         71,

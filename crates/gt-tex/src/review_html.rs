@@ -12,7 +12,8 @@ const TEMPLATE_CONFERENCIA: &str = include_str!("../../../templates/conferencia.
 /// - Always displays assembled full-screen images for tiled screens (never loose tiles)
 /// - Checkerboard frames exposing RGBA transparency + `abrir 1:1` links
 /// - Round 2+ shows `Pedido anterior: <justificativa>`
-/// - Exports TSV with exact columns `id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa`
+/// - Exports TSV with columns `id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\timagem`,
+///   where `imagem` identifies the exact image that was judged
 pub fn generate_texture_conference_html(
     game_name: &str,
     game_slug: &str,
@@ -56,14 +57,7 @@ pub fn generate_texture_conference_html(
             .as_ref()
             .map(|t| t.assembled_orig_path.as_str())
             .unwrap_or(l.arquivo_rep.as_str());
-        let trans_path = l
-            .translated_path_for(target_lang)
-            .or_else(|| {
-                l.tile_assembly
-                    .as_ref()
-                    .and_then(|t| t.assembled_trans_path.as_deref())
-            })
-            .unwrap_or(orig_path);
+        let trans_path = shown_image_path(l, target_lang);
 
         let orig_uri = to_file_uri(orig_path);
         let trans_uri = to_file_uri(trans_path);
@@ -204,7 +198,7 @@ pub fn generate_texture_conference_html(
         };
 
         cards.push_str(&format!(
-            r#"<article class="card" data-id="{id}" data-key="{key}" data-rep="{rep}" data-count="{cnt}" data-status="pending">
+            r#"<article class="card" data-id="{id}" data-key="{key}" data-rep="{rep}" data-count="{cnt}" data-img="{img}" data-status="pending">
   <div class="card-head">
     <div>
       <h2>#{id:03} {rep}
@@ -242,6 +236,7 @@ pub fn generate_texture_conference_html(
 </article>
 "#,
             id = l.id,
+            img = shown_image_hash(l, target_lang).unwrap_or_default(),
             key = esc_attr(&l.key),
             rep = esc_html(&rep_name),
             rep_js = esc_js_attr(&rep_name),
@@ -288,6 +283,21 @@ pub fn generate_texture_conference_html(
     Ok((out_path.to_string_lossy().into_owned(), selected.len()))
 }
 
+/// The image the conference page shows as "translated": assembled screens first, the original when
+/// nothing was translated yet.
+fn shown_image_path(l: &TextureLayout, lang: TargetLang) -> &str {
+    l.translated_path_for(lang)
+        .or_else(|| l.tile_assembly.as_ref().and_then(|t| t.assembled_trans_path.as_deref()))
+        .or_else(|| l.tile_assembly.as_ref().map(|t| t.assembled_orig_path.as_str()))
+        .unwrap_or(l.arquivo_rep.as_str())
+}
+
+/// Identifies the exact image under review. `None` when the file cannot be read.
+pub fn shown_image_hash(l: &TextureLayout, lang: TargetLang) -> Option<String> {
+    let bytes = fs::read(shown_image_path(l, lang)).ok()?;
+    Some(blake3::hash(&bytes).to_hex()[..16].to_string())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TsvImportSummary {
     pub total_rows: usize,
@@ -296,10 +306,13 @@ pub struct TsvImportSummary {
     pub pending_count: usize,
     pub next_round: u32,
     pub rejected_keys: Vec<(String, String)>,
+    /// Rows that changed nothing, with the reason.
+    pub ignored_rows: Vec<String>,
 }
 
-/// Import user-exported TSV (`id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa`) for `target_lang`:
+/// Import user-exported TSV (`id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\timagem`) for `target_lang`:
 /// freezes `aprovado` layouts and re-queues ONLY `recusado` layouts with `previous_feedback = justificativa`.
+/// A row only counts when `imagem` is the image the project has now for that layout and language.
 pub fn import_review_tsv(
     tsv_path: &Path,
     target_lang: TargetLang,
@@ -308,12 +321,8 @@ pub fn import_review_tsv(
     let raw = fs::read_to_string(tsv_path)
         .with_context(|| format!("reading TSV {}", tsv_path.display()))?;
 
-    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_id: BTreeMap<u32, usize> = BTreeMap::new();
-    for (idx, l) in layouts.iter().enumerate() {
-        by_key.insert(l.key.clone(), idx);
-        by_id.insert(l.id, idx);
-    }
+    let by_key: BTreeMap<String, usize> =
+        layouts.iter().enumerate().map(|(idx, l)| (l.key.clone(), idx)).collect();
 
     let mut total_rows = 0usize;
     let mut approved = 0usize;
@@ -321,6 +330,7 @@ pub fn import_review_tsv(
     let mut pending = 0usize;
     let mut max_round = 1u32;
     let mut rejected_keys = Vec::new();
+    let mut ignored_rows = Vec::new();
 
     for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -335,18 +345,25 @@ pub fn import_review_tsv(
             continue;
         }
         total_rows += 1;
-        let id_num: Option<u32> = cols[0].trim().parse().ok();
         let layout_key = cols[1].trim();
         let status = LayoutReviewStatus::parse_tsv(cols[4]);
         let justificativa = cols.get(5).map(|s| s.trim()).unwrap_or("").to_string();
 
-        let target_idx = by_key
-            .get(layout_key)
-            .copied()
-            .or_else(|| id_num.and_then(|n| by_id.get(&n).copied()));
-
-        if let Some(idx) = target_idx {
-            let lyt = &mut layouts[idx];
+        let reviewed_image = cols.get(6).map_or("", |s| s.trim());
+        let problem = match by_key.get(layout_key) {
+            None => Some("this layout is not in the project"),
+            Some(_) if reviewed_image.is_empty() => {
+                Some("the row does not say which image was reviewed; generate the page again and review there")
+            }
+            Some(&idx) if shown_image_hash(&layouts[idx], target_lang).as_deref() != Some(reviewed_image) => {
+                Some("the image changed after it was reviewed, or the file is for another language")
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = problem {
+            ignored_rows.push(format!("{layout_key}: {reason}"));
+        } else {
+            let lyt = &mut layouts[by_key[layout_key]];
             lyt.review_status = status;
             lyt.review_status_by_lang.insert(target_lang, status);
             match status {
@@ -380,6 +397,7 @@ pub fn import_review_tsv(
         pending_count: pending,
         next_round: max_round,
         rejected_keys,
+        ignored_rows,
     })
 }
 

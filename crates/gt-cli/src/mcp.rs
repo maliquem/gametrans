@@ -1216,7 +1216,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_review_import_tsv",
-            "description": "Import conference TSV for target_lang: freeze approved layouts and re-queue ONLY rejected layouts carrying justificativa to previous_feedback.",
+            "description": "Import conference TSV for target_lang: freeze approved layouts and re-queue ONLY rejected layouts carrying justificativa to previous_feedback. Rows reviewed on an image that has changed since are not applied and come back in ignored_rows.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

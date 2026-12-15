@@ -176,6 +176,12 @@ let currentId = null;
 let autoExported = false;
 const allCards = Array.from(document.querySelectorAll(".card"));
 
+// An answer is only valid for the image it was given for.
+allCards.forEach(c => {
+  const e = state[c.dataset.id];
+  if (e && e.img !== c.dataset.img) delete state[c.dataset.id];
+});
+
 document.getElementById("done-file").textContent = EXPORT_FILENAME;
 
 allCards.forEach(c => {
@@ -207,7 +213,10 @@ allCards.forEach(c => {
   });
 });
 
-function persist() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function persist() {
+  allCards.forEach(c => { const e = state[c.dataset.id]; if (e) e.img = c.dataset.img; });
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
 function getEntry(id) { return state[id] || { status: "pending", reason: "" }; }
 function isCardComplete(id) {
   const e = getEntry(id);
@@ -438,13 +447,13 @@ document.addEventListener("keydown", e => {
 
 function exportTSV(isAuto) {
   const missing = [];
-  const lines = ["id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa"];
+  const lines = ["id\tlayout\tarquivo_rep\tvariantes\tstatus\tjustificativa\timagem"];
   allCards.forEach(c => {
     const id = c.dataset.id;
     const e = getEntry(id);
     const r = (e.reason || "").replace(/[\t\r\n]+/g, " ").trim();
     if (e.status === "recusado" && !r) missing.push("#" + id + " (" + c.dataset.key + ")");
-    lines.push([id, c.dataset.key, c.dataset.rep, c.dataset.count, e.status, r].join("\t"));
+    lines.push([id, c.dataset.key, c.dataset.rep, c.dataset.count, e.status, r, c.dataset.img].join("\t"));
   });
   if (missing.length) {
     if (!isAuto) alert("Escreva a justificativa antes de exportar para os itens recusados:\n" + missing.join("\n"));
