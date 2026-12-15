@@ -697,7 +697,8 @@ fn is_vwf_overflow_code(code: &str) -> bool {
             | "WIDTH_OVERFLOW"
             | "LINE_OVERFLOW"
             | "PAGE_OVERFLOW"
-            | "BYTE_BUDGET_OVERFLOW"
+            | "BYTE_OVERFLOW"
+            | "CODE_UNIT_OVERFLOW"
     )
 }
 
@@ -878,4 +879,17 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
         iterations_used,
         review_again,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vwf_overflow_code;
+
+    #[test]
+    fn vwf_overflow_codes_include_byte_and_code_unit_overflow() {
+        assert!(is_vwf_overflow_code("BYTE_OVERFLOW"));
+        assert!(is_vwf_overflow_code("CODE_UNIT_OVERFLOW"));
+        assert!(is_vwf_overflow_code("VWF_WIDTH_OVERFLOW"));
+        assert!(!is_vwf_overflow_code("TAG_ORDER_CHANGED"));
+    }
 }

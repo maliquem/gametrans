@@ -930,6 +930,16 @@ pub fn op_review_editorial_html(
     Ok(json!({ "html_path": path, "scenes_included": count }))
 }
 
+/// Parse an optional `target_lang` string (`"en"` | `"pt-BR"`), rejecting non-empty invalid values.
+pub fn parse_opt_target_lang(raw: Option<&str>) -> Result<Option<TargetLang>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    TargetLang::parse(s)
+        .map(Some)
+        .ok_or_else(|| anyhow!("invalid target_lang '{s}' (use en|pt-BR)"))
+}
+
 /// Import human editorial decisions from `revisao_editorial_<slug>.tsv` (supports both per-lang 5-col
 /// TSV with anti-stale `draft_hash` and legacy 3-col TSV).
 pub fn op_review_editorial_import_tsv(
@@ -1072,40 +1082,61 @@ pub fn op_review_editorial_import_tsv(
                     }));
                     continue;
                 }
-                let cur_state = db
-                    .get_scene(scene_id)?
-                    .state_by_lang
-                    .get(&lang)
-                    .copied()
-                    .unwrap_or(SceneState::Pending);
-                if !matches!(cur_state, SceneState::Reviewed | SceneState::Audited) {
-                    if cur_state == SceneState::Step4Conflict {
-                        // Resolve pending tie-break conflict by keeping current/human-approved draft.
-                        let mut s2_clean = s2.clone();
-                        s2_clean.attempt += 1;
-                        db.submit_step2(s2_clean)?;
-                        db.record_lint(rep)?;
+                let apply_res: Result<()> = (|| {
+                    let cur_state = db
+                        .get_scene(scene_id)?
+                        .state_by_lang
+                        .get(&lang)
+                        .copied()
+                        .unwrap_or(SceneState::Pending);
+                    if !matches!(cur_state, SceneState::Reviewed | SceneState::Audited) {
+                        if matches!(
+                            cur_state,
+                            SceneState::Step4Conflict | SceneState::Step1Done
+                        ) {
+                            // Clear prior conflict or Step 3 rejection by advancing the human-approved draft.
+                            let mut s2_clean = s2.clone();
+                            s2_clean.attempt += 1;
+                            db.submit_step2(s2_clean)?;
+                            db.record_lint(rep)?;
+                        }
+                        db.submit_step3(Step3Audit {
+                            scene_id: scene_id.to_string(),
+                            target_lang: lang,
+                            approved: true,
+                            has_real_conflict: false,
+                            issues: vec![],
+                            summary: if reason.is_empty() {
+                                "Approved via editorial HTML TSV.".into()
+                            } else {
+                                reason.to_string()
+                            },
+                            model_used: "human_editorial_tsv".into(),
+                            created_at: Utc::now(),
+                        })?;
                     }
-                    db.submit_step3(Step3Audit {
-                        scene_id: scene_id.to_string(),
-                        target_lang: lang,
-                        approved: true,
-                        has_real_conflict: false,
-                        issues: vec![],
-                        summary: if reason.is_empty() {
-                            "Approved via editorial HTML TSV.".into()
-                        } else {
-                            reason.to_string()
-                        },
-                        model_used: "human_editorial_tsv".into(),
-                        created_at: Utc::now(),
-                    })?;
+                    db.mark_audited(scene_id, lang)?;
+                    Ok(())
+                })();
+                match apply_res {
+                    Ok(()) => approved_count += 1,
+                    Err(e) => ignored_rows.push(json!({
+                        "row": row_no + 2,
+                        "scene_id": scene_id,
+                        "target_lang": lang,
+                        "reason": format!("gate_error:{e}")
+                    })),
                 }
-                db.mark_audited(scene_id, lang)?;
-                approved_count += 1;
             } else if matches!(status.as_str(), "recusado" | "ajustar" | "rejected") {
-                db.reject_for_editorial_revision(scene_id, lang, reason, "human_editorial_tsv")?;
-                rejected_count += 1;
+                match db.reject_for_editorial_revision(scene_id, lang, reason, "human_editorial_tsv") {
+                    Ok(_) => rejected_count += 1,
+                    Err(e) => ignored_rows.push(json!({
+                        "row": row_no + 2,
+                        "scene_id": scene_id,
+                        "target_lang": lang,
+                        "reason": format!("reject_error:{e}")
+                    })),
+                }
             } else {
                 ignored_rows.push(json!({
                     "row": row_no + 2,
@@ -1177,8 +1208,7 @@ pub fn op_export_translation_pack(
         .into_iter()
         .rev()
         .find(|r| r.kind == BackupKind::Translation);
-    // Evict from MCP pool and drop `ProjectDb` so Windows releases the exclusive redb lock before zipping!
-    db.evict_from_pool();
+    // Drop `ProjectDb` so Windows releases the exclusive redb lock before zipping `project.redb`!
     drop(db);
 
     let mut backup: Option<BackupSyncResult> = None;
@@ -1240,7 +1270,6 @@ pub fn op_backup_sync(
         .into_iter()
         .rev()
         .find(|r| r.kind == kind);
-    db.evict_from_pool();
     drop(db);
 
     let mut include = vec![PathBuf::from(&meta.docs_dir)];

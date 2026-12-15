@@ -369,8 +369,8 @@ pub fn lint_scene(
         .ok();
 
     // When an InsertionProfile is attached, run unified box/tag-order/codec/byte checks once for the scene.
-    let profile_delegated = if let Some((ref profile, ref base_dir)) = cfg.insertion_profile
-        && let Ok(issues) = crate::insert::lint_scene_against_profile(
+    let profile_delegated = if let Some((ref profile, ref base_dir)) = cfg.insertion_profile {
+        match crate::insert::lint_scene_against_profile(
             profile,
             base_dir,
             scene,
@@ -378,17 +378,40 @@ pub fn lint_scene(
             translations,
             &cfg.insertion_slots,
             cfg.font.clone(),
-        )
-    {
-        for iss in issues {
-            if iss.severity == IssueSeverity::Error {
-                failing_ids.insert(iss.line_id.clone());
-                hard_errors.push(iss);
-            } else {
-                style_warnings.push(iss);
+        ) {
+            Ok(issues) => {
+                for iss in issues {
+                    if iss.severity == IssueSeverity::Error {
+                        failing_ids.insert(iss.line_id.clone());
+                        hard_errors.push(iss);
+                    } else {
+                        style_warnings.push(iss);
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                let first_id = scene
+                    .lines
+                    .first()
+                    .map(|l| l.line_id.clone())
+                    .unwrap_or_default();
+                if !first_id.is_empty() {
+                    failing_ids.insert(first_id.clone());
+                }
+                hard_errors.push(LintIssue {
+                    line_id: first_id,
+                    code: "PROFILE_LOAD_ERROR".into(),
+                    severity: IssueSeverity::Error,
+                    message: format!("InsertionProfile validation failed: {e}"),
+                    suggestion: Some(
+                        "Check .tbl path, font metrics, and custom_checks regexes in the insertion profile."
+                            .into(),
+                    ),
+                });
+                false
             }
         }
-        true
     } else {
         false
     };

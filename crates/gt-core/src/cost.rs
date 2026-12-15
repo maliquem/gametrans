@@ -223,24 +223,45 @@ pub fn estimate_project_cost(
         batch_usd: s2k_batch,
     });
 
-    // Step 3 — Technical & Fidelity Auditor (fast) per target language (after 0-token Rust lint)
+    // Step 3 — Technical & Fidelity Auditor per target language (after 0-token Rust lint)
+    // General scenes use `fast`; key scenes escalate to `writer` for EN/PT-BR parity auditing.
     let s3_calls = pending_scenes * (num_langs as usize);
-    let s3_in = (total_src_tok * 3) * num_langs + (s3_calls as u64) * 300;
-    let s3_cached = (s3_calls as u64) * 400;
-    let s3_out = (s3_calls as u64) * 220;
-    let (s3_std, s3_batch) = calc_cost(&pricing.fast, s3_in, s3_cached, s3_out);
+    let s3g_calls = general_scenes * (num_langs as usize);
+    let s3g_in = (gen_src_tok * 3) * num_langs + (s3g_calls as u64) * 300;
+    let s3g_cached = (s3g_calls as u64) * 400;
+    let s3g_out = (s3g_calls as u64) * 220;
+    let (s3g_std, s3g_batch) = calc_cost(&pricing.fast, s3g_in, s3g_cached, s3g_out);
     stages.push(StageCostLine {
-        stage: "Passo 3 — Auditor Técnico & Fidelidade (pós-Lint Rust 0-token)".into(),
+        stage: "Passo 3 — Auditor Técnico & Fidelidade (cenas gerais, pós-Lint Rust 0-token)".into(),
         role: "fast".into(),
         model: pricing.fast.model_name.clone(),
         mode: pricing.fast.mode,
-        calls: s3_calls,
-        input_tokens: s3_in,
-        cached_tokens: s3_cached,
-        output_tokens: s3_out,
-        standard_usd: s3_std,
-        batch_usd: s3_batch,
+        calls: s3g_calls,
+        input_tokens: s3g_in,
+        cached_tokens: s3g_cached,
+        output_tokens: s3g_out,
+        standard_usd: s3g_std,
+        batch_usd: s3g_batch,
     });
+    if key_scenes > 0 {
+        let s3k_calls = key_scenes * (num_langs as usize);
+        let s3k_in = (key_src_tok * 3) * num_langs + (s3k_calls as u64) * 300;
+        let s3k_cached = (s3k_calls as u64) * 400;
+        let s3k_out = (s3k_calls as u64) * 220;
+        let (s3k_std, s3k_batch) = calc_cost(&pricing.writer, s3k_in, s3k_cached, s3k_out);
+        stages.push(StageCostLine {
+            stage: "Passo 3 — Auditor Técnico & Fidelidade (cenas-chave, paridade EN/PT-BR)".into(),
+            role: "writer".into(),
+            model: pricing.writer.model_name.clone(),
+            mode: pricing.writer.mode,
+            calls: s3k_calls,
+            input_tokens: s3k_in,
+            cached_tokens: s3k_cached,
+            output_tokens: s3k_out,
+            standard_usd: s3k_std,
+            batch_usd: s3k_batch,
+        });
+    }
 
     // Step 4 — Blind 3-vote tie-breaker (on demand, ~conflict_rate of scenes)
     let conflict_scenes = ((s3_calls as f64) * pricing.conflict_rate).ceil() as usize;

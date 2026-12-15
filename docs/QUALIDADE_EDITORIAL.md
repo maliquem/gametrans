@@ -75,7 +75,7 @@ O passo 3 recebe o parecer para conferir com o original. A execução automátic
 
 ### Impacto das mudanças
 
-Ao editar a bíblia, termos, exemplos, perfis ou rotas, ou repetir a varredura, confira `reopened`. Uma alteração nas referências da cena reabre a análise compartilhada e os dois idiomas. Uma regra global pode afetar todas as cenas. O texto anterior deixa a tradução ativa e fica disponível em `{"action":"previous","scene_id":"farol","target_lang":"pt-BR"}`. Revise as cenas reabertas antes de exportar.
+Ao editar a bíblia, termos, exemplos, perfis ou rotas, ou repetir a varredura, confira `reopened`. Mudanças compartilhadas (fala original, arco, bíblia base ou glossário) reabrem a análise compartilhada e os dois idiomas; ajustes específicos de um idioma (`variants`, `gold_samples`, listas de slop/anacronismos, `pt_address_pronoun`, `uses_pt_oral_reductions`) reabrem apenas o idioma afetado, preservando o Passo 1 e o idioma irmão. Uma regra global pode afetar todas as cenas. O texto anterior deixa a tradução ativa e fica disponível em `{"action":"previous","scene_id":"farol","target_lang":"pt-BR"}`. Revise as cenas reabertas antes de exportar.
 
 Para detectar edições feitas em outro projeto da série, execute `{"action":"impact"}` em cada projeto vinculado antes e depois da edição. A primeira execução registra a referência das cenas já analisadas. As próximas reabrem as cenas alteradas. O campo `last_affected` guarda a última lista não vazia.
 

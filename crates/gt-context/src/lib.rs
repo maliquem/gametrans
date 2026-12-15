@@ -670,5 +670,31 @@ mod tests {
             vrep.top_repeated_trigrams
         );
         assert!(vrep.speaker_stats[0].mattr_100 > 0.9);
+
+        // 5. Unrelated file with arc_id=None must NOT inherit continuity from another file
+        let mut s_other_file = s2.clone();
+        s_other_file.id = "ch2_other".into();
+        s_other_file.file_path = "ch2.json".into();
+        s_other_file.order_index = 2;
+        s_other_file.arc_id = None;
+        let mut s1_no_arc = s1.clone();
+        s1_no_arc.arc_id = None;
+        db.upsert_scenes(&[s1_no_arc, s_other_file.clone()]).unwrap();
+        let all2 = db.list_scenes().unwrap();
+        let pack_iso = route_context(&db, &all2, &all2[2], &k, None).unwrap();
+        assert!(pack_iso.prev_scene_tail.is_none());
+        assert!(pack_iso.approved_memory.is_empty());
+
+        // 6. Broken InsertionProfile (missing .tbl) must emit PROFILE_LOAD_ERROR instead of silently passing
+        let mut bad_prof = crate::insert::InsertionProfile::from_preset("pc_utf8", "bad", "Bad", "ja").unwrap();
+        bad_prof.encoding.kind = "tbl".into();
+        bad_prof.encoding.tbl_path = Some("does_not_exist.tbl".into());
+        let bad_cfg = LintConfig {
+            insertion_profile: Some((bad_prof, dir.path().to_path_buf())),
+            ..Default::default()
+        };
+        let (bad_rep, _) = lint_scene(&sc_lint, TargetLang::PtBr, &tr_pt, &kg, &BTreeMap::new(), &bad_cfg);
+        assert!(!bad_rep.passed);
+        assert!(bad_rep.hard_errors.iter().any(|e| e.code == "PROFILE_LOAD_ERROR"));
     }
 }

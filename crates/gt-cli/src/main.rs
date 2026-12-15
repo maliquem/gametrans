@@ -748,13 +748,7 @@ async fn run_main() -> Result<()> {
             tsv,
             lang,
         } => {
-            let tl = lang
-                .as_deref()
-                .map(|s| {
-                    TargetLang::parse(s)
-                        .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))
-                })
-                .transpose()?;
+            let tl = ops::parse_opt_target_lang(lang.as_deref())?;
             ops::op_review_editorial_import_tsv(&project_dir, &tsv, tl)?
         }
         Cmd::Export {

@@ -6,36 +6,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-
-static PROCESS_DB_POOL_ENABLED: AtomicBool = AtomicBool::new(false);
-static PROCESS_DB_POOL: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Database>>>> = OnceLock::new();
-
-fn db_pool() -> &'static Mutex<BTreeMap<PathBuf, Arc<Database>>> {
-    PROCESS_DB_POOL.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn pool_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Enable or disable in-process `Arc<Database>` handle pooling (enabled automatically in `gametrans mcp`
-/// so concurrent/rapid JSON-RPC calls share one `redb::Database` handle without OS lock contention).
-pub fn enable_process_db_pool(enabled: bool) {
-    PROCESS_DB_POOL_ENABLED.store(enabled, Ordering::SeqCst);
-    if !enabled {
-        clear_process_db_pool();
-    }
-}
-
-/// Release all pooled `Arc<Database>` handles when an MCP server returns to idle `stdin` wait,
-/// allowing sibling MCP processes and CLI commands to access `project.redb` concurrently without OS lock contention.
-pub fn clear_process_db_pool() {
-    if let Ok(mut guard) = db_pool().lock() {
-        guard.clear();
-    }
-}
 
 // ---- Project DB tables ----
 const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -912,7 +882,7 @@ impl SeriesDb {
 /// Game-level pure-Rust ACID database (`project.redb`).
 pub struct ProjectDb {
     path: PathBuf,
-    db: Arc<Database>,
+    db: Database,
 }
 
 impl ProjectDb {
@@ -922,43 +892,10 @@ impl ProjectDb {
             std::fs::create_dir_all(parent)
                 .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", parent.display())))?;
         }
-        if PROCESS_DB_POOL_ENABLED.load(Ordering::SeqCst) {
-            if path.exists() {
-                let key = pool_key(&path);
-                if let Ok(guard) = db_pool().lock()
-                    && let Some(existing) = guard.get(&key)
-                {
-                    return Ok(Self {
-                        path,
-                        db: Arc::clone(existing),
-                    });
-                }
-            }
-            let db = Arc::new(open_redb_with_retry(&path)?);
-            let this = Self {
-                path: path.clone(),
-                db: Arc::clone(&db),
-            };
-            this.ensure_tables()?;
-            let key = pool_key(&path);
-            if let Ok(mut guard) = db_pool().lock() {
-                guard.insert(key, db);
-            }
-            return Ok(this);
-        }
-        let db = Arc::new(open_redb_with_retry(&path)?);
+        let db = open_redb_with_retry(&path)?;
         let this = Self { path, db };
         this.ensure_tables()?;
         Ok(this)
-    }
-
-    /// Evict this database path from the process-wide MCP pool so dropping `Self` releases OS file locks
-    /// immediately (required on Windows right before zipping `project.redb` for Prisma backup).
-    pub fn evict_from_pool(&self) {
-        if let Ok(mut guard) = db_pool().lock() {
-            guard.remove(&self.path);
-            guard.remove(&pool_key(&self.path));
-        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1181,35 +1118,6 @@ impl ProjectDb {
             return Ok(false);
         }
         Ok(requester_agent != Some(lease.agent_id.as_str()))
-    }
-
-    /// Release a specific task lease (or all leases for a scene/language).
-    pub fn release_scene_leases(
-        &self,
-        scene_id: &str,
-        target_lang: Option<TargetLang>,
-    ) -> CoreResult<()> {
-        let wtx = self.db.begin_write()?;
-        {
-            let mut t = wtx.open_table(EDITORIAL)?;
-            if let Some(lang) = target_lang {
-                for step_lbl in ["step2", "blind", "step3", "step4"] {
-                    let k = lease_storage_key(&format!("{scene_id}|{step_lbl}|{}", lang.as_str()));
-                    let _ = t.remove(k.as_str());
-                }
-            } else {
-                let _ = t.remove(lease_storage_key(&format!("{scene_id}|step1")).as_str());
-                for lang in [TargetLang::En, TargetLang::PtBr] {
-                    for step_lbl in ["step2", "blind", "step3", "step4"] {
-                        let k =
-                            lease_storage_key(&format!("{scene_id}|{step_lbl}|{}", lang.as_str()));
-                        let _ = t.remove(k.as_str());
-                    }
-                }
-            }
-        }
-        wtx.commit()?;
-        Ok(())
     }
 
     pub fn save_meta(&self, meta: &ProjectMeta) -> CoreResult<()> {

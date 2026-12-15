@@ -26,7 +26,9 @@ pub fn route_context(
             pos.checked_sub(1).filter(|&p| {
                 let cand = &scenes[p];
                 cand.file_path == sc.file_path
-                    || (cand.arc_id == sc.arc_id && cand.category == sc.category)
+                    || (sc.arc_id.is_some()
+                        && cand.arc_id == sc.arc_id
+                        && cand.category == sc.category)
             })
         } else {
             k.editorial

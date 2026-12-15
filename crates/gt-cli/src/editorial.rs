@@ -211,10 +211,9 @@ pub fn run(dir: &Path, args: Value) -> Result<Value> {
     let action = required(&args, "action")?;
     if action == "import_tsv" {
         let tsv = Path::new(required(&args, "tsv_path")?);
-        let lang = args
-            .get("target_lang")
-            .and_then(Value::as_str)
-            .and_then(TargetLang::parse);
+        let lang = crate::ops::parse_opt_target_lang(
+            args.get("target_lang").and_then(Value::as_str),
+        )?;
         return crate::ops::op_review_editorial_import_tsv(dir, tsv, lang);
     }
     let db = ProjectDb::open(crate::ops::project_db_path(dir))?;

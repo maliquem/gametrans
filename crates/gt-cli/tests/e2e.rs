@@ -1430,6 +1430,22 @@ s_b	en	aprovado	deadbeef_stale_hash	Mudou
     assert_eq!(rev_v["target_lang"], "pt-BR");
     assert!(rev_v["previous_audit"]["summary"].as_str().unwrap().contains("Protege as Relíquias"));
 
+    // 6. Approving a Step1Done (previously rejected) draft via TSV must transition cleanly to Audited!
+    let tsv_reapprove = tmp.path().join("reapprove.tsv");
+    fs::write(
+        &tsv_reapprove,
+        "scene_id\ttarget_lang\tstatus\tdraft_hash\tjustificativa\ns_a\tpt-BR\taprovado\t\tAprovado direto\n",
+    )
+    .unwrap();
+    let imp2 = rpc(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_reapprove.to_str().unwrap()}}}));
+    assert_ne!(imp2["result"]["isError"], true, "{imp2}");
+    let imp2_v: Value = serde_json::from_str(imp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(imp2_v["approved_count"], 1);
+
+    // 7. Invalid target_lang in import_tsv_path must return an explicit error (not silently apply to all langs).
+    let bad_lang = rpc(json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_reapprove.to_str().unwrap(),"target_lang":"ptbr"}}}));
+    assert_eq!(bad_lang["result"]["isError"], true, "{bad_lang}");
+
     drop(stdin);
     let _ = child.wait();
 }

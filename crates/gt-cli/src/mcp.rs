@@ -116,7 +116,6 @@ impl McpProfile {
 
 /// Lightweight MCP stdio JSON-RPC 2.0 server (compatible with Antigravity, Claude Code, Codex, Gemini CLI).
 pub async fn serve_stdio(profile: McpProfile) -> Result<()> {
-    gt_core::db::enable_process_db_pool(true);
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -197,9 +196,7 @@ pub async fn serve_stdio(profile: McpProfile) -> Result<()> {
         };
 
         write_line(&mut stdout, &reply).await?;
-        gt_core::db::clear_process_db_pool();
     }
-    gt_core::db::clear_process_db_pool();
     Ok(())
 }
 
@@ -412,10 +409,7 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                let lang = args
-                    .get("target_lang")
-                    .and_then(|v| v.as_str())
-                    .and_then(TargetLang::parse);
+                let lang = ops::parse_opt_target_lang(args.get("target_lang").and_then(|v| v.as_str()))?;
                 return ops::op_review_editorial_import_tsv(pdir, Path::new(tsv), lang);
             }
             let only_key = args
