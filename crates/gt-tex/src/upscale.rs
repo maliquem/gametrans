@@ -1204,7 +1204,7 @@ Strict grid-packing rules:\n\
 - CRITICAL: This image is a fixed {cols}x{rows} sprite grid separated by solid {chroma_name} gutters. Each cell contains an independent UV-mapped game texture that will be sliced back by exact pixel coordinates.\n\
 - Preserve 100% of the EXACT position, silhouette, scale, and margins of EVERY sprite inside its own cell. NEVER bleed across cell boundaries, NEVER merge neighboring sprites, NEVER move a sprite toward the center.\n\
 - Keep ALL gutters and transparent areas SOLID, PURE, FLAT {chroma_name} with zero glow, zero drop shadows, and zero color spill.\n\
-- Maintain consistent art direction ({anchors}), lighting, and material quality across every cell.{feedback_block}"
+- Maintain STRICT color, brightness, and font-style consistency ({anchors}): preserve each sprite's EXACT original RGB hue and luminance (never wash dark charcoal/silver into bright white or drift into gold/blue), and use IDENTICAL font family, stroke weight, outline, and bevel across every item in the same series (if Row/Cell 1 is a STYLE ANCHOR, match its typography and finish verbatim across all remaining cells).{feedback_block}"
         );
     }
 
@@ -1255,7 +1255,7 @@ Task: Faithfully 4x HD remaster this game UI atlas (square 1:1) into {lang_name}
 - Keep all existing digits and symbols ultra-crisp, solid, high-contrast, and in their exact pixel positions.\n\
 Strict game-texture rules:\n\
 - Preserve 100% of the exact button boxes, metallic bevels, ornamental dividers, and UV coordinates — nothing may shift or touch box edges (keep safe inner padding).\n\
-- Match the original typography weight, engraved/embossed shading, and contrast ({anchors}) so text integrates organically with the button surface (no hollow/washed-out letters, no smeared background filigree).\n\
+- Match the original typography weight, engraved/embossed shading, and EXACT original RGB hue/luminance ({anchors}) across every button in the series (never shift silver to gold or brighten dark metallic bars; text integrates organically with no hollow/washed-out letters).\n\
 - {bg_rule}{feedback_block}",
                 lang_name = target_lang.display_name(),
                 mappings = mapping_lines.join("\n")
@@ -1277,7 +1277,7 @@ Task: Faithfully remaster and 4x HD upscale this game UI frame / icon sprite (sq
 Strict game-texture rules:\n\
 - Preserve 100% of the EXACT UV position, bounding box, silhouette, symmetry, and proportions of every piece. Zero shifting, zero resizing, zero extra elements.\n\
 - {chroma_line}\n\
-- Enhance material detail (engraved metal, wood, stone, parchment, bevels; {anchors}) matching the original shading and palette.{feedback_block}"
+- Enhance material detail (engraved metal, wood, stone, parchment, bevels; {anchors}) strictly matching the original shading, hue, luminance, and series consistency.{feedback_block}"
             )
         }
         // A. T1 / T6 — Opaque Art, Map, Portrait, 4:3 Scene, or Isolated Logo
@@ -1294,7 +1294,7 @@ Strict game-texture rules:\n\
 Task: Faithfully remaster and 4x HD upscale this classic game illustration / texture (square 1:1, crisp high-resolution output).\n\
 Strict game-texture rules:\n\
 - Preserve 100% of the exact pixel-aligned layout, borders, framing, proportions, silhouettes, and any existing labels in their EXACT original coordinates (UV-mapped game texture: zero shifting, zero cropping, zero reframing).\n\
-- Enhance crisp hand-inked details, brushwork, materials, and lighting faithfully matching the original palette and art direction ({anchors}). Do NOT invent new objects or alter spellings.\n\
+- Enhance crisp hand-inked details, brushwork, materials, and lighting faithfully preserving the original RGB colors, brightness, and art direction ({anchors}); match font family and weight across series items. Do NOT invent new objects or alter spellings.\n\
 - Full-bleed framing with zero added borders or watermarks.{chroma_extra}{feedback_block}"
             )
         }
@@ -1339,21 +1339,22 @@ SCHEMA = {{
 }}
 
 def run_job(job):
-    res = agent(
+    return agent(
         prompt=(
-            job["prompt"]
-            + "\nReturn ONLY JSON with atlas_id=\"" + job["atlas_id"]
+            f"Read the reference image at {{job['input_png']}} and execute this edit/upscale task:\n"
+            + job["prompt"]
+            + "\nSave the generated image and call finish with ONLY JSON: atlas_id=\""
+            + job["atlas_id"]
             + "\", output_path=<saved image absolute path>, status=\"ok\"."
         ),
         schema=SCHEMA,
         role=f"NB3 {{job['atlas_id']}}",
         type_name="image-generator",
     )
-    return res
 
-phase(f"NB3 Wave {{WAVE_INDEX}} ({{len(JOBS)}} atlas calls)", lambda: None)
-results = parallel([lambda j=j: run_job(j) for j in JOBS])
-return {{"game_slug": GAME_SLUG, "wave_index": WAVE_INDEX, "results": results}}
+phase(f"NB3 Wave {{WAVE_INDEX}} ({{len(JOBS)}} atlas calls)")
+results = await parallel(JOBS, run_job)
+print(json.dumps({{"game_slug": GAME_SLUG, "wave_index": WAVE_INDEX, "results": results}}))
 "#,
         slug = serde_json::to_string(game_slug).unwrap_or_else(|_| "\"game\"".into()),
     )

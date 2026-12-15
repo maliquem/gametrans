@@ -615,8 +615,9 @@ mod tests {
         assert!(plan.calls_saved_vs_naive_pct > 70.0);
         assert_eq!(plan.waves.len(), 1);
         let wave_py = fs::read_to_string(&plan.waves[0].workflow_script_path).unwrap();
-        assert!(wave_py.contains("parallel("));
+        assert!(wave_py.contains("await parallel(JOBS, run_job)"));
         assert!(wave_py.contains("image-generator"));
+        assert!(!wave_py.contains("\nreturn "));
 
         let grid_job = plan
             .atlas_jobs
