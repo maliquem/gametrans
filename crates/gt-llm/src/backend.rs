@@ -3,7 +3,7 @@ use crate::prompts::BuiltPrompt;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -17,6 +17,84 @@ pub struct LlmResponse {
     pub model_used: String,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+}
+
+/// A failure that would hit every request (no key, no network, quota, provider down): a batch must
+/// stop on it instead of trying the next scene.
+#[derive(Debug)]
+pub struct ProviderUnavailable(String);
+
+impl std::fmt::Display for ProviderUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProviderUnavailable {}
+
+pub fn is_provider_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<ProviderUnavailable>())
+}
+
+pub fn http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()?)
+}
+
+fn read_api_key(env_name: &str, is_local: bool) -> Result<String> {
+    match std::env::var(env_name) {
+        Ok(key) => Ok(key),
+        Err(_) if is_local => Ok("local-no-key".into()),
+        Err(_) => Err(ProviderUnavailable(format!("missing environment variable '{env_name}'")).into()),
+    }
+}
+
+const MAX_ATTEMPTS: u32 = 4;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Send a JSON request, waiting and trying again when the provider is busy or unreachable.
+/// A request that timed out is not repeated: the provider may have finished it and charged for it.
+async fn send_json(request: RequestBuilder, what: &str) -> Result<Value> {
+    let mut backoff = Duration::from_secs(2);
+    let mut attempt = 1;
+    loop {
+        let this_try = request.try_clone().context("request cannot be repeated")?;
+        let (reason, wait) = match this_try.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let wait = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+                    .map_or(backoff, Duration::from_secs);
+                let body = resp.text().await.with_context(|| format!("reading the {what} response"))?;
+                if status.is_success() {
+                    return serde_json::from_str(&body).with_context(|| format!("decoding the {what} response"));
+                }
+                let reason = format!("{what} HTTP {status}: {body}");
+                match status {
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT => {}
+                    _ if status.is_server_error() => {}
+                    StatusCode::UNAUTHORIZED
+                    | StatusCode::PAYMENT_REQUIRED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND => return Err(ProviderUnavailable(reason).into()),
+                    _ => return Err(anyhow!(reason)),
+                }
+                (reason, wait)
+            }
+            Err(err) if err.is_connect() => (format!("{what} is unreachable: {err}"), backoff),
+            Err(err) => return Err(err).with_context(|| format!("{what} request failed")),
+        };
+        if attempt == MAX_ATTEMPTS || wait > MAX_WAIT {
+            return Err(ProviderUnavailable(reason).into());
+        }
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+        backoff *= 4;
+    }
 }
 
 /// Execute a prompt against ANY configured RoleTarget (API credit OR direct headless CLI).
@@ -37,15 +115,7 @@ pub async fn invoke_role(
             is_local,
             ..
         } => {
-            let api_key = if *is_local {
-                std::env::var(api_key_env).unwrap_or_else(|_| "local-no-key".into())
-            } else {
-                std::env::var(api_key_env).with_context(|| {
-                    format!(
-                        "missing environment variable '{api_key_env}' for API provider {provider:?} (model {model})"
-                    )
-                })?
-            };
+            let api_key = read_api_key(api_key_env, *is_local)?;
             match provider {
                 ApiProvider::Gemini => {
                     call_gemini(client, &api_key, base_url.as_deref(), model, prompt, max_tokens, *temperature).await
@@ -114,18 +184,11 @@ async fn call_gemini(
         "generationConfig": gen_cfg
     });
 
-    let resp = client
+    let request = client
         .post(&url)
         .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .context("Gemini API request failed")?;
-    let status = resp.status();
-    let val: Value = resp.json().await.context("decoding Gemini JSON response")?;
-    if !status.is_success() {
-        return Err(anyhow!("Gemini API HTTP {status}: {val}"));
-    }
+        .json(&body);
+            let val = send_json(request, "Gemini API").await?;
     let text = val["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
         .ok_or_else(|| anyhow!("Gemini API returned no text part: {val}"))?
@@ -176,19 +239,12 @@ async fn call_anthropic(
         body["temperature"] = json!(t);
     }
 
-    let resp = client
+    let request = client
         .post(&url)
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .await
-        .context("Anthropic API request failed")?;
-    let status = resp.status();
-    let val: Value = resp.json().await.context("decoding Anthropic JSON")?;
-    if !status.is_success() {
-        return Err(anyhow!("Anthropic API HTTP {status}: {val}"));
-    }
+        .json(&body);
+            let val = send_json(request, "Anthropic API").await?;
     let text = val["content"][0]["text"]
         .as_str()
         .ok_or_else(|| anyhow!("Anthropic API returned no text: {val}"))?
@@ -227,18 +283,11 @@ async fn call_openai_compat(
         body["temperature"] = json!(t);
     }
 
-    let resp = client
+    let request = client
         .post(&url)
         .bearer_auth(api_key)
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("OpenAI-compatible request to {url} failed"))?;
-    let status = resp.status();
-    let val: Value = resp.json().await.context("decoding OpenAI-compatible JSON")?;
-    if !status.is_success() {
-        return Err(anyhow!("OpenAI-compatible HTTP {status}: {val}"));
-    }
+        .json(&body);
+            let val = send_json(request, "OpenAI-compatible").await?;
     let text = val["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| anyhow!("OpenAI-compatible API returned no content: {val}"))?
@@ -297,17 +346,25 @@ async fn call_cli(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // shortcut: ends only the CLI itself on timeout, use a job object if its children linger.
+        .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("failed to spawn CLI '{bin}' with args {args:?}"))?;
+        .map_err(|err| ProviderUnavailable(format!("failed to spawn CLI '{bin}' with args {args:?}: {err}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(combined_prompt.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .with_context(|| format!("CLI '{bin}' timed out after {timeout_secs}s"))??;
+    let stdin = child.stdin.take();
+    let feed = async {
+        if let Some(mut stdin) = stdin {
+            stdin.write_all(combined_prompt.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+        std::io::Result::Ok(())
+    };
+    let (fed, output) = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        tokio::join!(feed, child.wait_with_output())
+    })
+    .await
+    .with_context(|| format!("CLI '{bin}' timed out after {timeout_secs}s"))?;
+    let output = output?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -317,6 +374,7 @@ async fn call_cli(
             err.trim()
         ));
     }
+    fed.with_context(|| format!("sending the prompt to CLI '{bin}'"))?;
 
     let raw = String::from_utf8_lossy(&output.stdout).to_string();
     let unwrapped = unwrap_cli_envelope(&raw);
@@ -446,15 +504,7 @@ pub async fn invoke_vision_ocr(
             is_local,
             ..
         } => {
-            let api_key = if *is_local {
-                std::env::var(api_key_env).unwrap_or_else(|_| "local-no-key".into())
-            } else {
-                std::env::var(api_key_env).with_context(|| {
-                    format!(
-                        "missing environment variable '{api_key_env}' for vision_ocr {provider:?} ({model})"
-                    )
-                })?
-            };
+            let api_key = read_api_key(api_key_env, *is_local)?;
 
             match provider {
                 ApiProvider::Gemini => {
@@ -481,18 +531,11 @@ pub async fn invoke_vision_ocr(
                         }],
                         "generationConfig": gen_cfg
                     });
-                    let resp = client
+                    let request = client
                         .post(&url)
                         .header("x-goog-api-key", &api_key)
-                        .json(&body)
-                        .send()
-                        .await
-                        .context("Gemini Vision OCR request failed")?;
-                    let status = resp.status();
-                    let val: Value = resp.json().await.context("decoding Gemini Vision JSON")?;
-                    if !status.is_success() {
-                        return Err(anyhow!("Gemini Vision HTTP {status}: {val}"));
-                    }
+                        .json(&body);
+            let val = send_json(request, "Gemini Vision").await?;
                     let text = val["candidates"][0]["content"]["parts"][0]["text"]
                         .as_str()
                         .ok_or_else(|| anyhow!("Gemini Vision returned no text part: {val}"))?
@@ -528,18 +571,11 @@ pub async fn invoke_vision_ocr(
                     if let Some(t) = temperature {
                         body["temperature"] = json!(t);
                     }
-                    let resp = client
+                    let request = client
                         .post(&url)
                         .bearer_auth(&api_key)
-                        .json(&body)
-                        .send()
-                        .await
-                        .with_context(|| format!("Vision OCR request to {url} failed"))?;
-                    let status = resp.status();
-                    let val: Value = resp.json().await.context("decoding Vision OCR JSON")?;
-                    if !status.is_success() {
-                        return Err(anyhow!("Vision OCR HTTP {status}: {val}"));
-                    }
+                        .json(&body);
+            let val = send_json(request, "Vision OCR").await?;
                     let text = val["choices"][0]["message"]["content"]
                         .as_str()
                         .ok_or_else(|| anyhow!("Vision OCR returned no content: {val}"))?
@@ -576,19 +612,12 @@ pub async fn invoke_vision_ocr(
                             ]
                         }]
                     });
-                    let resp = client
+                    let request = client
                         .post(&url)
                         .header("x-api-key", &api_key)
                         .header("anthropic-version", "2023-06-01")
-                        .json(&body)
-                        .send()
-                        .await
-                        .context("Anthropic Vision OCR request failed")?;
-                    let status = resp.status();
-                    let val: Value = resp.json().await.context("decoding Anthropic Vision JSON")?;
-                    if !status.is_success() {
-                        return Err(anyhow!("Anthropic Vision HTTP {status}: {val}"));
-                    }
+                        .json(&body);
+            let val = send_json(request, "Anthropic Vision").await?;
                     let text = val["content"][0]["text"]
                         .as_str()
                         .ok_or_else(|| anyhow!("Anthropic Vision returned no text: {val}"))?
@@ -679,15 +708,7 @@ pub async fn invoke_image_edit_with_opts(
         ));
     };
 
-    let api_key = if *is_local {
-        std::env::var(api_key_env).unwrap_or_else(|_| "local-no-key".into())
-    } else {
-        std::env::var(api_key_env).with_context(|| {
-            format!(
-                "missing environment variable '{api_key_env}' for image_edit {provider:?} ({model})"
-            )
-        })?
-    };
+    let api_key = read_api_key(api_key_env, *is_local)?;
 
     let img_b64 = B64.encode(reference_png);
     match provider {
@@ -727,18 +748,11 @@ pub async fn invoke_image_edit_with_opts(
                 "generationConfig": gen_cfg
             });
 
-            let resp = client
+            let request = client
                 .post(&url)
                 .header("x-goog-api-key", &api_key)
-                .json(&body)
-                .send()
-                .await
-                .context("AI Studio Image Edit (Nano Banana) request failed")?;
-            let status = resp.status();
-            let val: Value = resp.json().await.context("decoding AI Studio image response")?;
-            if !status.is_success() {
-                return Err(anyhow!("AI Studio Image API HTTP {status}: {val}"));
-            }
+                .json(&body);
+            let val = send_json(request, "AI Studio Image API").await?;
 
             let parts = val["candidates"][0]["content"]["parts"]
                 .as_array()

@@ -40,13 +40,10 @@ mod tests {
         use gt_context::{FontMetrics, LintConfig};
         use gt_core::{
             ProjectDb, ProjectMeta, Scene, SceneCategory, SceneLine, SceneState, SourceLang,
-            Step1Fidelity, Step2Localization, TargetLang, blake3_hex,
+            Step1Fidelity, Step2Localization, Step3Audit, TargetLang, blake3_hex,
         };
         use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
         use tempfile::tempdir;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
         let dir = tempdir().unwrap();
         let db = ProjectDb::open(dir.path().join("project.redb")).unwrap();
@@ -135,30 +132,11 @@ mod tests {
         })
         .unwrap();
 
-        // Start local mock OpenAI-compatible server capturing the exact HTTP request body.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_body = Arc::new(Mutex::new(String::new()));
-        let seen_clone = seen_body.clone();
-        let srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 16384];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = serde_json::json!({
-                    "choices": [{
-                        "message": { "content": "{\"lines\": {\"L1\": \"Unrequested\", \"L2\": \"New Quest\"}}" }
-                    }]
-                })
-                .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
+        let (addr, seen) = mock_server(vec![
+            (200, reply("no json here")),
+            (200, reply("{\"lines\": {\"L1\": \"Unrequested\", \"L2\": \"New Quest\"}}")),
+        ])
+        .await;
 
         let mut cfg = ProvidersConfig::default();
         cfg.writer = RoleTarget::Api {
@@ -181,16 +159,42 @@ mod tests {
             ..Default::default()
         };
 
+        // The scene was already approved when the font limit came in.
+        db.record_lint(gt_context::lint_scene(
+            &db.get_scene("s1").unwrap(),
+            TargetLang::En,
+            &db.get_step2("s1", TargetLang::En).unwrap().unwrap().lines,
+            &db.merged_knowledge().unwrap(),
+            &BTreeMap::new(),
+            &LintConfig::default(),
+        ).0)
+        .unwrap();
+        db.submit_step3(Step3Audit {
+            scene_id: "s1".into(),
+            target_lang: TargetLang::En,
+            approved: true,
+            has_real_conflict: false,
+            issues: vec![],
+            summary: "ok".into(),
+            model_used: "mock".into(),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        // An unreadable reply leaves the draft and its audit alone.
+        let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, TargetLang::En, 1).await.unwrap();
+        assert_eq!((rep.lines_shortened, rep.remaining_overflows), (0, 1));
+        assert!(db.get_step3("s1", TargetLang::En).unwrap().is_some());
+
         let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, TargetLang::En, 3)
             .await
             .unwrap();
-        let _ = srv.await;
 
         assert_eq!(rep.scenes_checked, 1);
         assert_eq!(rep.lines_shortened, 1);
         assert_eq!(rep.remaining_overflows, 0);
         // Verify compliant line L1 was NEVER sent to the LLM (JSON body embeds escaped \"L2\").
-        let req_text = seen_body.lock().unwrap().clone();
+        let req_text = seen.lock().unwrap().last().unwrap().clone();
         let body_json = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
         let parsed_req: serde_json::Value = serde_json::from_str(body_json).unwrap();
         let user_msg = parsed_req["messages"][1]["content"].as_str().unwrap();
@@ -199,5 +203,68 @@ mod tests {
         let final_s2 = db.get_step2("s1", TargetLang::En).unwrap().unwrap();
         assert_eq!(final_s2.lines["L1"], "Start");
         assert_eq!(final_s2.lines["L2"], "New Quest");
+        // The approved draft can still be recovered.
+        let kept: Step2Localization = db.editorial("previous/s1|en").unwrap().unwrap();
+        assert_eq!(kept.lines["L2"], "Begin your grand adventure right now");
+    }
+
+    fn reply(content: &str) -> String {
+        serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string()
+    }
+
+    /// Local HTTP server that gives one answer per request, in order, and keeps what it received.
+    async fn mock_server(
+        replies: Vec<(u16, String)>,
+    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                log.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn busy_provider_is_retried_and_a_refused_key_is_not() {
+        let prompt = BuiltPrompt { system_cacheable: "s".into(), user_prompt: "u".into() };
+        let role = |addr| RoleTarget::Api {
+            provider: ApiProvider::OpenAiCompat,
+            model: "m".into(),
+            api_key_env: "MOCK_KEY".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            use_batch: false,
+            use_context_cache: false,
+            temperature: None,
+            is_local: true,
+        };
+        let client = http_client().unwrap();
+
+        let (addr, seen) =
+            mock_server(vec![(429, "slow down".into()), (503, "<html>".into()), (200, reply("ok"))]).await;
+        assert_eq!(invoke_role(&client, &role(addr), &prompt, 10).await.unwrap().text, "ok");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        let (addr, seen) = mock_server(vec![(401, "bad key".into()), (200, reply("ok"))]).await;
+        let err = invoke_role(&client, &role(addr), &prompt, 10).await.unwrap_err();
+        assert!(is_provider_unavailable(&err), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // A request the provider rejects is about that scene only.
+        let (addr, _) = mock_server(vec![(400, "too long".into())]).await;
+        let err = invoke_role(&client, &role(addr), &prompt, 10).await.unwrap_err();
+        assert!(!is_provider_unavailable(&err), "{err:#}");
     }
 }

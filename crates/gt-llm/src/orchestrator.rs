@@ -1,4 +1,4 @@
-use crate::backend::{build_batch_jsonl_line, extract_json_payload, invoke_role};
+use crate::backend::{build_batch_jsonl_line, extract_json_payload, http_client, invoke_role};
 use crate::config::{ApiProvider, ProvidersConfig, RoleTarget};
 use crate::prompts::{
     build_revision_prompt, build_step1_prompt, build_step2_prompt, build_step3_prompt,
@@ -11,7 +11,7 @@ use gt_core::{
     AuditIssue, BlindVote, CjkLineNote, EmotionalBeat, ProjectDb, SceneState, Step1Fidelity,
     Step2Localization, Step3Audit, Step4Tiebreak, TargetLang,
 };
-use reqwest::Client;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -36,7 +36,7 @@ pub async fn run_scene_locked(
     langs: &[TargetLang],
     max_lint_retries: u32,
 ) -> Result<SceneRunSummary> {
-    let client = Client::new();
+    let client = http_client()?;
     let meta = db.get_meta()?;
     let scene = db.get_scene(scene_id)?;
     let all_scenes = db.list_scenes()?;
@@ -447,6 +447,8 @@ pub struct VwfShortenReport {
     pub lines_shortened: usize,
     pub remaining_overflows: usize,
     pub iterations_used: u32,
+    /// Approved scenes whose text changed: the old draft and verdict went to the history.
+    pub review_again: Vec<String>,
 }
 
 /// Match all deterministic VWF / line-count overflow codes emitted by `gt_context::lint_scene`.
@@ -466,7 +468,7 @@ pub async fn shorten_vwf_overflows(
     lang: TargetLang,
     max_rounds: u32,
 ) -> Result<VwfShortenReport> {
-    let client = Client::new();
+    let client = http_client()?;
     let knowledge = db.merged_knowledge()?;
     let scenes = db.list_scenes()?;
 
@@ -474,12 +476,17 @@ pub async fn shorten_vwf_overflows(
     let mut lines_shortened = 0usize;
     let mut remaining_overflows = 0usize;
     let mut iterations_used = 0u32;
+    let mut review_again = Vec::new();
 
     for sc in &scenes {
         let Some(mut s2) = db.get_step2(&sc.id, lang)? else {
             continue;
         };
         scenes_checked += 1;
+        let approved = matches!(
+            sc.state_by_lang.get(&lang),
+            Some(SceneState::Reviewed | SceneState::Audited)
+        );
         let recent = db.recent_crutch_counts(lang, sc.order_index, 12)?;
 
         for round in 1..=max_rounds.max(1) {
@@ -527,19 +534,31 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
             };
 
             let resp = invoke_role(&client, &cfg.writer, &prompt, 2048).await?;
-            let val = extract_json_payload(&resp.text)?;
-            let patched: BTreeMap<String, String> =
-                serde_json::from_value(val["lines"].clone()).unwrap_or_default();
+            // An unreadable reply changes nothing: the scene keeps its draft and its verdict.
+            let patched: BTreeMap<String, String> = extract_json_payload(&resp.text)
+                .and_then(|val| Ok(serde_json::from_value(val["lines"].clone())?))
+                .unwrap_or_default();
+            let mut changed = false;
             for (k, v) in patched {
-                if overflow_issues.iter().any(|issue| issue.line_id == k) && s2.lines.contains_key(&k) {
-                    s2.lines.insert(k, v);
+                if overflow_issues.iter().any(|issue| issue.line_id == k)
+                    && !v.trim().is_empty()
+                    && let Some(current) = s2.lines.get_mut(&k)
+                    && *current != v
+                {
+                    *current = v;
                     lines_shortened += 1;
+                    changed = true;
                 }
             }
-            s2.attempt += 1;
-            s2.model_used = resp.model_used;
-            s2.created_at = Utc::now();
-            db.submit_step2(s2.clone())?;
+            if changed {
+                s2.attempt += 1;
+                s2.model_used = resp.model_used;
+                s2.created_at = Utc::now();
+                db.submit_step2(s2.clone())?;
+                if approved && !review_again.contains(&sc.id) {
+                    review_again.push(sc.id.clone());
+                }
+            }
 
             let (post_rep, _) = lint_scene(sc, lang, &s2.lines, &knowledge, &recent, lint_cfg);
             let still_bad = post_rep
@@ -563,5 +582,6 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
         lines_shortened,
         remaining_overflows,
         iterations_used,
+        review_again,
     })
 }

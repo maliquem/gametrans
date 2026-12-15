@@ -1207,7 +1207,29 @@ impl ProjectDb {
         let key = lang_key(&step2.scene_id, step2.target_lang);
         let s2_bytes = enc(&step2)?;
         let sc_bytes = enc(&scene)?;
+        let audited = match self.get_step3(&step2.scene_id, step2.target_lang)? {
+            Some(audit) => self.get_step2(&step2.scene_id, step2.target_lang)?.map(|draft| (draft, audit)),
+            None => None,
+        };
         let wtx = self.db.begin_write()?;
+        // The new draft drops the verdict below, so an audited draft goes to the history first.
+        if let Some((draft, audit)) = audited {
+            let archive = format!(
+                "history/{}/{}/{}",
+                step2.scene_id,
+                Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                step2.target_lang.as_str()
+            );
+            let history = (
+                &draft,
+                self.get_lint(&step2.scene_id, step2.target_lang)?,
+                audit,
+                self.get_step4(&step2.scene_id, step2.target_lang)?,
+            );
+            let mut t = wtx.open_table(EDITORIAL)?;
+            t.insert(archive.as_str(), enc(&history)?.as_slice())?;
+            t.insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
+        }
         {
             let mut t2 = wtx.open_table(T_STEP2)?;
             t2.insert(key.as_str(), s2_bytes.as_slice())?;
@@ -1575,7 +1597,8 @@ impl ProjectDb {
 
     /// Atomically replace extracted textures and layouts for a fresh source scan while
     /// preserving any existing user edits (`translations`, `review_status_by_lang`,
-    /// `translated_paths`, `source_text`, `classification_locked`) on surviving layout keys.
+    /// `translated_paths`, `source_text`, `classification_locked`) on surviving layout keys,
+    /// and the OCR reading of textures whose pixels did not change.
     pub fn replace_textures_and_layouts(
         &self,
         items: &[TextureRecord],
@@ -1586,6 +1609,11 @@ impl ProjectDb {
             .into_iter()
             .map(|l| (l.key.clone(), l))
             .collect();
+        let existing_textures: std::collections::BTreeMap<String, TextureRecord> = self
+            .list_textures()?
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
 
         let wtx = self.db.begin_write()?;
         {
@@ -1593,8 +1621,19 @@ impl ProjectDb {
             wtx.delete_table(T_TEX_LAYOUTS)?;
             let mut t_tex = wtx.open_table(T_TEXTURES)?;
             for item in items {
-                let bytes = enc(item)?;
-                t_tex.insert(item.id.as_str(), bytes.as_slice())?;
+                let mut merged = item.clone();
+                if let Some(prev) = existing_textures.get(&item.id)
+                    && prev.blake3 == item.blake3
+                    && item.ocr_stage == OcrStage::None
+                {
+                    merged.ocr_has_text = prev.ocr_has_text;
+                    merged.ocr_stage = prev.ocr_stage;
+                    merged.ocr_confidence = prev.ocr_confidence;
+                    merged.ocr_boxes = prev.ocr_boxes.clone();
+                    merged.ocr_full_text = prev.ocr_full_text.clone();
+                    merged.scene_id = prev.scene_id.clone();
+                }
+                t_tex.insert(item.id.as_str(), enc(&merged)?.as_slice())?;
             }
             let mut t_lyt = wtx.open_table(T_TEX_LAYOUTS)?;
             for l in layouts {
