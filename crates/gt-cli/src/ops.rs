@@ -15,7 +15,7 @@ use gt_llm::{
     ProvidersConfig, RoleTarget, export_stage_batch_jsonl, run_scene_locked,
 };
 use gt_prisma::{
-    BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root,
+    BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root, restore_backup_pack,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -733,6 +733,7 @@ pub fn op_export_translation_pack(
         let res = create_and_deliver_backup_pack(
             &meta.slug,
             BackupKind::Translation,
+            project_dir,
             &include,
             &dest_root,
             prev,
@@ -769,7 +770,15 @@ pub fn op_backup_sync(
         .find(|r| r.kind == kind);
     drop(db);
 
-    let mut include = vec![project_db_path(project_dir), PathBuf::from(&meta.docs_dir)];
+    let mut include = vec![PathBuf::from(&meta.docs_dir)];
+    match kind {
+        BackupKind::Full => include.push(project_dir.join(".gametrans")),
+        BackupKind::Textures => {
+            include.push(project_db_path(project_dir));
+            include.extend(crate::tex_ops::texture_backup_paths(project_dir)?);
+        }
+        BackupKind::Translation | BackupKind::Series => include.push(project_db_path(project_dir)),
+    }
     let dist_dir = project_dir.join("dist");
     if dist_dir.exists() {
         include.push(dist_dir);
@@ -788,10 +797,32 @@ pub fn op_backup_sync(
         .unwrap_or_else(default_prisma_backup_root);
 
     let res =
-        create_and_deliver_backup_pack(&meta.slug, kind, &include, &dest_root, prev, force)?;
+        create_and_deliver_backup_pack(&meta.slug, kind, project_dir, &include, &dest_root, prev, force)?;
     if !res.skipped_unchanged {
         let db2 = ProjectDb::open(project_db_path(project_dir))?;
         db2.record_backup(&res.receipt)?;
     }
     Ok(serde_json::to_value(res)?)
+}
+
+/// Verify a backup pack and unpack it into a new folder.
+pub fn op_backup_restore(pack: &Path, out_dir: &Path) -> Result<Value> {
+    let report = restore_backup_pack(pack, out_dir)?;
+    let mut out = serde_json::to_value(report)?;
+    let db_path = project_db_path(out_dir);
+    if db_path.is_file() {
+        // The database stores absolute paths, so the folder only works as a project in its old place.
+        let docs_dir = PathBuf::from(ProjectDb::open(&db_path)?.get_meta()?.docs_dir);
+        let original = docs_dir.ancestors().nth(2).unwrap_or(&docs_dir).to_path_buf();
+        let here = std::fs::canonicalize(out_dir)?;
+        if std::fs::canonicalize(&original).ok() != Some(here) {
+            out["warning"] = json!(format!(
+                "this project lived in {}: move the restored folder there before using it, its images are recorded with that path",
+                original.display()
+            ));
+        }
+    } else {
+        out["warning"] = json!("pack without .gametrans/project.redb (older format): put each file back by hand");
+    }
+    Ok(out)
 }

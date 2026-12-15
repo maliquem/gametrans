@@ -604,10 +604,20 @@ fn end_to_end_textures_ocr_recreate_conference_colab_dual_track_and_prisma_backu
     let redecoded_tm2 = gt_tex::decode_tm2(&fs::read(tm2_out).unwrap()).unwrap();
     assert_eq!(redecoded_tm2[0].bpp, 4, "Trilha A must preserve 4bpp TM2!");
     assert_eq!(exp["prisma_backup"]["skipped_unchanged"], false);
-    assert!(
-        std::path::Path::new(exp["prisma_backup"]["receipt"]["pack_path"].as_str().unwrap())
-            .exists()
+
+    // The pack brings back the database and the translated images, in the same places.
+    let restored = tmp.path().join("restored");
+    let back = call_tool(
+        &mut rpc,
+        10,
+        "backup_restore",
+        json!({ "pack_path": exp["prisma_backup"]["receipt"]["pack_path"], "out_dir": restored.to_str().unwrap() }),
     );
+    assert_eq!(back["digest_matches_manifest"], true, "{back}");
+    assert!(back["warning"].as_str().unwrap().contains("move the restored folder"), "{back}");
+    assert!(restored.join(".gametrans/project.redb").is_file());
+    assert!(restored.join(".gametrans/textures/translated/en").read_dir().unwrap().next().is_some());
+    assert!(!restored.join(".gametrans/textures/extracted_png").exists());
 
     drop(stdin);
     let _ = child.wait();
@@ -1262,7 +1272,7 @@ regions = [{{ start = 8, end = 80 }}]
     assert_eq!(bad_xd["result"]["isError"], true);
     let tl = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}));
     let tools=tl["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(),45);
+    assert_eq!(tools.len(),46);
     assert!(tools.iter().any(|t|t["name"]=="editorial"));
 
     drop(stdin);

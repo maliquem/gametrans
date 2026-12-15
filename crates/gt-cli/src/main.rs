@@ -160,6 +160,14 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Verify a backup pack and unpack it into a new or empty folder.
+    Restore {
+        #[arg(long)]
+        pack: PathBuf,
+        /// Use the project's original path to keep working on it.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// Native pure-Rust texture extraction (ISO, BIN+CUE, TIM, TM2, DDS, carver, CLUT dedup, tiles).
     TexExtract {
         #[arg(long, default_value = ".")]
@@ -707,6 +715,7 @@ async fn run_main() -> Result<()> {
             };
             ops::op_backup_sync(&project_dir, k, &[], dest_dir.as_deref(), force)?
         }
+        Cmd::Restore { pack, out_dir } => ops::op_backup_restore(&pack, &out_dir)?,
         Cmd::TexExtract {
             project_dir,
             source,

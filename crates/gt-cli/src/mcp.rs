@@ -297,6 +297,10 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             ops::op_backup_sync(pdir, kind, &extra, dest, force)
         }
+        "backup_restore" => ops::op_backup_restore(
+            Path::new(req_str(&args, "pack_path")?),
+            Path::new(req_str(&args, "out_dir")?),
+        ),
         "tex_extract" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
             let src = args.get("source_path").and_then(|v| v.as_str()).map(Path::new);
@@ -1104,7 +1108,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "backup_sync",
-            "description": "Package and send translation, texture, series, or full pack to Prisma for automatic Google Drive backup (deduplicated by BLAKE3).",
+            "description": "Package and send translation, texture (paid images included), series, or full pack (the whole project) to Prisma for automatic Google Drive backup (deduplicated by BLAKE3).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1115,6 +1119,18 @@ fn tool_definitions() -> Value {
                     "force": {"type":"boolean"}
                 },
                 "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "backup_restore",
+            "description": "Verify a backup pack (.zip) and unpack it into a new or empty folder. Never overwrites existing files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pack_path": {"type":"string"},
+                    "out_dir": {"type":"string", "description":"New or empty folder. Use the project's original path to keep working on it."}
+                },
+                "required": ["pack_path", "out_dir"]
             }
         },
         {

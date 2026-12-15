@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use gt_core::{BackupChannel, BackupKind, BackupReceipt, ProjectDb};
 use serde::{Deserialize, Serialize};
@@ -236,6 +236,13 @@ pub fn validate_backup_pack_reply(reply: &serde_json::Value) -> Result<Option<u6
     }
 }
 
+struct PipeDelivery {
+    job: Option<u64>,
+    /// `false` while Prisma is still uploading: the upload may yet fail.
+    finished: bool,
+    note: String,
+}
+
 /// Trigger a live Google Drive upload over `prisma-link` using either `cap::BACKUP_PACK` (future Prisma)
 /// or Prisma's ALREADY-SHIPPED `cap::SAVES` (`Request::SaveBackup` + `Request::SaveStatus` poll)!
 #[cfg(windows)]
@@ -246,7 +253,7 @@ fn upload_via_prisma_pipe(
     target_dir: &Path,
     final_zip: &Path,
     digest: &str,
-) -> Option<(Option<u64>, String)> {
+) -> Option<PipeDelivery> {
     if pipe_disabled_by_env() || is_ephemeral_temp_dir(target_dir) {
         return None;
     }
@@ -266,10 +273,11 @@ fn upload_via_prisma_pipe(
             && let Ok(reply) = read_prisma_frame(&mut pipe)
             && let Ok(job) = validate_backup_pack_reply(&reply)
         {
-            return Some((
+            return Some(PipeDelivery {
                 job,
-                format!("Enviado via pipe prisma-link (cap backup.pack) -> Google Drive: {reply}"),
-            ));
+                finished: reply.get("state").and_then(|v| v.as_str()) != Some("busy"),
+                note: format!("Enviado via pipe prisma-link (cap backup.pack) -> Google Drive: {reply}"),
+            });
         }
     }
 
@@ -315,22 +323,95 @@ fn upload_via_prisma_pipe(
                 }
             }
             if st == "done" || st == "busy" {
-                return Some((
-                    job_id,
-                    format!(
+                return Some(PipeDelivery {
+                    job: job_id,
+                    finished: st == "done",
+                    note: format!(
                         "Upload disparado no Prisma via prisma-link (cap saves, job={job_id:?}, estado={st}) -> Google Drive."
                     ),
-                ));
+                });
             }
         }
     }
     None
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub out_dir: String,
+    pub files_restored: usize,
+    pub digest_blake3: String,
+    /// `false` when the `.meta.json` sidecar is missing: only the zip's own checksums were verified.
+    pub digest_matches_manifest: bool,
+}
+
+fn hash_entry(hasher: &mut blake3::Hasher, name: &str, mut data: impl Read) -> Result<()> {
+    hasher.update(name.as_bytes());
+    hasher.update(&[0u8]);
+    let mut buf = [0u8; 32_768];
+    loop {
+        let n = data.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+/// Content digest of a written pack, comparable with the one computed from the source files.
+fn digest_of_pack(pack: &Path) -> Result<(String, usize)> {
+    let mut zip = zip::ZipArchive::new(File::open(pack)?)?;
+    let mut hasher = blake3::Hasher::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i)?;
+        let name = entry.name().to_string();
+        hash_entry(&mut hasher, &name, entry)?;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), zip.len()))
+}
+
+/// Verify a pack and unpack it into a new or empty folder. Existing files are never overwritten.
+pub fn restore_backup_pack(pack: &Path, out_dir: &Path) -> Result<RestoreReport> {
+    if out_dir.exists() && fs::read_dir(out_dir)?.next().is_some() {
+        bail!("{} is not empty; restore into a new folder", out_dir.display());
+    }
+    let (digest, files_restored) =
+        digest_of_pack(pack).with_context(|| format!("reading backup {}", pack.display()))?;
+    let sidecar = pack.with_extension("meta.json");
+    let digest_matches_manifest = sidecar.is_file();
+    if digest_matches_manifest {
+        let manifest: PackManifest = serde_json::from_slice(&fs::read(&sidecar)?)?;
+        if manifest.digest_blake3 != digest {
+            bail!("backup {} is damaged: its content does not match {}", pack.display(), sidecar.display());
+        }
+    }
+    zip::ZipArchive::new(File::open(pack)?)?.extract(out_dir)?;
+    Ok(RestoreReport {
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        files_restored,
+        digest_blake3: digest,
+        digest_matches_manifest,
+    })
+}
+
+/// Name of an included path inside the pack: where it sits in the project, so a restore rebuilds the
+/// project folder. Paths outside the project (the shared series database) go under `_externo/`.
+fn archive_name(src: &Path, project_dir: &Path) -> String {
+    if let (Ok(s), Ok(base)) = (fs::canonicalize(src), fs::canonicalize(project_dir))
+        && let Ok(rel) = s.strip_prefix(&base)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned());
+    format!("_externo/{}", name.unwrap_or_else(|| "dir".into()))
+}
+
 /// Package files deterministically into a `.zip` and deliver to Prisma (safe when DB handles are closed).
 pub fn create_and_deliver_backup_pack(
     slug: &str,
     kind: BackupKind,
+    project_dir: &Path,
     include_paths: &[PathBuf],
     dest_root: &Path,
     prev_same_kind: Option<BackupReceipt>,
@@ -353,18 +434,12 @@ pub fn create_and_deliver_backup_pack(
         if !src.exists() {
             continue;
         }
+        let base_name = archive_name(src, project_dir);
         if src.is_file() {
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".into());
-            files.push((src.clone(), name));
+            files.push((src.clone(), base_name));
         } else if src.is_dir() {
-            let base_name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "dir".into());
-            for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+            for entry in WalkDir::new(src) {
+                let entry = entry.with_context(|| format!("listing {} for backup", src.display()))?;
                 if entry.file_type().is_file() {
                     let rel = entry
                         .path()
@@ -378,20 +453,11 @@ pub fn create_and_deliver_backup_pack(
         }
     }
     files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.dedup_by(|a, b| a.1 == b.1);
 
     let mut hasher = blake3::Hasher::new();
     for (path, rel) in &files {
-        hasher.update(rel.as_bytes());
-        hasher.update(&[0u8]);
-        let mut f = File::open(path)?;
-        let mut buf = [0u8; 32_768];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
+        hash_entry(&mut hasher, rel, File::open(path)?)?;
     }
     let digest = hasher.finalize().to_hex().to_string();
 
@@ -419,13 +485,17 @@ pub fn create_and_deliver_backup_pack(
     {
         let out_file = File::create(&tmp_zip)?;
         let mut zip = zip::ZipWriter::new(out_file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (path, rel) in &files {
-            zip.start_file(rel, opts)?;
+            let method = if rel.ends_with(".png") { CompressionMethod::Stored } else { CompressionMethod::Deflated };
+            zip.start_file(rel, SimpleFileOptions::default().compression_method(method))?;
             let mut f = File::open(path)?;
             std::io::copy(&mut f, &mut zip)?;
         }
-        zip.finish()?;
+        zip.finish()?.sync_all()?;
+    }
+    if digest_of_pack(&tmp_zip)?.0 != digest {
+        fs::remove_file(&tmp_zip)?;
+        bail!("a project file changed while the backup was being written; run it again");
     }
     fs::rename(&tmp_zip, &final_zip)?;
     let size_bytes = fs::metadata(&final_zip)?.len();
@@ -448,14 +518,14 @@ pub fn create_and_deliver_backup_pack(
         None
     };
     #[cfg(not(windows))]
-    let pipe_delivery: Option<(Option<u64>, String)> = None;
+    let pipe_delivery: Option<PipeDelivery> = None;
 
-    let (channel, status, prisma_job_id, note) = if let Some((jid, msg)) = pipe_delivery {
+    let (channel, status, prisma_job_id, note) = if let Some(sent) = pipe_delivery {
         (
             BackupChannel::PrismaPipe,
-            "enviado_prisma_pipe".into(),
-            jid,
-            Some(msg),
+            if sent.finished { "enviado_prisma_pipe" } else { "envio_em_andamento" }.into(),
+            sent.job,
+            Some(sent.note),
         )
     } else {
         (
@@ -512,6 +582,7 @@ pub fn backup_pack_to_prisma(
     let res = create_and_deliver_backup_pack(
         &meta.slug,
         kind,
+        Path::new(&meta.docs_dir),
         include_paths,
         &dest_root,
         prev,
@@ -562,7 +633,22 @@ mod tests {
         )
         .unwrap();
         assert!(!r1.skipped_unchanged);
-        assert!(Path::new(&r1.receipt.pack_path).exists());
+        let pack = Path::new(&r1.receipt.pack_path);
+
+        // The pack restores into an empty folder, and only there.
+        let out = dir.path().join("restored");
+        let rep = restore_backup_pack(pack, &out).unwrap();
+        assert!(rep.digest_matches_manifest);
+        assert_eq!(fs::read_to_string(out.join("biblia.md")).unwrap(), "# Biblia teste\n");
+        assert!(restore_backup_pack(pack, &out).is_err(), "must not write over existing files");
+        // A pack whose content differs from its manifest is refused.
+        let mut manifest: PackManifest =
+            serde_json::from_slice(&fs::read(pack.with_extension("meta.json")).unwrap()).unwrap();
+        manifest.digest_blake3 = "0".into();
+        let copy = dir.path().join("copy.zip");
+        fs::copy(pack, &copy).unwrap();
+        fs::write(copy.with_extension("meta.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(restore_backup_pack(&copy, &dir.path().join("other")).is_err());
 
         // Second run with unchanged content must deduplicate cleanly!
         let r2 = backup_pack_to_prisma(

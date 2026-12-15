@@ -33,6 +33,23 @@ fn textures_work_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".gametrans").join("textures")
 }
 
+/// Everything in the texture folder that cannot be rebuilt for free: paid images, translations and
+/// manifests. Folders that `tex_extract` recreates from the game itself stay out.
+pub fn texture_backup_paths(project_dir: &Path) -> Result<Vec<PathBuf>> {
+    let work_dir = textures_work_dir(project_dir);
+    if !work_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(work_dir)? {
+        let entry = entry?;
+        if !["extracted_png", "extracted_native", "assembled_orig"].iter().any(|d| entry.file_name() == *d) {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
 /// Phase 2: Native pure-Rust texture extraction (ISO/BIN+CUE/game.toml/carver/dumps) or legacy ETE manifest import.
 pub fn op_tex_extract(
     project_dir: &Path,
@@ -688,16 +705,8 @@ pub fn op_tex_export_pack(
 
     let mut backup: Option<BackupSyncResult> = None;
     if auto_backup_prisma {
-        let work_dir = textures_work_dir(project_dir);
         let mut include = vec![export_root.clone(), project_db_path(project_dir)];
-        let mf = work_dir.join("manifest_texturas.json");
-        if mf.exists() {
-            include.push(mf);
-        }
-        let of = work_dir.join("manifest_outpaint_169.json");
-        if of.exists() {
-            include.push(of);
-        }
+        include.extend(texture_backup_paths(project_dir)?);
         let dest_root = meta
             .backup_dir
             .as_ref()
@@ -706,6 +715,7 @@ pub fn op_tex_export_pack(
         let res = create_and_deliver_backup_pack(
             &meta.slug,
             BackupKind::Textures,
+            project_dir,
             &include,
             &dest_root,
             prev,
