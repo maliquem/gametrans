@@ -951,10 +951,62 @@ fn fmv_undub_pipeline_gate_and_export() {
     assert!(!srt.contains("うおお！"));
     assert!(srt.contains("00:00:05,200 --> 00:00:06,400"));
 
-    // 7. Path-traversal slug rejected.
+    // 7. Path-traversal slug and unsafe line_id rejected.
     let bad_slug = rpc(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fmv_init","arguments":{"project_dir":pdir,"fmvs":[{"slug":"../evil","fps":15.0,"duration_sec":5.0,"audio_path":wav.to_string_lossy()}]}}}));
     assert_eq!(bad_slug["result"]["isError"], true);
+    let bad_cue_id = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fmv_init","arguments":{"project_dir":pdir,"fmvs":[{"slug":"ok","fps":15.0,"duration_sec":5.0,"audio_path":wav.to_string_lossy(),"cues":[{"line_id":"../bad","source":"あ"}]}]}}}));
+    assert_eq!(bad_cue_id["result"]["isError"], true);
+
+    // 8. Regressions (analise #2, #5, #7): bare --out filename, SOURCE dropdown, total_frames=0 export.
+    assert!(html.contains("curLang === 'source' ? c.source"));
+    let bare_out = Command::new(bin())
+        .current_dir(tmp.path())
+        .args(["fmv-review-html", "--project-dir", pdir, "--out", "bare_review.html"])
+        .output()
+        .unwrap();
+    assert!(bare_out.status.success(), "bare --out failed: {}", String::from_utf8_lossy(&bare_out.stderr));
+    assert!(tmp.path().join("bare_review.html").is_file());
+
+    let mp = pdir_p.join(".gametrans/fmv/manifest.json");
+    let mut mf: Value = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+    mf["fmvs"][0]["total_frames"] = json!(0);
+    fs::write(&mp, serde_json::to_string(&mf).unwrap()).unwrap();
+    let ok2 = rpc(json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fmv_apply_edits","arguments":{"project_dir":pdir,"approve":true}}}));
+    assert_ne!(ok2["result"]["isError"], true, "{ok2}");
+    let idx: Value = serde_json::from_str(&fs::read_to_string(pdir_p.join(".gametrans/fmv/export/fmv_index.json")).unwrap()).unwrap();
+    assert_eq!(idx[0]["cues"][0]["start_frame"], 15);
+    assert_eq!(idx[0]["cues"][2]["end_frame"], 96);
 
     drop(stdin);
     let _ = child.wait();
+
+    // 9. Regression (analise #3): fmv_align --slugs ed preserves edited `op` despite stale align_result.json.
+    if let Ok(py) = Command::new("python").arg("--version").output()
+        && py.status.success()
+    {
+        let mock_py = tmp.path().join("mock_py.cmd");
+        let work_dir = pdir_p.join(".gametrans/fmv/work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(
+            work_dir.join("align_result.json"),
+            serde_json::to_string(&json!({
+                "fmvs": {
+                    "op": {"cues": [{"line_id":"FMV_OP_001","start":9.9,"end":10.9,"old_start":1.0,"old_end":2.0}]},
+                    "ed": {"cues": [{"line_id":"FMV_ED_001","start":4.0,"end":5.0,"old_start":1.0,"old_end":2.0}]}
+                }
+            })).unwrap(),
+        ).unwrap();
+        fs::write(&mock_py, "@echo {\"ok\":true}\r\n").unwrap();
+        let st = Command::new(bin())
+            .args([
+                "fmv-align", "--project-dir", pdir, "--mode", "align",
+                "--slugs", "ed", "--python", mock_py.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "mock fmv-align failed: {}", String::from_utf8_lossy(&st.stderr));
+        let mf2: Value = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+        assert_eq!(mf2["fmvs"][0]["cues"][0]["start"], 1.0); // untouched!
+        assert_eq!(mf2["fmvs"][1]["cues"][0]["start"], 4.0); // updated!
+    }
 }

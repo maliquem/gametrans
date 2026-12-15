@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const WORKER_PY: &str = include_str!("../../../templates/fmv_align_worker.py");
 const REVIEW_HTML: &str = include_str!("../../../templates/fmv_review.html");
@@ -124,24 +124,6 @@ pub struct FmvAlignOptions {
     pub setup_venv: bool,
 }
 
-impl Default for FmvAlignOptions {
-    fn default() -> Self {
-        Self {
-            mode: "all".into(),
-            model: "large-v3".into(),
-            slugs: None,
-            blocks_path: None,
-            python_bin: None,
-            use_demucs: true,
-            pad_before: 0.08,
-            pad_after: 0.18,
-            min_gap_frames: 1,
-            slice_suspects: true,
-            setup_venv: false,
-        }
-    }
-}
-
 fn fmv_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".gametrans").join("fmv")
 }
@@ -151,7 +133,9 @@ fn manifest_path(project_dir: &Path) -> PathBuf {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_file_name(format!(
@@ -234,6 +218,30 @@ fn save_manifest(project_dir: &Path, m: &FmvManifest, backup_prev: bool) -> Resu
     let body = serde_json::to_string_pretty(m)? + "\n";
     atomic_write(&p, body.as_bytes())?;
     Ok(p)
+}
+
+fn is_safe_id(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn max_frame(f: &FmvEntry) -> u32 {
+    if f.total_frames > 0 {
+        f.total_frames - 1
+    } else {
+        ((f.duration_sec * f.fps).round().max(1.0) as u32) - 1
+    }
+}
+
+fn stderr_tail(bytes: &[u8], lines: usize) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    s.lines()
+        .rev()
+        .take(lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn frame_of(sec: f64, fps: f64, max_frame: u32) -> u32 {
@@ -324,38 +332,32 @@ fn audio_url_for_html(html_dir: &Path, audio_path: &str) -> String {
     }
 }
 
-fn load_db_translations(
-    project_dir: &Path,
-) -> (
+type DbTranslations = (
     String,
     String,
     Vec<TargetLang>,
     BTreeMap<(String, String, String), String>,
-) {
+);
+
+fn load_db_translations(project_dir: &Path) -> Result<DbTranslations> {
     let db_p = project_db_path(project_dir);
     if !db_p.exists() {
-        return ("fmv".into(), "gametrans".into(), vec![], BTreeMap::new());
+        return Ok(("fmv".into(), "gametrans".into(), vec![], BTreeMap::new()));
     }
-    let Ok(db) = ProjectDb::open(&db_p) else {
-        return ("fmv".into(), "gametrans".into(), vec![], BTreeMap::new());
-    };
-    let meta = match db.get_meta() {
-        Ok(m) => m,
-        Err(_) => return ("fmv".into(), "gametrans".into(), vec![], BTreeMap::new()),
-    };
+    let db = ProjectDb::open(&db_p)
+        .with_context(|| format!("failed to open {} for FMV translations", db_p.display()))?;
+    let meta = db.get_meta().context("failed to read project metadata")?;
     let mut map = BTreeMap::new();
-    if let Ok(scenes) = db.list_scenes() {
-        for &lang in &meta.target_langs {
-            for sc in &scenes {
-                if let Ok(Some(s2)) = db.get_step2(&sc.id, lang) {
-                    for (lid, txt) in s2.lines {
-                        map.insert((sc.id.clone(), lang.as_str().to_string(), lid), txt);
-                    }
+    for &lang in &meta.target_langs {
+        for sc in db.list_scenes()? {
+            if let Some(s2) = db.get_step2(&sc.id, lang)? {
+                for (lid, txt) in s2.lines {
+                    map.insert((sc.id.clone(), lang.as_str().to_string(), lid), txt);
                 }
             }
         }
     }
-    (meta.slug, meta.name, meta.target_langs, map)
+    Ok((meta.slug, meta.name, meta.target_langs, map))
 }
 
 fn validate_active_cues(m: &FmvManifest, require_non_empty_span: bool) -> (usize, usize, Vec<String>) {
@@ -363,11 +365,7 @@ fn validate_active_cues(m: &FmvManifest, require_non_empty_span: bool) -> (usize
     let mut skipped = 0usize;
     let mut errors = Vec::new();
     for f in &m.fmvs {
-        let max_f = if f.total_frames > 0 {
-            f.total_frames - 1
-        } else {
-            ((f.duration_sec * f.fps).round().max(1.0) as u32) - 1
-        };
+        let max_f = max_frame(f);
         let mut prev_end = -1.0_f64;
         let mut prev_ef: Option<u32> = None;
         for c in &f.cues {
@@ -435,12 +433,7 @@ pub fn op_fmv_init(
     let mut warnings = Vec::new();
     let mut total_cues = 0usize;
     for f in &mut fmvs {
-        if f.slug.trim().is_empty()
-            || !f
-                .slug
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-        {
+        if !is_safe_id(&f.slug) {
             return Err(anyhow!(
                 "invalid FMV slug '{}' (use ASCII letters, digits, '_' or '-')",
                 f.slug
@@ -473,6 +466,12 @@ pub fn op_fmv_init(
         for (i, c) in f.cues.iter_mut().enumerate() {
             if c.line_id.trim().is_empty() {
                 c.line_id = format!("FMV_{}_{:03}", f.slug.to_ascii_uppercase(), i + 1);
+            } else if !is_safe_id(&c.line_id) {
+                return Err(anyhow!(
+                    "invalid line_id '{}' in '{}' (use ASCII letters, digits, '_' or '-')",
+                    c.line_id,
+                    f.slug
+                ));
             }
             if !seen_lids.insert(c.line_id.clone()) {
                 return Err(anyhow!("duplicate line_id '{}' across FMV manifest", c.line_id));
@@ -507,41 +506,49 @@ pub fn op_fmv_init(
     }))
 }
 
+fn run_quiet_cmd(prog: &Path, args: &[&str], label: &str) -> Result<()> {
+    // Capture stdout/stderr and detach stdin so pip/venv output never corrupts MCP stdio JSON-RPC.
+    let out = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to run `{label}`"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "`{label}` exited with {}:\n{}",
+            out.status,
+            stderr_tail(&out.stderr, 25)
+        ));
+    }
+    Ok(())
+}
+
 fn setup_default_audio_venv() -> Result<PathBuf> {
     let vdir = default_venv_dir();
-    if let Some(parent) = vdir.parent() {
+    if let Some(parent) = vdir.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let py = venv_python(&vdir);
+    let vdir_s = vdir.to_string_lossy().into_owned();
     if !py.is_file() {
-        let st = Command::new("python")
-            .args(["-m", "venv", &vdir.to_string_lossy()])
-            .status()
-            .context("failed to run `python -m venv`")?;
-        if !st.success() {
-            return Err(anyhow!("`python -m venv` exited with {st}"));
-        }
+        run_quiet_cmd(Path::new("python"), &["-m", "venv", &vdir_s], "python -m venv")?;
     }
-    for args in [
-        vec![
-            "-m",
-            "pip",
-            "install",
-            "torch==2.6.0",
-            "torchaudio==2.6.0",
-            "--index-url",
-            "https://download.pytorch.org/whl/cu124",
+    run_quiet_cmd(
+        &py,
+        &[
+            "-m", "pip", "install",
+            "torch==2.6.0", "torchaudio==2.6.0",
+            "--index-url", "https://download.pytorch.org/whl/cu124",
         ],
-        vec!["-m", "pip", "install", "stable-ts", "demucs", "soundfile"],
-    ] {
-        let st = Command::new(&py)
-            .args(&args)
-            .status()
-            .with_context(|| format!("failed to run pip {:?}", args))?;
-        if !st.success() {
-            return Err(anyhow!("pip install failed with {st}: {:?}", args));
-        }
-    }
+        "pip install torch",
+    )?;
+    run_quiet_cmd(
+        &py,
+        &["-m", "pip", "install", "stable-ts", "demucs", "soundfile"],
+        "pip install stable-ts demucs soundfile",
+    )?;
     Ok(py)
 }
 
@@ -605,19 +612,16 @@ pub fn op_fmv_align(project_dir: &Path, opts: &FmvAlignOptions) -> Result<Value>
         cmd.arg("--slice-suspects");
     }
 
-    let out = cmd.output().context("failed to spawn fmv_align_worker.py")?;
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn fmv_align_worker.py")?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail: String = stderr
-            .lines()
-            .rev()
-            .take(25)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(anyhow!("fmv_align_worker failed ({}):\n{}", out.status, tail));
+        return Err(anyhow!(
+            "fmv_align_worker failed ({}):\n{}",
+            out.status,
+            stderr_tail(&out.stderr, 25)
+        ));
     }
 
     let worker_json: Value = serde_json::from_slice(&out.stdout).with_context(|| {
@@ -630,8 +634,20 @@ pub fn op_fmv_align(project_dir: &Path, opts: &FmvAlignOptions) -> Result<Value>
     if matches!(opts.mode.as_str(), "align" | "all") {
         let res_p = work_dir.join("align_result.json");
         let res_val: Value = serde_json::from_str(&fs::read_to_string(&res_p)?)?;
+        let wanted: BTreeSet<String> = opts
+            .slugs
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         if let Some(fmv_map) = res_val.get("fmvs").and_then(|v| v.as_object()) {
             for f in &mut manifest.fmvs {
+                if !wanted.is_empty() && !wanted.contains(&f.slug) {
+                    continue;
+                }
                 let Some(al_entry) = fmv_map.get(&f.slug) else {
                     continue;
                 };
@@ -694,10 +710,13 @@ pub fn op_fmv_review_html(project_dir: &Path, out_path: Option<&Path>) -> Result
     let html_p = out_path
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("fmv_review.html"));
-    let html_dir = html_p.parent().unwrap_or(&dir);
+    let html_dir = html_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(html_dir)?;
 
-    let (slug, name, langs, tr_map) = load_db_translations(project_dir);
+    let (slug, name, langs, tr_map) = load_db_translations(project_dir)?;
     let (active, skipped, errors) = validate_active_cues(&manifest, false);
     let mut warnings = errors.clone();
 
@@ -783,6 +802,135 @@ pub fn op_fmv_review_html(project_dir: &Path, out_path: Option<&Path>) -> Result
     }))
 }
 
+fn export_fmv_scenes(manifest: &FmvManifest, export_dir: &Path) -> Result<PathBuf> {
+    let scenes: Vec<Value> = manifest
+        .fmvs
+        .iter()
+        .filter(|f| !f.cues.is_empty())
+        .map(|f| {
+            let sc_id = format!("{}{}", manifest.scene_prefix, f.slug);
+            let lines: Vec<Value> = f
+                .cues
+                .iter()
+                .map(|c| {
+                    let mut notes = format!(
+                        "[FMV {} {:.2}s-{:.2}s] [{}] [SUBTITLE_MAX_2_LINES]",
+                        f.media_path, c.start, c.end, f.title
+                    );
+                    if !c.ref_text.is_empty() {
+                        notes.push_str(&format!(" [REF] {}", c.ref_text));
+                    }
+                    if c.skip {
+                        notes.push_str(" [SKIPPED]");
+                    }
+                    json!({
+                        "line_id": c.line_id,
+                        "speaker_id": if c.speaker.is_empty() { "Narrator" } else { &c.speaker },
+                        "source": c.source,
+                        "max_lines": 2,
+                        "notes": notes
+                    })
+                })
+                .collect();
+            json!({
+                "id": sc_id,
+                "arc_id": format!("fmv_{}", f.slug),
+                "is_key_scene": true,
+                "lines": lines
+            })
+        })
+        .collect();
+    let scenes_p = export_dir.join("fmv_scenes.json");
+    atomic_write(
+        &scenes_p,
+        (serde_json::to_string_pretty(&json!({ "scenes": scenes }))? + "\n").as_bytes(),
+    )?;
+    Ok(scenes_p)
+}
+
+fn export_fmv_index_and_srts(
+    manifest: &FmvManifest,
+    export_dir: &Path,
+    langs: &[TargetLang],
+    tr_map: &BTreeMap<(String, String, String), String>,
+) -> Result<(PathBuf, Vec<String>)> {
+    let srt_dir = export_dir.join("srt");
+    fs::create_dir_all(&srt_dir)?;
+    let srt_langs: Vec<String> = if langs.is_empty() {
+        vec![manifest.source_lang.clone()]
+    } else {
+        langs.iter().map(|l| l.as_str().to_string()).collect()
+    };
+
+    let mut index_rows = Vec::new();
+    let mut srt_files = Vec::new();
+    for f in &manifest.fmvs {
+        let sc_id = format!("{}{}", manifest.scene_prefix, f.slug);
+        let max_f = max_frame(f);
+        let cue_rows: Vec<Value> = f
+            .cues
+            .iter()
+            .map(|c| {
+                let mut texts = BTreeMap::new();
+                for &l in langs {
+                    if let Some(t) = tr_map.get(&(sc_id.clone(), l.as_str().to_string(), c.line_id.clone())) {
+                        texts.insert(l.as_str().to_string(), t.clone());
+                    }
+                }
+                json!({
+                    "line_id": c.line_id,
+                    "scene_id": sc_id,
+                    "speaker": c.speaker,
+                    "start_sec": c.start,
+                    "end_sec": c.end,
+                    "start_frame": frame_of(c.start, f.fps, max_f),
+                    "end_frame": frame_of(c.end.min(f.duration_sec), f.fps, max_f),
+                    "skip": c.skip,
+                    "source": c.source,
+                    "ref_text": c.ref_text,
+                    "texts": texts,
+                })
+            })
+            .collect();
+        index_rows.push(json!({
+            "slug": f.slug,
+            "title": f.title,
+            "disc": f.disc,
+            "media_path": f.media_path,
+            "fps": f.fps,
+            "total_frames": f.total_frames,
+            "duration_sec": f.duration_sec,
+            "cues": cue_rows,
+        }));
+
+        for ls in &srt_langs {
+            let mut buf = String::new();
+            for (seq, c) in f.cues.iter().filter(|c| !c.skip).enumerate() {
+                let txt = tr_map
+                    .get(&(sc_id.clone(), ls.clone(), c.line_id.clone()))
+                    .map(String::as_str)
+                    .unwrap_or_else(|| if c.ref_text.is_empty() { &c.source } else { &c.ref_text });
+                buf.push_str(&format!(
+                    "{}\n{} --> {}\n{txt}\n\n",
+                    seq + 1,
+                    format_srt_time(c.start),
+                    format_srt_time(c.end)
+                ));
+            }
+            let sp = srt_dir.join(format!("{}_{}.srt", f.slug, ls));
+            atomic_write(&sp, buf.as_bytes())?;
+            srt_files.push(sp.to_string_lossy().into_owned());
+        }
+    }
+
+    let index_p = export_dir.join("fmv_index.json");
+    atomic_write(
+        &index_p,
+        (serde_json::to_string_pretty(&index_rows)? + "\n").as_bytes(),
+    )?;
+    Ok((index_p, srt_files))
+}
+
 /// Apply user timing/skip edits, enforce frame-level non-overlap, and export scenes/index/SRT.
 pub fn op_fmv_apply_edits(
     project_dir: &Path,
@@ -863,50 +1011,8 @@ pub fn op_fmv_apply_edits(
 
     let export_dir = fmv_dir(project_dir).join("export");
     fs::create_dir_all(&export_dir)?;
-
     // Always emit project_scan-compatible scene JSON (preserving skipped line_ids so DB IDs never shift).
-    let scenes: Vec<Value> = manifest
-        .fmvs
-        .iter()
-        .filter(|f| !f.cues.is_empty())
-        .map(|f| {
-            let sc_id = format!("{}{}", manifest.scene_prefix, f.slug);
-            let lines: Vec<Value> = f
-                .cues
-                .iter()
-                .map(|c| {
-                    let mut notes = format!(
-                        "[FMV {} {:.2}s-{:.2}s] [{}] [SUBTITLE_MAX_2_LINES]",
-                        f.media_path, c.start, c.end, f.title
-                    );
-                    if !c.ref_text.is_empty() {
-                        notes.push_str(&format!(" [REF] {}", c.ref_text));
-                    }
-                    if c.skip {
-                        notes.push_str(" [SKIPPED]");
-                    }
-                    json!({
-                        "line_id": c.line_id,
-                        "speaker_id": if c.speaker.is_empty() { "Narrator" } else { &c.speaker },
-                        "source": c.source,
-                        "max_lines": 2,
-                        "notes": notes
-                    })
-                })
-                .collect();
-            json!({
-                "id": sc_id,
-                "arc_id": format!("fmv_{}", f.slug),
-                "is_key_scene": true,
-                "lines": lines
-            })
-        })
-        .collect();
-    let scenes_p = export_dir.join("fmv_scenes.json");
-    atomic_write(
-        &scenes_p,
-        (serde_json::to_string_pretty(&json!({ "scenes": scenes }))? + "\n").as_bytes(),
-    )?;
+    let scenes_p = export_fmv_scenes(&manifest, &export_dir)?;
 
     if !manifest.approved && !allow_unapproved {
         return Ok(json!({
@@ -920,80 +1026,8 @@ pub fn op_fmv_apply_edits(
         }));
     }
 
-    let (_slug, _name, langs, tr_map) = load_db_translations(project_dir);
-    let srt_dir = export_dir.join("srt");
-    fs::create_dir_all(&srt_dir)?;
-
-    let mut index_rows = Vec::new();
-    let mut srt_files = Vec::new();
-    for f in &manifest.fmvs {
-        let sc_id = format!("{}{}", manifest.scene_prefix, f.slug);
-        let max_f = if f.total_frames > 0 { f.total_frames - 1 } else { 0 };
-        let mut cue_rows = Vec::new();
-        for c in &f.cues {
-            let mut texts = BTreeMap::new();
-            for &l in &langs {
-                if let Some(t) = tr_map.get(&(sc_id.clone(), l.as_str().to_string(), c.line_id.clone())) {
-                    texts.insert(l.as_str().to_string(), t.clone());
-                }
-            }
-            cue_rows.push(json!({
-                "line_id": c.line_id,
-                "scene_id": sc_id,
-                "speaker": c.speaker,
-                "start_sec": c.start,
-                "end_sec": c.end,
-                "start_frame": frame_of(c.start, f.fps, max_f),
-                "end_frame": frame_of(c.end.min(f.duration_sec), f.fps, max_f),
-                "skip": c.skip,
-                "source": c.source,
-                "ref_text": c.ref_text,
-                "texts": texts,
-            }));
-        }
-        index_rows.push(json!({
-            "slug": f.slug,
-            "title": f.title,
-            "disc": f.disc,
-            "media_path": f.media_path,
-            "fps": f.fps,
-            "total_frames": f.total_frames,
-            "duration_sec": f.duration_sec,
-            "cues": cue_rows,
-        }));
-
-        // Emit one SRT per target lang (plus source when no target langs exist yet), omitting skipped cues.
-        let srt_langs: Vec<String> = if langs.is_empty() {
-            vec![manifest.source_lang.clone()]
-        } else {
-            langs.iter().map(|l| l.as_str().to_string()).collect()
-        };
-        for ls in srt_langs {
-            let mut buf = String::new();
-            let mut seq = 1usize;
-            for c in f.cues.iter().filter(|c| !c.skip) {
-                let txt = tr_map
-                    .get(&(sc_id.clone(), ls.clone(), c.line_id.clone()))
-                    .map(String::as_str)
-                    .unwrap_or_else(|| if c.ref_text.is_empty() { &c.source } else { &c.ref_text });
-                buf.push_str(&format!(
-                    "{seq}\n{} --> {}\n{txt}\n\n",
-                    format_srt_time(c.start),
-                    format_srt_time(c.end)
-                ));
-                seq += 1;
-            }
-            let sp = srt_dir.join(format!("{}_{}.srt", f.slug, ls));
-            atomic_write(&sp, buf.as_bytes())?;
-            srt_files.push(sp.to_string_lossy().into_owned());
-        }
-    }
-
-    let index_p = export_dir.join("fmv_index.json");
-    atomic_write(
-        &index_p,
-        (serde_json::to_string_pretty(&index_rows)? + "\n").as_bytes(),
-    )?;
+    let (_slug, _name, langs, tr_map) = load_db_translations(project_dir)?;
+    let (index_p, srt_files) = export_fmv_index_and_srts(&manifest, &export_dir, &langs, &tr_map)?;
 
     Ok(json!({
         "applied_edits": applied,

@@ -130,7 +130,7 @@ DATA.forEach((f, i) => {
 
 const eff = c => edits[c.line_id] ? { ...c, ...edits[c.line_id] } : c;
 const fmtD = v => (v >= 0 ? '+' : '') + v.toFixed(1) + 's';
-const mainText = c => (c.texts && c.texts[curLang]) || c.ref_text || c.source;
+const mainText = c => curLang === 'source' ? c.source : ((c.texts && c.texts[curLang]) || c.ref_text || c.source);
 const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 
 function updateEditBadge() {

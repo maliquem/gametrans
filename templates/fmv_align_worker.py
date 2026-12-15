@@ -379,22 +379,36 @@ def run_align_slice(model, arr, lines: list[str], lang: str, use_cuda: bool):
 
 
 def pad_and_resolve(cues: list[dict], dur: float, fps: float, pad_before: float, pad_after: float, min_gap_frames: int) -> None:
+    if not cues or dur <= 0:
+        return
+    min_dur = min(0.15, dur / max(1, len(cues) * 2))
     gap = max(0.01, (min_gap_frames / max(fps, 1.0)) + 0.004)
+    if len(cues) > 1 and (len(cues) * min_dur + (len(cues) - 1) * gap) > dur:
+        gap = max(0.01, (dur - len(cues) * min_dur) / (len(cues) - 1))
     for c in cues:
-        vs, ve = c["voice_start"], c["voice_end"]
-        fs = max(0.0, vs - pad_before)
+        vs, ve = float(c["voice_start"]), float(c["voice_end"])
+        fs = max(0.0, min(dur - min_dur, vs - pad_before))
         fe = min(dur, ve + pad_after)
         if fe - fs < 0.75:
             fe = min(dur, vs + 0.75, ve + 0.40)
         c["start"] = fs
-        c["end"] = max(fs + 0.15, fe)
+        c["end"] = min(dur, max(fs + min_dur, fe))
+    # Forward pass: resolve overlaps without pushing past dur.
     for a, b in zip(cues, cues[1:]):
         if a["end"] + gap > b["start"]:
-            mid = 0.5 * (a["voice_end"] + b["voice_start"])
-            a["end"] = max(a["start"] + 0.2, min(a["end"], mid - gap * 0.5))
-            b["start"] = max(a["end"] + gap, min(b["voice_start"], mid + gap * 0.5))
-            if b["end"] <= b["start"] + 0.15:
-                b["end"] = min(dur, b["start"] + 0.30)
+            mid = 0.5 * (float(a["voice_end"]) + float(b["voice_start"]))
+            a["end"] = max(a["start"] + min_dur, min(a["end"], mid - gap * 0.5))
+            b["start"] = max(a["end"] + gap, min(float(b["voice_start"]), mid + gap * 0.5))
+            b["end"] = min(dur, max(b["end"], b["start"] + min_dur))
+    # Backward pass: pull back if cues bunched up against dur so start < end holds strictly.
+    for i in range(len(cues) - 1, -1, -1):
+        c = cues[i]
+        cap = dur if i == len(cues) - 1 else cues[i + 1]["start"] - gap
+        c["end"] = min(c["end"], cap)
+        if c["start"] > c["end"] - min_dur:
+            c["start"] = max(0.0, c["end"] - min_dur)
+        if c["end"] <= c["start"]:
+            c["end"] = min(dur, c["start"] + min_dur)
     for c in cues:
         c["start"] = round(c["start"], 2)
         c["end"] = round(min(dur, c["end"]), 2)
@@ -413,6 +427,174 @@ def slice_clip(src: Path, dst: Path, start_s: float, dur_s: float) -> bool:
         check=True,
     )
     return True
+
+
+def run_scan(entries: list[dict], voc_paths: dict[str, Path], model, lang: str, use_cuda: bool, model_name: str, scan_path: Path) -> dict:
+    import torch
+
+    scan_cache = json.loads(scan_path.read_text(encoding="utf-8")) if scan_path.exists() else {}
+    for e in entries:
+        slug = e["slug"]
+        t0 = time.time()
+        tr = model.transcribe(
+            str(voc_paths[slug]),
+            language=lang,
+            vad=True,
+            vad_threshold=0.35,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            regroup=False,
+            verbose=None,
+            fp16=use_cuda,
+        )
+        segs = [
+            {
+                "start": round(float(s.start), 3),
+                "end": round(float(s.end), 3),
+                "text": s.text.strip(),
+                "avg_logprob": round(float(getattr(s, "avg_logprob", 0.0) or 0.0), 3),
+                "no_speech_prob": round(float(getattr(s, "no_speech_prob", 0.0) or 0.0), 3),
+            }
+            for s in tr.segments
+            if s.text.strip()
+        ]
+        scan_cache[slug] = {"model": model_name, "lang": lang, "segs": segs}
+        atomic_write_json(scan_path, scan_cache)
+        print(f"  [scan] {slug}: {len(segs)} segs ({time.time()-t0:.1f}s)", file=sys.stderr, flush=True)
+        if use_cuda:
+            torch.cuda.empty_cache()
+    return scan_cache
+
+
+def draft_cues_from_scan(slug: str, tr_segs: list[dict]) -> list[dict]:
+    draft = [
+        s for s in tr_segs
+        if s["no_speech_prob"] < 0.55 and not any(h in s["text"] for h in HALLUCINATIONS)
+    ]
+    return [
+        {
+            "line_id": f"FMV_{slug.upper()}_{i:03d}",
+            "speaker": "",
+            "source": s["text"],
+            "start": s["start"],
+            "end": s["end"],
+        }
+        for i, s in enumerate(draft, 1)
+    ]
+
+
+def align_entry(
+    e: dict, voc_path: Path, tr_segs: list[dict], custom_blocks: dict,
+    model, vad_model, use_cuda: bool, args, work_dir: Path, suspect_dir: Path,
+) -> tuple[dict, dict]:
+    import numpy as np
+    import soundfile as sf
+
+    slug = e["slug"]
+    dur = float(e["duration_sec"])
+    fps = float(e.get("fps", 15.0))
+    voc, sr = sf.read(str(voc_path), dtype="float32")
+    if voc.ndim > 1:
+        voc = voc.mean(axis=1)
+    assert sr == 16000
+    raw16 = None
+    vad_p = compute_vad_probs(voc, vad_model)
+    rms = compute_rms_32ms(voc)
+    rms_thr = max(0.015, float(np.percentile(rms, 25)) * 3.0, float(np.percentile(rms, 95)) * 0.14)
+
+    cues = list(e.get("cues", [])) or draft_cues_from_scan(slug, tr_segs)
+    if slug in custom_blocks:
+        blocks = [
+            (int(b[0]), int(b[1]), float(b[2]), float(b[3]), bool(b[4]) if len(b) > 4 else False, False)
+            for b in custom_blocks[slug]
+        ]
+        covered = [k for cs, ce, *_ in blocks for k in range(cs, ce + 1)]
+        if covered != list(range(1, len(cues) + 1)):
+            raise RuntimeError(f"{slug}: custom blocks must cover cues 1..{len(cues)} exactly once")
+    else:
+        blocks = plan_auto_blocks(cues, tr_segs, dur)
+
+    aligned_out: list[dict] = []
+    dt = 512.0 / 16000.0
+    for cs, ce, ts, te, try_raw, relocated in blocks:
+        i0, i1 = max(0, int(round(ts * 16000))), min(len(voc), int(round(te * 16000)))
+        lines = [re.sub(r"\s+", " ", cues[k - 1]["source"]).strip() for k in range(cs, ce + 1)]
+        al_voc = run_align_slice(model, voc[i0:i1], lines, args.lang, use_cuda)
+        pv = float(np.mean([x[2] for x in al_voc])) if al_voc else -1.0
+        chosen, src_kind = al_voc, "voc"
+        if (try_raw or pv < 0.35 or al_voc is None) and not args.no_demucs:
+            if raw16 is None:
+                raw16, _ = load_mono_16k(Path(e["audio_path"]), work_dir)
+            al_raw = run_align_slice(model, raw16[i0:i1], lines, args.lang, use_cuda)
+            pr = float(np.mean([x[2] for x in al_raw])) if al_raw else -1.0
+            if al_raw is not None and (pr > pv + 0.08 or al_voc is None):
+                chosen, src_kind = al_raw, "raw"
+        if chosen is None:
+            step = (te - ts) / max(1, len(lines))
+            chosen = [(j * step, (j + 1) * step, 0.0) for j in range(len(lines))]
+            src_kind = "fallback"
+
+        for off, k in enumerate(range(cs, ce + 1)):
+            rs, re_, prob = chosen[off]
+            abs_s, abs_e = ts + rs, ts + re_
+            vs, ve = trim_silence(abs_s, abs_e, vad_p, rms, rms_thr) if src_kind == "voc" else (abs_s, abs_e)
+            fi0 = max(0, int(np.floor(vs / dt)))
+            fi1 = min(len(vad_p), max(fi0 + 1, int(np.ceil(ve / dt))))
+            pk_vad = float(np.max(vad_p[fi0:fi1])) if fi1 > fi0 else 0.0
+            pk_rms = float(np.max(rms[fi0:fi1])) if fi1 > fi0 else 0.0
+            oc = cues[k - 1]
+            flags = [
+                f for cond, f in (
+                    (src_kind == "fallback", "FALLBACK"),
+                    (prob < 0.30, "LOW_PROB"),
+                    (pk_vad < 0.35 and pk_rms < rms_thr, "WEAK_VOC"),
+                    (ve - vs < 0.22 or ve - vs > 6.5, "ODD_DUR"),
+                    (src_kind == "raw", "RAW_AUDIO"),
+                    (relocated, "RELOCATED"),
+                ) if cond
+            ]
+            aligned_out.append({
+                "line_id": oc.get("line_id") or f"FMV_{slug.upper()}_{k:03d}",
+                "speaker": oc.get("speaker", ""),
+                "source": oc["source"],
+                "old_start": float(oc.get("start", 0.0)),
+                "old_end": float(oc.get("end", 0.0)),
+                "voice_start": round(vs, 3),
+                "voice_end": round(ve, 3),
+                "src": src_kind,
+                "prob": round(prob, 3),
+                "pk_vad": round(pk_vad, 3),
+                "pk_rms": round(pk_rms, 4),
+                "flags": flags,
+            })
+
+    pad_and_resolve(aligned_out, dur, fps, args.pad_before, args.pad_after, args.min_gap_frames)
+    suspect_n, max_d = 0, 0.0
+    for c in aligned_out:
+        d = max(abs(c["start"] - c["old_start"]), abs(c["end"] - c["old_end"]))
+        max_d = max(max_d, d)
+        if c["old_end"] > c["old_start"] and d >= 2.0:
+            c["flags"].append("BIG_SHIFT")
+        if any(f in c["flags"] for f in ("FALLBACK", "LOW_PROB", "WEAK_VOC", "ODD_DUR", "RELOCATED")):
+            suspect_n += 1
+            if args.slice_suspects:
+                cs_t = max(0.0, round(c["start"] - 1.5, 1))
+                cd = min(dur - cs_t, (c["end"] - cs_t) + 1.5)
+                slice_clip(Path(e["audio_path"]), suspect_dir / f"{c['line_id']}_t{cs_t:.1f}.mp3", cs_t, cd)
+                if e.get("ref_audio_path"):
+                    slice_clip(Path(e["ref_audio_path"]), suspect_dir / f"{c['line_id']}_ref_t{cs_t:.1f}.mp3", cs_t, cd)
+
+    uncovered = [
+        s for s in tr_segs
+        if s["no_speech_prob"] < 0.55
+        and s["avg_logprob"] > -2.5
+        and not any(h in s["text"] for h in HALLUCINATIONS)
+        and all(min(s["end"], c["end"] + 0.35) <= max(s["start"], c["start"] - 0.35) for c in aligned_out)
+    ]
+    entry_res = {"cues": aligned_out, "uncovered_segments": uncovered, "max_delta_sec": round(max_d, 2), "suspect_count": suspect_n}
+    summary = {"slug": slug, "cues": len(aligned_out), "max_delta_sec": round(max_d, 2), "suspect": suspect_n, "uncovered": len(uncovered)}
+    print(f"  [align] {slug}: {len(aligned_out)} cues, max|d|={max_d:.1f}s, suspect={suspect_n}, uncovered={len(uncovered)}", file=sys.stderr, flush=True)
+    return entry_res, summary
 
 
 def main() -> int:
@@ -455,203 +637,34 @@ def main() -> int:
         print(json.dumps({"ok": True, "mode": "separate", "count": len(voc_paths)}))
         return 0
 
-    import numpy as np
-    import soundfile as sf
     import torch
 
     model, use_cuda = load_whisper_fp16(args.model)
     vad_model, _ = torch.hub.load("snakers4/silero-vad", "silero_vad", verbose=False)
 
-    scan_cache = json.loads(scan_path.read_text(encoding="utf-8")) if scan_path.exists() else {}
     if args.mode in ("scan", "all"):
-        for e in entries:
-            slug = e["slug"]
-            t0 = time.time()
-            tr = model.transcribe(
-                str(voc_paths[slug]),
-                language=args.lang,
-                vad=True,
-                vad_threshold=0.35,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                regroup=False,
-                verbose=None,
-                fp16=use_cuda,
-            )
-            segs = [
-                {
-                    "start": round(float(s.start), 3),
-                    "end": round(float(s.end), 3),
-                    "text": s.text.strip(),
-                    "avg_logprob": round(float(getattr(s, "avg_logprob", 0.0) or 0.0), 3),
-                    "no_speech_prob": round(float(getattr(s, "no_speech_prob", 0.0) or 0.0), 3),
-                }
-                for s in tr.segments
-                if s.text.strip()
-            ]
-            scan_cache[slug] = {"model": args.model, "lang": args.lang, "segs": segs}
-            atomic_write_json(scan_path, scan_cache)
-            print(f"  [scan] {slug}: {len(segs)} segs ({time.time()-t0:.1f}s)", file=sys.stderr, flush=True)
-            if use_cuda:
-                torch.cuda.empty_cache()
+        scan_cache = run_scan(entries, voc_paths, model, args.lang, use_cuda, args.model, scan_path)
         if args.mode == "scan":
             print(json.dumps({"ok": True, "mode": "scan", "scan_path": str(scan_path)}))
             return 0
+    else:
+        scan_cache = json.loads(scan_path.read_text(encoding="utf-8")) if scan_path.exists() else {}
 
     results = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {"fmvs": {}}
     suspect_total = 0
     uncovered_total = 0
     summary_fmvs = []
-
     for e in entries:
-        slug = e["slug"]
-        dur = float(e["duration_sec"])
-        fps = float(e.get("fps", 15.0))
-        voc, sr = sf.read(str(voc_paths[slug]), dtype="float32")
-        if voc.ndim > 1:
-            voc = voc.mean(axis=1)
-        assert sr == 16000
-        raw16 = None
-        vad_p = compute_vad_probs(voc, vad_model)
-        rms = compute_rms_32ms(voc)
-        rms_thr = max(0.015, float(np.percentile(rms, 25)) * 3.0, float(np.percentile(rms, 95)) * 0.14)
-
-        tr_segs = scan_cache.get(slug, {}).get("segs", [])
-        cues = list(e.get("cues", []))
-        if not cues:
-            # Draft directly from filtered Whisper segments when no script lines exist yet.
-            draft = [
-                s for s in tr_segs
-                if s["no_speech_prob"] < 0.55 and not any(h in s["text"] for h in HALLUCINATIONS)
-            ]
-            cues = [
-                {
-                    "line_id": f"FMV_{slug.upper()}_{i:03d}",
-                    "speaker": "",
-                    "source": s["text"],
-                    "start": s["start"],
-                    "end": s["end"],
-                }
-                for i, s in enumerate(draft, 1)
-            ]
-
-        if slug in custom_blocks:
-            blocks = [
-                (int(b[0]), int(b[1]), float(b[2]), float(b[3]), bool(b[4]) if len(b) > 4 else False, False)
-                for b in custom_blocks[slug]
-            ]
-            covered = [k for cs, ce, *_ in blocks for k in range(cs, ce + 1)]
-            if covered != list(range(1, len(cues) + 1)):
-                raise RuntimeError(f"{slug}: custom blocks must cover cues 1..{len(cues)} exactly once")
-        else:
-            blocks = plan_auto_blocks(cues, tr_segs, dur)
-
-        aligned_out: list[dict] = []
-        dt = 512.0 / 16000.0
-        for cs, ce, ts, te, try_raw, relocated in blocks:
-            i0 = max(0, int(round(ts * 16000)))
-            i1 = min(len(voc), int(round(te * 16000)))
-            lines = [re.sub(r"\s+", " ", cues[k - 1]["source"]).strip() for k in range(cs, ce + 1)]
-            al_voc = run_align_slice(model, voc[i0:i1], lines, args.lang, use_cuda)
-            pv = float(np.mean([x[2] for x in al_voc])) if al_voc else -1.0
-            chosen, src_kind = al_voc, "voc"
-            if (try_raw or pv < 0.35 or al_voc is None) and not args.no_demucs:
-                if raw16 is None:
-                    raw16, _ = load_mono_16k(Path(e["audio_path"]), work_dir)
-                al_raw = run_align_slice(model, raw16[i0:i1], lines, args.lang, use_cuda)
-                pr = float(np.mean([x[2] for x in al_raw])) if al_raw else -1.0
-                if al_raw is not None and (pr > pv + 0.08 or al_voc is None):
-                    chosen, src_kind = al_raw, "raw"
-            if chosen is None:
-                step = (te - ts) / max(1, len(lines))
-                chosen = [(j * step, (j + 1) * step, 0.0) for j in range(len(lines))]
-                src_kind = "fallback"
-
-            for off, k in enumerate(range(cs, ce + 1)):
-                rs, re_, prob = chosen[off]
-                abs_s, abs_e = ts + rs, ts + re_
-                vs, ve = trim_silence(abs_s, abs_e, vad_p, rms, rms_thr) if src_kind == "voc" else (abs_s, abs_e)
-                fi0 = max(0, int(np.floor(vs / dt)))
-                fi1 = min(len(vad_p), max(fi0 + 1, int(np.ceil(ve / dt))))
-                pk_vad = float(np.max(vad_p[fi0:fi1])) if fi1 > fi0 else 0.0
-                pk_rms = float(np.max(rms[fi0:fi1])) if fi1 > fi0 else 0.0
-                oc = cues[k - 1]
-                flags = []
-                if src_kind == "fallback":
-                    flags.append("FALLBACK")
-                if prob < 0.30:
-                    flags.append("LOW_PROB")
-                if pk_vad < 0.35 and pk_rms < rms_thr:
-                    flags.append("WEAK_VOC")
-                if ve - vs < 0.22 or ve - vs > 6.5:
-                    flags.append("ODD_DUR")
-                if src_kind == "raw":
-                    flags.append("RAW_AUDIO")
-                if relocated:
-                    flags.append("RELOCATED")
-                aligned_out.append({
-                    "line_id": oc.get("line_id") or f"FMV_{slug.upper()}_{k:03d}",
-                    "speaker": oc.get("speaker", ""),
-                    "source": oc["source"],
-                    "old_start": float(oc.get("start", 0.0)),
-                    "old_end": float(oc.get("end", 0.0)),
-                    "voice_start": round(vs, 3),
-                    "voice_end": round(ve, 3),
-                    "src": src_kind,
-                    "prob": round(prob, 3),
-                    "pk_vad": round(pk_vad, 3),
-                    "pk_rms": round(pk_rms, 4),
-                    "flags": flags,
-                })
-
-        if aligned_out:
-            pad_and_resolve(aligned_out, dur, fps, args.pad_before, args.pad_after, args.min_gap_frames)
-        suspect_n = 0
-        max_d = 0.0
-        for c in aligned_out:
-            ds = c["start"] - c["old_start"]
-            de = c["end"] - c["old_end"]
-            max_d = max(max_d, abs(ds), abs(de))
-            if c["old_end"] > c["old_start"] and max(abs(ds), abs(de)) >= 2.0:
-                c["flags"].append("BIG_SHIFT")
-            is_sus = any(f in c["flags"] for f in ("FALLBACK", "LOW_PROB", "WEAK_VOC", "ODD_DUR", "RELOCATED"))
-            if is_sus:
-                suspect_n += 1
-                if args.slice_suspects:
-                    cs_t = max(0.0, round(c["start"] - 1.5, 1))
-                    cd = min(dur - cs_t, (c["end"] - cs_t) + 1.5)
-                    slice_clip(Path(e["audio_path"]), suspect_dir / f"{c['line_id']}_t{cs_t:.1f}.mp3", cs_t, cd)
-                    if e.get("ref_audio_path"):
-                        slice_clip(Path(e["ref_audio_path"]), suspect_dir / f"{c['line_id']}_ref_t{cs_t:.1f}.mp3", cs_t, cd)
-
-        uncovered = [
-            s for s in tr_segs
-            if s["no_speech_prob"] < 0.55
-            and s["avg_logprob"] > -2.5
-            and not any(h in s["text"] for h in HALLUCINATIONS)
-            and all(min(s["end"], c["end"] + 0.35) <= max(s["start"], c["start"] - 0.35) for c in aligned_out)
-        ]
-        suspect_total += suspect_n
-        uncovered_total += len(uncovered)
-        results["fmvs"][slug] = {
-            "cues": aligned_out,
-            "uncovered_segments": uncovered,
-            "max_delta_sec": round(max_d, 2),
-            "suspect_count": suspect_n,
-        }
-        atomic_write_json(result_path, results)
-        summary_fmvs.append({
-            "slug": slug,
-            "cues": len(aligned_out),
-            "max_delta_sec": round(max_d, 2),
-            "suspect": suspect_n,
-            "uncovered": len(uncovered),
-        })
-        print(
-            f"  [align] {slug}: {len(aligned_out)} cues, max|d|={max_d:.1f}s, suspect={suspect_n}, uncovered={len(uncovered)}",
-            file=sys.stderr,
-            flush=True,
+        tr_segs = scan_cache.get(e["slug"], {}).get("segs", [])
+        entry_res, summary = align_entry(
+            e, voc_paths[e["slug"]], tr_segs, custom_blocks,
+            model, vad_model, use_cuda, args, work_dir, suspect_dir,
         )
+        results["fmvs"][e["slug"]] = entry_res
+        atomic_write_json(result_path, results)
+        suspect_total += summary["suspect"]
+        uncovered_total += summary["uncovered"]
+        summary_fmvs.append(summary)
         if use_cuda:
             torch.cuda.empty_cache()
 
