@@ -806,3 +806,155 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn fmv_undub_pipeline_gate_and_export() {
+    let tmp = tempdir().unwrap();
+    let pdir_p = tmp.path().join("proj");
+    let audio_dir = tmp.path().join("audio");
+    fs::create_dir_all(&audio_dir).unwrap();
+    let wav = audio_dir.join("op_jp.wav");
+    let mp3 = audio_dir.join("ed_jp.mp3");
+    fs::write(&wav, b"RIFF0000WAVE").unwrap();
+    fs::write(&mp3, b"ID3").unwrap();
+
+    // Seed project + one localized EN line to verify HTML/SRT pull Step 2 text from project.redb.
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("fmv.json"),
+        serde_json::to_string(&json!({
+            "scenes": [{
+                "id": "fmv_op",
+                "arc_id": "fmv_op",
+                "is_key_scene": true,
+                "lines": [{"line_id": "FMV_OP_001", "speaker_id": "Hero", "source": "行くぞ！"}]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pdir = pdir_p.to_str().unwrap();
+    run_cli(&[
+        "init",
+        "--project-dir", pdir,
+        "--slug", "demo",
+        "--name", "Demo Game",
+        "--source-dir", src_dir.to_str().unwrap(),
+    ]);
+    run_cli(&["scan", "--project-dir", pdir]);
+
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .env("GAMETRANS_AUDIO_PYTHON", tmp.path().join("missing_py.exe"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", req).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let list_r = rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+    let names: Vec<&str> = list_r["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.len() >= 38, "expected >=38 tools, got {}", names.len());
+    for expected in ["fmv_init", "fmv_align", "fmv_review_html", "fmv_apply_edits"] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    // Submit Step 1 & Step 2 EN (including </script> to verify HTML escaping).
+    let s1 = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step1","payload":{"scene_id":"fmv_op","source_lang":"ja","summary":"ok","tone_profile":"urgent","beats":[],"invariants":[],"cjk_notes":[],"model_used":"test","created_at":"2026-12-15T12:00:00Z"}}}}));
+    assert_ne!(s1["result"]["isError"], true, "{s1}");
+    let s2 = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step2","payload":{"scene_id":"fmv_op","target_lang":"en","lines":{"FMV_OP_001":"Let's go! </script>"},"translator_notes":"","model_used":"test","attempt":1,"created_at":"2026-12-15T12:01:00Z"}}}}));
+    assert_ne!(s2["result"]["isError"], true, "{s2}");
+
+    // 1. fmv_init warns on MP3 and reports missing audio_venv.
+    let init_r = rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fmv_init","arguments":{
+        "project_dir": pdir,
+        "fmvs": [
+            {
+                "slug": "op",
+                "title": "Opening",
+                "disc": 1,
+                "fps": 15.0,
+                "duration_sec": 20.0,
+                "audio_path": wav.to_string_lossy(),
+                "cues": [
+                    {"source": "行くぞ！", "speaker": "Hero", "start": 1.0, "end": 2.0},
+                    {"source": "うおお！", "speaker": "Boss", "start": 3.0, "end": 4.0},
+                    {"source": "よし。", "speaker": "Hero", "start": 5.0, "end": 6.0}
+                ]
+            },
+            {
+                "slug": "ed",
+                "fps": 30.0,
+                "duration_sec": 10.0,
+                "audio_path": mp3.to_string_lossy(),
+                "cues": [{"source": "終わり", "start": 1.0, "end": 2.0}]
+            }
+        ]
+    }}}));
+    assert_ne!(init_r["result"]["isError"], true, "{init_r}");
+    let init_v: Value = serde_json::from_str(init_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(init_v["fmv_count"], 2);
+    assert_eq!(init_v["total_cues"], 4);
+    assert_eq!(init_v["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(init_v["audio_python_ready"], false);
+
+    // 2. fmv_align fails loudly when audio_venv is missing.
+    let bad_align = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fmv_align","arguments":{"project_dir":pdir}}}));
+    assert_eq!(bad_align["result"]["isError"], true);
+
+    // 3. fmv_review_html renders standalone HTML with escaped </script> and localized line.
+    let rev_r = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fmv_review_html","arguments":{"project_dir":pdir}}}));
+    assert_ne!(rev_r["result"]["isError"], true, "{rev_r}");
+    let rev_v: Value = serde_json::from_str(rev_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let html = fs::read_to_string(rev_v["html_path"].as_str().unwrap()).unwrap();
+    assert!(html.contains(r"Let's go! <\/script>"));
+    assert!(!html.contains("Let's go! </script>"));
+
+    // 4. fmv_apply_edits rejects unknown line_id and frame-level overlap at 15 fps.
+    let bad_lid = rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fmv_apply_edits","arguments":{"project_dir":pdir,"edits":{"FMV_NOPE_999":{"start":1.0}}}}}));
+    assert_eq!(bad_lid["result"]["isError"], true);
+    let bad_ov = rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fmv_apply_edits","arguments":{"project_dir":pdir,"edits":{"FMV_OP_002":{"start":2.02,"end":3.0}}}}}));
+    assert_eq!(bad_ov["result"]["isError"], true);
+
+    // 5. Without approve=true, export of fmv_index.json / SRT is blocked, while scenes JSON is emitted.
+    let blk_r = rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fmv_apply_edits","arguments":{"project_dir":pdir,"edits":{"FMV_OP_002":{"skip":true},"FMV_OP_003":{"start":5.2,"end":6.4}}}}}));
+    assert_ne!(blk_r["result"]["isError"], true, "{blk_r}");
+    let blk_v: Value = serde_json::from_str(blk_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(blk_v["export_blocked"], true);
+    assert!(std::path::Path::new(blk_v["scenes_path"].as_str().unwrap()).exists());
+    assert!(!pdir_p.join(".gametrans/fmv/export/fmv_index.json").exists());
+
+    // 6. With approve=true, exports fmv_index.json (preserving line_id 003) and SRT (omitting skipped 002).
+    let ok_r = rpc(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fmv_apply_edits","arguments":{"project_dir":pdir,"approve":true}}}));
+    assert_ne!(ok_r["result"]["isError"], true, "{ok_r}");
+    let ok_v: Value = serde_json::from_str(ok_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_v["export_blocked"], false);
+    assert_eq!(ok_v["active_cues"], 3);
+    assert_eq!(ok_v["skipped_cues"], 1);
+    let srt = fs::read_to_string(pdir_p.join(".gametrans/fmv/export/srt/op_en.srt")).unwrap();
+    assert!(srt.contains("Let's go! </script>"));
+    assert!(!srt.contains("うおお！"));
+    assert!(srt.contains("00:00:05,200 --> 00:00:06,400"));
+
+    // 7. Path-traversal slug rejected.
+    let bad_slug = rpc(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fmv_init","arguments":{"project_dir":pdir,"fmvs":[{"slug":"../evil","fps":15.0,"duration_sec":5.0,"audio_path":wav.to_string_lossy()}]}}}));
+    assert_eq!(bad_slug["result"]["isError"], true);
+
+    drop(stdin);
+    let _ = child.wait();
+}

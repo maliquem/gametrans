@@ -1,4 +1,4 @@
-use crate::{ops, tex_ops};
+use crate::{fmv_ops, ops, tex_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, ColorLockMode, GlossaryEntry, GoldSample, RelationEdge,
@@ -683,6 +683,59 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             let model_used = args.get("model_used").and_then(|v| v.as_str());
             tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, force_reingest, color_lock, model_used)
         }
+        "fmv_init" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let fmvs_val = if let Some(ip) = args.get("input_path").and_then(|v| v.as_str()) {
+                let raw: Value = serde_json::from_str(&std::fs::read_to_string(ip)?)?;
+                raw.get("fmvs").cloned().unwrap_or(raw)
+            } else {
+                args.get("fmvs")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("provide 'fmvs' array or 'input_path'"))?
+            };
+            let fmvs: Vec<fmv_ops::FmvEntry> = serde_json::from_value(fmvs_val)?;
+            let prefix = args.get("scene_prefix").and_then(|v| v.as_str());
+            let slang = args.get("source_lang").and_then(|v| v.as_str());
+            fmv_ops::op_fmv_init(pdir, fmvs, prefix, slang)
+        }
+        "fmv_align" => {
+            let pdir = PathBuf::from(req_str(&args, "project_dir")?);
+            let opts = fmv_ops::FmvAlignOptions {
+                mode: args.get("mode").and_then(|v| v.as_str()).unwrap_or("all").into(),
+                model: args.get("model").and_then(|v| v.as_str()).unwrap_or("large-v3").into(),
+                slugs: args.get("slugs").and_then(|v| v.as_str()).map(String::from),
+                blocks_path: args.get("blocks_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                python_bin: args.get("python_bin").and_then(|v| v.as_str()).map(PathBuf::from),
+                use_demucs: args.get("use_demucs").and_then(|v| v.as_bool()).unwrap_or(true),
+                pad_before: args.get("pad_before").and_then(|v| v.as_f64()).unwrap_or(0.08),
+                pad_after: args.get("pad_after").and_then(|v| v.as_f64()).unwrap_or(0.18),
+                min_gap_frames: args.get("min_gap_frames").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                slice_suspects: args.get("slice_suspects").and_then(|v| v.as_bool()).unwrap_or(true),
+                setup_venv: args.get("setup_venv").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            tokio::task::spawn_blocking(move || fmv_ops::op_fmv_align(&pdir, &opts))
+                .await
+                .map_err(|e| anyhow!("fmv_align task join error: {e}"))?
+        }
+        "fmv_review_html" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let out = args.get("out_path").and_then(|v| v.as_str()).map(Path::new);
+            fmv_ops::op_fmv_review_html(pdir, out)
+        }
+        "fmv_apply_edits" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let inline: BTreeMap<String, fmv_ops::FmvCueEdit> = match args.get("edits") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
+                _ => BTreeMap::new(),
+            };
+            let ep = args.get("edits_path").and_then(|v| v.as_str()).map(Path::new);
+            let approve = args.get("approve").and_then(|v| v.as_bool());
+            let allow_unapproved = args
+                .get("allow_unapproved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            fmv_ops::op_fmv_apply_edits(pdir, inline, ep, approve, allow_unapproved)
+        }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
     }
 }
@@ -1174,6 +1227,70 @@ fn tool_definitions() -> Value {
                     "force_reingest": {"type":"boolean"},
                     "color_lock": {"type":"string", "enum":["auto","off","global","wavelet","strict"]},
                     "model_used": {"type":"string"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "fmv_init",
+            "description": "MANDATORY Undub/FMV step 1: register voiced FMVs (prefer lossless WAV audio to avoid ~26ms MP3 seek delay), exact FPS, dimensions, and optional draft cues into .gametrans/fmv/manifest.json. Never ask an LLM to guess timestamps on full audio files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "fmvs": {"type":"array", "items":{"type":"object"}},
+                    "input_path": {"type":"string"},
+                    "scene_prefix": {"type":"string"},
+                    "source_lang": {"type":"string"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "fmv_align",
+            "description": "MANDATORY Undub/FMV step 2: run Demucs (htdemucs) vocal separation + independent Whisper (fp16, LayerNorm fp32 for 6 GB GPUs) scan + Silero VAD block-windowed forced alignment (with raw-audio fallback on shouts/whispers) and slice short MP3s of any suspect cues for quick audition. Requires shared audio_venv (set GAMETRANS_AUDIO_PYTHON or pass setup_venv=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "mode": {"type":"string", "enum":["separate","scan","align","all"]},
+                    "model": {"type":"string"},
+                    "slugs": {"type":"string"},
+                    "blocks_path": {"type":"string"},
+                    "python_bin": {"type":"string"},
+                    "use_demucs": {"type":"boolean"},
+                    "pad_before": {"type":"number"},
+                    "pad_after": {"type":"number"},
+                    "min_gap_frames": {"type":"integer"},
+                    "slice_suspects": {"type":"boolean"},
+                    "setup_venv": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "fmv_review_html",
+            "description": "MANDATORY Undub/FMV step 3: generate standalone HTML audio+subtitle preview (with ±0.1s nudges, loop cue, Omitir/skip toggle, and JSON export) for user approval before burning subtitles into FMVs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "out_path": {"type":"string"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "fmv_apply_edits",
+            "description": "MANDATORY Undub/FMV step 4: import user timing/skip JSON edits (preserving skipped line_ids so project.redb never shifts), validate strict frame-level non-overlap, export project_scan-compatible fmv_scenes.json, and (gated on approve=true) emit fmv_index.json + per-language SRTs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "edits": {"type":"object"},
+                    "edits_path": {"type":"string"},
+                    "approve": {"type":"boolean"},
+                    "allow_unapproved": {"type":"boolean"}
                 },
                 "required": ["project_dir"]
             }

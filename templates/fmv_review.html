@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gametrans — Conferência de Legendas FMV</title>
+<style>
+  :root { --bg:#12141a; --card:#1b1f29; --line:#2c3242; --fg:#e8ecf3; --muted:#9aa4b8; --acc:#f0c659; --ok:#52c48c; --warn:#f09048; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); }
+  header { position:sticky; top:0; z-index:10; background:var(--card); border-bottom:1px solid var(--line); padding:10px 16px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  select, button, input[type=number] { background:#111319; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); color:#12141a; border-color:var(--acc); font-weight:600; }
+  button.sm { padding:2px 6px; font-size:12px; }
+  main { max-width:1280px; margin:0 auto; padding:16px; display:grid; gap:16px; }
+  .banner { background:#2b231b; border:1px solid #593b21; color:var(--warn); border-radius:8px; padding:8px 12px; font-size:13px; display:none; }
+  .player-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; display:grid; gap:10px; }
+  .stage { width:100%; max-width:640px; aspect-ratio:320/192; margin:0 auto; background:radial-gradient(circle at 50% 40%, #242a38, #090a0d); border:1px solid #353c4f; border-radius:6px; position:relative; overflow:hidden; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; padding:12px 16px; }
+  .stage-hud { position:absolute; top:8px; left:10px; right:10px; display:flex; justify-content:space-between; font:12px ui-monospace,Consolas,monospace; color:var(--muted); gap:8px; }
+  .sub-main { font:clamp(16px,3.2vw,24px)/1.18 Georgia,"Times New Roman",serif; color:#fffff0; text-align:center; white-space:pre-line; text-shadow:0 0 4px #000, 2px 0 2px #000, -2px 0 2px #000, 0 2px 2px #000, 0 -2px 2px #000, 2px 2px 3px #000; min-height:2.4em; display:flex; align-items:flex-end; justify-content:center; }
+  .sub-src { text-align:center; color:var(--muted); min-height:1.4em; font-size:13px; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center; }
+  audio { width:100%; max-width:640px; margin:0 auto; display:block; }
+  .table-wrap { overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { padding:6px 7px; border-bottom:1px solid var(--line); text-align:left; vertical-align:middle; }
+  th { background:#161922; color:var(--muted); font-weight:600; position:sticky; top:0; }
+  tr.active { background:#272d3d; }
+  tr.edited { box-shadow:inset 3px 0 0 var(--acc); }
+  tr.skipped { opacity:0.5; }
+  tr.skipped .txt-main, tr.skipped .txt-src { text-decoration:line-through; }
+  .num { width:70px; padding:4px 5px; text-align:right; font-family:ui-monospace,Consolas,monospace; font-size:12px; appearance:textfield; -moz-appearance:textfield; }
+  .num::-webkit-outer-spin-button, .num::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
+  .tcell { white-space:nowrap; }
+  .delta { font:12px ui-monospace,Consolas,monospace; color:var(--muted); white-space:nowrap; }
+  .delta.big { color:var(--warn); font-weight:600; }
+  .tag { display:inline-block; font-size:11px; padding:1px 5px; border-radius:4px; background:#2b231b; color:var(--warn); border:1px solid #593b21; margin:2px 3px 0 0; }
+  .tag.ok { background:#182b22; color:var(--ok); border-color:#26523d; }
+  .txt-main { white-space:pre-line; font-weight:500; }
+  .txt-src { color:var(--muted); font-size:12px; margin-top:2px; }
+  .spk { color:var(--acc); font-size:12px; font-weight:600; margin-right:6px; }
+  .status { margin-left:auto; font-size:12px; color:var(--muted); }
+  label.chk { display:inline-flex; gap:5px; align-items:center; color:var(--muted); font-size:13px; cursor:pointer; }
+  @media (max-width: 820px) { .num { width:62px; } th, td { padding:5px 4px; font-size:12px; } .col-old { display:none; } }
+</style>
+</head>
+<body>
+<header>
+  <strong id="projTitle">FMV Review</strong>
+  <select id="fmvSel" aria-label="Selecionar FMV"></select>
+  <select id="langSel" aria-label="Idioma da legenda"></select>
+  <button id="btnCopy" class="primary">Copiar ajustes (0)</button>
+  <button id="btnDl">Baixar JSON</button>
+  <span class="status" id="status"></span>
+</header>
+<main>
+  <div class="banner" id="banner"></div>
+  <section class="player-card">
+    <div class="stage" id="stage">
+      <div class="stage-hud"><span id="hudTitle"></span><span id="hudTime">0.00s (f 0)</span></div>
+      <div class="sub-main" id="subMain"></div>
+    </div>
+    <div class="sub-src" id="subSrc"></div>
+    <audio id="aud" controls preload="metadata"></audio>
+    <div class="controls">
+      <button id="btnPrev">← Fala anterior</button>
+      <button id="btnReplay">↻ Repetir fala</button>
+      <button id="btnNext">Próxima fala →</button>
+      <label class="chk"><input type="checkbox" id="chkLoop"> Repetir fala ativa em loop</label>
+    </div>
+  </section>
+  <section class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th></th><th>Início (s)</th><th>Fim (s)</th><th class="col-old">Antigo (Δ)</th><th>Omitir</th><th>Fala</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const PAYLOAD = __DATA_JSON__;
+const DATA = PAYLOAD.fmvs;
+const edits = {};
+const sel = document.getElementById('fmvSel');
+const langSel = document.getElementById('langSel');
+const aud = document.getElementById('aud');
+const stage = document.getElementById('stage');
+const subMain = document.getElementById('subMain');
+const subSrc = document.getElementById('subSrc');
+const hudTitle = document.getElementById('hudTitle');
+const hudTime = document.getElementById('hudTime');
+const tbody = document.getElementById('tbody');
+const btnCopy = document.getElementById('btnCopy');
+const btnDl = document.getElementById('btnDl');
+const chkLoop = document.getElementById('chkLoop');
+const statusEl = document.getElementById('status');
+const banner = document.getElementById('banner');
+document.getElementById('projTitle').textContent = PAYLOAD.title || 'FMV Review';
+
+if (PAYLOAD.warnings && PAYLOAD.warnings.length) {
+  banner.style.display = 'block';
+  banner.textContent = PAYLOAD.warnings.join(' · ');
+}
+
+let curFmv = DATA[0];
+let curLang = (PAYLOAD.langs && PAYLOAD.langs[0]) || 'source';
+let activeIdx = -1;
+let lockLoopIdx = -1;
+
+(PAYLOAD.langs || ['source']).forEach(l => {
+  const o = document.createElement('option');
+  o.value = l;
+  o.textContent = l.toUpperCase();
+  langSel.appendChild(o);
+});
+if (langSel.options.length <= 1) langSel.style.display = 'none';
+
+DATA.forEach((f, i) => {
+  const o = document.createElement('option');
+  o.value = i;
+  const disc = f.disc ? `D${f.disc} ` : '';
+  o.textContent = `${disc}${f.slug} — ${f.title} (${f.cues.length} falas, máx Δ ${f.max_delta}s)`;
+  sel.appendChild(o);
+});
+
+const eff = c => edits[c.line_id] ? { ...c, ...edits[c.line_id] } : c;
+const fmtD = v => (v >= 0 ? '+' : '') + v.toFixed(1) + 's';
+const mainText = c => (c.texts && c.texts[curLang]) || c.ref_text || c.source;
+const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+
+function updateEditBadge() {
+  btnCopy.textContent = `Copiar ajustes (${Object.keys(edits).length})`;
+}
+
+function saveEdit(orig, next) {
+  if (next.start === orig.start && next.end === orig.end && next.skip === orig.skip) delete edits[orig.line_id];
+  else edits[orig.line_id] = next;
+  updateEditBadge();
+  renderRows();
+  syncUI();
+}
+
+function setCueTime(c, field, val) {
+  const v = Math.max(0, Math.min(curFmv.duration, Math.round(Number(val) * 100) / 100));
+  if (Number.isNaN(v)) return;
+  const cur = eff(c);
+  const next = { start: cur.start, end: cur.end, skip: cur.skip, [field]: v };
+  if (next.end <= next.start + 0.1) {
+    if (field === 'start') next.end = Math.min(curFmv.duration, Math.round((next.start + 0.2) * 100) / 100);
+    else next.start = Math.max(0, Math.round((next.end - 0.2) * 100) / 100);
+  }
+  saveEdit(c, next);
+}
+
+function highlight(idx) {
+  if (activeIdx === idx) return;
+  const prev = tbody.querySelector('tr.active');
+  if (prev) prev.classList.remove('active');
+  activeIdx = idx;
+  if (idx >= 0 && tbody.children[idx]) tbody.children[idx].classList.add('active');
+}
+
+function playCue(idx) {
+  if (!curFmv || idx < 0 || idx >= curFmv.cues.length) return;
+  const c = eff(curFmv.cues[idx]);
+  lockLoopIdx = idx;
+  aud.currentTime = Math.max(0, c.start - 0.35);
+  aud.play().catch(() => {});
+  highlight(idx);
+}
+
+function renderRows() {
+  tbody.innerHTML = '';
+  if (!curFmv) return;
+  curFmv.cues.forEach((orig, i) => {
+    const c = eff(orig);
+    const hasOld = orig.old_end > orig.old_start;
+    const ds = c.start - orig.old_start;
+    const tr = document.createElement('tr');
+    if (i === activeIdx) tr.classList.add('active');
+    if (edits[orig.line_id]) tr.classList.add('edited');
+    if (c.skip) tr.classList.add('skipped');
+    const big = hasOld && (Math.abs(ds) >= 1.5 || Math.abs(c.end - orig.old_end) >= 1.5);
+    const oldHtml = hasOld ? `${orig.old_start.toFixed(1)}–${orig.old_end.toFixed(1)}<br>${fmtD(ds)}` : '—';
+    const noteHtml = c.note ? `<div><span class="tag ok">${esc(c.note)}</span></div>` : '';
+    const flagHtml = (c.flags || []).map(f => `<span class="tag">${esc(f)}</span>`).join('');
+    tr.innerHTML = `
+      <td>${i + 1}</td>
+      <td><button class="sm" data-play="${i}" title="Ouvir fala">▶</button></td>
+      <td class="tcell">
+        <button class="sm" data-nudge="${i}:start:-0.1">−</button>
+        <input class="num" type="number" step="0.1" value="${c.start.toFixed(2)}" data-in="${i}:start">
+        <button class="sm" data-nudge="${i}:start:0.1">+</button>
+      </td>
+      <td class="tcell">
+        <button class="sm" data-nudge="${i}:end:-0.1">−</button>
+        <input class="num" type="number" step="0.1" value="${c.end.toFixed(2)}" data-in="${i}:end">
+        <button class="sm" data-nudge="${i}:end:0.1">+</button>
+      </td>
+      <td class="delta col-old ${big ? 'big' : ''}">${oldHtml}</td>
+      <td style="text-align:center"><input type="checkbox" data-skip="${i}" ${c.skip ? 'checked' : ''} title="Omitir esta legenda no export"></td>
+      <td><div class="txt-main">${esc(mainText(c))}</div><div class="txt-src">${c.speaker ? `<span class="spk">${esc(c.speaker)}</span>` : ''}${esc(c.source)}</div>${noteHtml}${flagHtml ? '<div>' + flagHtml + '</div>' : ''}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+function loadFmv(i) {
+  curFmv = DATA[i];
+  activeIdx = -1;
+  lockLoopIdx = -1;
+  if (!curFmv) return;
+  stage.style.aspectRatio = `${curFmv.width || 320} / ${curFmv.height || 192}`;
+  aud.src = curFmv.audio;
+  const disc = curFmv.disc ? `D${curFmv.disc} ` : '';
+  hudTitle.textContent = `${disc}${curFmv.media_path || curFmv.slug} · ${curFmv.duration.toFixed(2)}s @ ${curFmv.fps} fps`;
+  subMain.textContent = '';
+  subSrc.textContent = '';
+  renderRows();
+}
+
+function syncUI() {
+  if (!curFmv) return;
+  const t = aud.currentTime || 0;
+  hudTime.textContent = `${t.toFixed(2)}s (f ${Math.round(t * curFmv.fps)})`;
+  if (chkLoop.checked && !aud.paused && lockLoopIdx >= 0 && lockLoopIdx < curFmv.cues.length) {
+    const lc = eff(curFmv.cues[lockLoopIdx]);
+    if (t > lc.end + 0.35) { aud.currentTime = Math.max(0, lc.start - 0.35); return; }
+  }
+  let found = -1;
+  for (let i = 0; i < curFmv.cues.length; i++) {
+    const c = eff(curFmv.cues[i]);
+    if (!c.skip && t >= c.start && t <= c.end) { found = i; break; }
+  }
+  if (found >= 0) {
+    const c = eff(curFmv.cues[found]);
+    subMain.textContent = mainText(c);
+    subSrc.textContent = `[${found + 1}] ${c.speaker ? c.speaker + ': ' : ''}${c.source}`;
+  } else {
+    subMain.textContent = '';
+    subSrc.textContent = '';
+  }
+  highlight(found);
+}
+
+function rafLoop() { if (!aud.paused) syncUI(); requestAnimationFrame(rafLoop); }
+aud.addEventListener('timeupdate', syncUI);
+aud.addEventListener('seeked', syncUI);
+sel.addEventListener('change', () => loadFmv(Number(sel.value)));
+langSel.addEventListener('change', () => { curLang = langSel.value; renderRows(); syncUI(); });
+tbody.addEventListener('click', e => {
+  const p = e.target.closest('[data-play]');
+  if (p) { playCue(Number(p.dataset.play)); return; }
+  const n = e.target.closest('[data-nudge]');
+  if (n) {
+    const [i, f, d] = n.dataset.nudge.split(':');
+    const orig = curFmv.cues[Number(i)];
+    setCueTime(orig, f, eff(orig)[f] + Number(d));
+  }
+});
+tbody.addEventListener('change', e => {
+  const sk = e.target.closest('[data-skip]');
+  if (sk) {
+    const orig = curFmv.cues[Number(sk.dataset.skip)];
+    const cur = eff(orig);
+    saveEdit(orig, { start: cur.start, end: cur.end, skip: sk.checked });
+    return;
+  }
+  const inp = e.target.closest('[data-in]');
+  if (!inp) return;
+  const [i, f] = inp.dataset.in.split(':');
+  setCueTime(curFmv.cues[Number(i)], f, inp.value);
+});
+document.getElementById('btnPrev').onclick = () => playCue(Math.max(0, (activeIdx >= 0 ? activeIdx : lockLoopIdx) - 1));
+document.getElementById('btnReplay').onclick = () => playCue(activeIdx >= 0 ? activeIdx : Math.max(0, lockLoopIdx));
+document.getElementById('btnNext').onclick = () => curFmv && playCue(Math.min(curFmv.cues.length - 1, (activeIdx >= 0 ? activeIdx : lockLoopIdx) + 1));
+
+btnCopy.onclick = async () => {
+  try { await navigator.clipboard.writeText(JSON.stringify(edits, null, 2)); statusEl.textContent = 'JSON copiado!'; }
+  catch { statusEl.textContent = 'Use Baixar JSON.'; }
+  setTimeout(() => statusEl.textContent = '', 2500);
+};
+btnDl.onclick = () => {
+  const blob = new Blob([JSON.stringify(edits, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${PAYLOAD.slug || 'fmv'}_edits.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+if (DATA.length) loadFmv(0);
+requestAnimationFrame(rafLoop);
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod editorial_html;
+mod fmv_ops;
 mod mcp;
 mod ops;
 mod tex_ops;
@@ -370,6 +371,63 @@ enum Cmd {
         color_lock: Option<String>,
         #[arg(long)]
         model_used: Option<String>,
+    },
+    /// Register an FMV/Undub manifest (.gametrans/fmv/manifest.json) and extract the alignment worker.
+    FmvInit {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Path to JSON file containing an array of FMV entries (or `{ "fmvs": [...] }`).
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value = "fmv_")]
+        scene_prefix: String,
+        #[arg(long, default_value = "ja")]
+        source_lang: String,
+    },
+    /// Run Demucs + Whisper (fp16) + Silero VAD block-windowed forced alignment on registered FMVs.
+    FmvAlign {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "all")]
+        mode: String,
+        #[arg(long, default_value = "large-v3")]
+        model: String,
+        #[arg(long)]
+        slugs: Option<String>,
+        #[arg(long)]
+        blocks: Option<PathBuf>,
+        #[arg(long)]
+        python: Option<PathBuf>,
+        #[arg(long)]
+        no_demucs: bool,
+        #[arg(long, default_value_t = 0.08)]
+        pad_before: f64,
+        #[arg(long, default_value_t = 0.18)]
+        pad_after: f64,
+        #[arg(long, default_value_t = 1)]
+        min_gap_frames: u32,
+        #[arg(long)]
+        no_slice_suspects: bool,
+        #[arg(long)]
+        setup_venv: bool,
+    },
+    /// Generate standalone HTML audio+subtitle preview & micro-timing editor for FMV approval.
+    FmvReviewHtml {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Apply timing/skip edits, validate frame-level non-overlap, and export scenes/index/SRT (gated on approve).
+    FmvApplyEdits {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        edits: Option<PathBuf>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        allow_unapproved: bool,
     },
 }
 
@@ -780,6 +838,62 @@ async fn run_main() -> Result<()> {
                 model_used.as_deref(),
             )?
         }
+        Cmd::FmvInit {
+            project_dir,
+            input,
+            scene_prefix,
+            source_lang,
+        } => {
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&input)?)?;
+            let arr = raw.get("fmvs").unwrap_or(&raw).clone();
+            let fmvs: Vec<fmv_ops::FmvEntry> = serde_json::from_value(arr)?;
+            fmv_ops::op_fmv_init(&project_dir, fmvs, Some(&scene_prefix), Some(&source_lang))?
+        }
+        Cmd::FmvAlign {
+            project_dir,
+            mode,
+            model,
+            slugs,
+            blocks,
+            python,
+            no_demucs,
+            pad_before,
+            pad_after,
+            min_gap_frames,
+            no_slice_suspects,
+            setup_venv,
+        } => fmv_ops::op_fmv_align(
+            &project_dir,
+            &fmv_ops::FmvAlignOptions {
+                mode,
+                model,
+                slugs,
+                blocks_path: blocks,
+                python_bin: python,
+                use_demucs: !no_demucs,
+                pad_before,
+                pad_after,
+                min_gap_frames,
+                slice_suspects: !no_slice_suspects,
+                setup_venv,
+            },
+        )?,
+        Cmd::FmvReviewHtml { project_dir, out } => {
+            fmv_ops::op_fmv_review_html(&project_dir, out.as_deref())?
+        }
+        Cmd::FmvApplyEdits {
+            project_dir,
+            edits,
+            approve,
+            allow_unapproved,
+        } => fmv_ops::op_fmv_apply_edits(
+            &project_dir,
+            std::collections::BTreeMap::new(),
+            edits.as_deref(),
+            if approve { Some(true) } else { None },
+            allow_unapproved,
+        )?,
     };
 
     println!("{}", serde_json::to_string_pretty(&out)?);
