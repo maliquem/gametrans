@@ -1696,6 +1696,55 @@ mod tests {
     }
 
     #[test]
+    fn disc_rebuild_keeps_aliases_shared_and_empty_files_free() {
+        use disc_write::*;
+        let dir = tempdir().unwrap();
+        let mut iso = vec![0u8; 24 * 2048];
+        let both32 = |b: &mut [u8], v: u32| {
+            b[..4].copy_from_slice(&v.to_le_bytes());
+            b[4..8].copy_from_slice(&v.to_be_bytes());
+        };
+        let pvd = 16 * 2048;
+        iso[pvd] = 1;
+        iso[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        both32(&mut iso[pvd + 80..], 24);
+        iso[pvd + 158..pvd + 162].copy_from_slice(&18u32.to_le_bytes());
+        iso[pvd + 166..pvd + 170].copy_from_slice(&2048u32.to_le_bytes());
+        let mut pos = 18 * 2048;
+        let records: [(&[u8], u32, u32); 4] =
+            [(b"A.BIN;1", 20, 2048), (b"ALIAS.BIN;1", 20, 2048), (b"EMPTY.BIN;1", 20, 0), (b"B.BIN;1", 21, 2048)];
+        for (name, lba, size) in records {
+            let len = (33 + name.len()).next_multiple_of(2);
+            iso[pos] = len as u8;
+            both32(&mut iso[pos + 2..], lba);
+            both32(&mut iso[pos + 10..], size);
+            iso[pos + 32] = name.len() as u8;
+            iso[pos + 33..pos + 33 + name.len()].copy_from_slice(name);
+            pos += len;
+        }
+        iso[20 * 2048..21 * 2048].fill(b'A');
+        iso[21 * 2048..22 * 2048].fill(b'B');
+        let src = dir.path().join("src.iso");
+        let out = dir.path().join("out.iso");
+        fs::write(&src, &iso).unwrap();
+
+        rebuild_iso9660(&src, &out, &RebuildOptions::default()).unwrap();
+        assert!(fs::read(&out).unwrap() == iso, "a rebuild without replacements must be identical");
+
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![b'Z'; 3000]).unwrap();
+        let mut opts = RebuildOptions::default();
+        opts.form1_replacements.insert("A.BIN".into(), big.clone());
+        assert!(rebuild_iso9660(&src, &out, &opts).is_err(), "replacing one of two aliases is ambiguous");
+        opts.form1_replacements.insert("ALIAS.BIN".into(), big);
+        assert_eq!(rebuild_iso9660(&src, &out, &opts).unwrap().new_sectors, 25);
+        let files = DiscImageReader::open(&out).unwrap().list_files().unwrap();
+        let lba = |n: &str| files.iter().find(|f| f.path == n).unwrap().lba;
+        assert_eq!((lba("A.BIN"), lba("ALIAS.BIN"), lba("B.BIN")), (20, 20, 22));
+        assert_eq!(fs::read(&out).unwrap()[22 * 2048], b'B');
+    }
+
+    #[test]
     fn font_pack_measures_widths_and_packs_1bpp_4bpp() {
         let mut img = RgbaImage::from_pixel(16, 8, Rgba([0, 0, 0, 0]));
         // Cell 0 (0..8): 1 pixel at x=0,y=0. Cell 1 (8..16): opaque x=8..16,y=0.

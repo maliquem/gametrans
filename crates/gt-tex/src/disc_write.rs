@@ -327,11 +327,7 @@ fn walk_iso_nodes(
                     format!("{prefix}/{name}")
                 };
                 let is_dir = (flags & 0x02) != 0;
-                let sectors = if lba == 0 && size == 0 {
-                    0
-                } else {
-                    size.div_ceil(FORM1_DATA as u32).max(1)
-                };
+                let sectors = size.div_ceil(FORM1_DATA as u32);
                 let node = IsoNode {
                     path: full.clone(),
                     lba,
@@ -401,6 +397,20 @@ fn read_raw_sector(file: &mut File, lba: u32, sec_size: usize, buf: &mut [u8]) -
     file.seek(SeekFrom::Start(lba as u64 * sec_size as u64))?;
     file.read_exact(buf)?;
     Ok(())
+}
+
+/// CD audio sectors carry samples where data sectors carry the sync pattern.
+fn has_audio_sectors(bin: &Path, from: u32, to: u32) -> Result<bool> {
+    let mut f = File::open(bin)?;
+    let mut sync = [0u8; 12];
+    for lba in from..to {
+        f.seek(SeekFrom::Start(lba as u64 * SECTOR_2352 as u64))?;
+        f.read_exact(&mut sync)?;
+        if sync != CD_SYNC && sync != [0; 12] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn write_both32(dst: &mut [u8], v: u32) {
@@ -669,8 +679,10 @@ pub fn rebuild_iso9660(
                 .map(|(i, pf)| Item::File(i, pf.node.lba, pf.sectors)),
         )
         .collect();
+    // On equal LBA the longest original extent comes first, so records that alias it can follow it.
     items.sort_by_key(|it| match *it {
-        Item::Dir(_, lba, _) | Item::File(_, lba, _) => lba,
+        Item::Dir(i, lba, _) => (lba, std::cmp::Reverse(layout.dirs[i].sectors)),
+        Item::File(i, lba, _) => (lba, std::cmp::Reverse(planned[i].node.sectors)),
     });
 
     let orig_data_end = items
@@ -687,6 +699,8 @@ pub fn rebuild_iso9660(
     let mut cursor = root_end;
     let mut files_relocated = 0usize;
     let mut dirs_relocated = 0usize;
+    let mut last_file: Option<usize> = None;
+    let mut shared: BTreeSet<usize> = BTreeSet::new();
     for it in items {
         match it {
             Item::Dir(di, orig_lba, n) => {
@@ -698,11 +712,38 @@ pub fn rebuild_iso9660(
                 cursor = start + n;
             }
             Item::File(fi, orig_lba, n) => {
+                if n == 0 {
+                    continue; // an empty file owns no sector
+                }
+                let pf = &planned[fi];
+                if let Some(oi) = last_file
+                    && pf.node.sectors > 0
+                    && orig_lba < planned[oi].node.lba + planned[oi].node.sectors
+                {
+                    // This record points into sectors already placed: keep sharing them.
+                    let owner = &planned[oi];
+                    let offset = orig_lba - owner.node.lba;
+                    let same_source = pf.mode == owner.mode && pf.src_path == owner.src_path;
+                    let fits = offset + pf.node.sectors <= owner.node.sectors;
+                    if !same_source || !fits || (offset > 0 && pf.mode != ReplMode::Orig) {
+                        bail!(
+                            "'{}' and '{}' share disc sectors; replace both with the same file or neither",
+                            owner.node.path, pf.node.path
+                        );
+                    }
+                    let new_lba = owner.new_lba + offset;
+                    planned[fi].new_lba = new_lba;
+                    shared.insert(fi);
+                    continue;
+                }
                 let start = orig_lba.max(cursor);
                 if start != orig_lba {
                     files_relocated += 1;
                 }
                 planned[fi].new_lba = start;
+                if planned[fi].node.sectors > 0 {
+                    last_file = Some(fi);
+                }
                 cursor = start + n;
             }
         }
@@ -721,6 +762,19 @@ pub fn rebuild_iso9660(
     }
 
     let data_end = cursor.max(root_end);
+    let out_cue = output_image.with_extension("cue");
+    if opts.generate_cue && paths_same_file(source_image, &out_cue) {
+        bail!("refusing to overwrite the source CUE {}", out_cue.display());
+    }
+    if is_m2
+        && (data_end != orig_data_end || opts.generate_cue)
+        && has_audio_sectors(&layout.bin_path, orig_data_end, layout.total_sectors)?
+    {
+        bail!(
+            "{} has CD audio after the data track: moving it or writing a single-track CUE would break the music. Keep the data track size and generate_cue=false",
+            layout.bin_path.display()
+        );
+    }
     let new_total = data_end
         .checked_add(postgap)
         .ok_or_else(|| anyhow!("rebuilt sector count overflow"))?;
@@ -792,6 +846,7 @@ pub fn rebuild_iso9660(
     let by_lba_file: BTreeMap<u32, usize> = planned
         .iter()
         .enumerate()
+        .filter(|(i, pf)| pf.sectors > 0 && !shared.contains(i))
         .map(|(i, pf)| (pf.new_lba, i))
         .collect();
     let by_lba_dir: BTreeMap<u32, usize> = mov_dir_indices
@@ -936,13 +991,12 @@ pub fn rebuild_iso9660(
 
     let mut output_cue = None;
     if is_m2 && opts.generate_cue {
-        let cue_p = output_image.with_extension("cue");
         let bin_name = output_image
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("invalid output image filename"))?;
-        write_cue_file(&cue_p, bin_name, layout.geom)?;
-        output_cue = Some(cue_p.to_string_lossy().into_owned());
+        write_cue_file(&out_cue, bin_name, layout.geom)?;
+        output_cue = Some(out_cue.to_string_lossy().into_owned());
     }
 
     Ok(RebuildReport {

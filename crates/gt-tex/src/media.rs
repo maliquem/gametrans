@@ -315,6 +315,9 @@ pub(crate) fn parse_cue_sheet(cue_path: &Path) -> Result<(std::path::PathBuf, Op
         let t = line.trim();
         let up = t.to_ascii_uppercase();
         if up.starts_with("FILE ") {
+            if bin_name.is_some() {
+                break; // the data track is in the first file; the others are audio
+            }
             if let Some(q1) = t.find('"')
                 && let Some(q2) = t[q1 + 1..].find('"')
             {
@@ -322,6 +325,8 @@ pub(crate) fn parse_cue_sheet(cue_path: &Path) -> Result<(std::path::PathBuf, Op
             } else if let Some(tok) = t.split_whitespace().nth(1) {
                 bin_name = Some(tok.to_string());
             }
+        } else if geom.is_some() {
+            continue; // later tracks do not describe the data track
         } else if up.contains("MODE2/2352") {
             geom = Some(SectorGeometry::MODE2_2352);
         } else if up.contains("MODE1/2352") {
