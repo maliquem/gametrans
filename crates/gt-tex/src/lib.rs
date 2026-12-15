@@ -4,6 +4,7 @@ pub mod font_pack;
 pub mod formats;
 pub mod manifest;
 pub mod media;
+pub mod native;
 pub mod postproc;
 pub mod render;
 pub mod review_html;
@@ -1693,6 +1694,69 @@ mod tests {
         fs::write(&out_bin, &bad).unwrap();
         let vbad = verify_disc(&out_bin, &VerifyOptions::default()).unwrap();
         assert!(!vbad.passed);
+    }
+
+    #[test]
+    fn export_puts_pixels_back_into_the_original_tim() {
+        // 4bpp TIM, 16x8, at VRAM (640, 256), with two palettes at (320, 500).
+        let mut tim = Vec::new();
+        let u16s = |out: &mut Vec<u8>, v: &[u16]| v.iter().for_each(|n| out.extend_from_slice(&n.to_le_bytes()));
+        u16s(&mut tim, &[0x10, 0, 0x08, 0]);
+        u16s(&mut tim, &[12 + 64, 0, 320, 500, 16, 2]);
+        for row in 0..2u16 {
+            // Grey, then yellow.
+            let pal: Vec<u16> = (0..16u16).map(|i| (i * 6).min(31) * (0x0421 - row * 0x0400)).collect();
+            u16s(&mut tim, &pal);
+        }
+        let header = tim.len() + 12;
+        u16s(&mut tim, &[12 + 64, 0, 640, 256, 4, 8]);
+        tim.extend((0..64u8).map(|i| if i % 8 < 4 { 0x00 } else { 0x51 }));
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("MENU.TIM"), &tim).unwrap();
+        let opts = ExtractOptions {
+            game_slug: "t".into(),
+            carve_unknown_binaries: false,
+            container_profile: None,
+            tiles_config: None,
+        };
+        let mut rep = extract_textures(&src, &dir.path().join("out"), &opts).unwrap();
+        assert_eq!(rep.textures.len(), 2);
+        assert_eq!(rep.layouts.len(), 1);
+
+        // The translation paints one transparent corner with a colour the palette already has.
+        let mut img = image::open(&rep.layouts[0].arquivo_rep).unwrap().to_rgba8();
+        let ink = *img.get_pixel(8, 0);
+        img.put_pixel(0, 0, ink);
+        let png = dir.path().join("pt.png");
+        img.save(&png).unwrap();
+        rep.layouts[0].translated_paths.insert(TargetLang::PtBr, png.to_string_lossy().into_owned());
+        let dual = export_dual_track_with_opts(
+            &rep.layouts,
+            &rep.textures,
+            TargetLang::PtBr,
+            &dir.path().join("dual"),
+            false,
+            ExportOptions { scale: 1, preserve_tree: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(dual.roundtrip_warnings.is_empty(), "{:?}", dual.roundtrip_warnings);
+
+        let tims: Vec<_> = dual.track_a_files.iter().filter(|f| f.ends_with(".tim")).collect();
+        assert_eq!(tims.len(), 2);
+        for f in tims {
+            let out = fs::read(f).unwrap();
+            assert_eq!(out.len(), tim.len());
+            assert_eq!(out[..header], tim[..header], "position, palettes and sizes must stay");
+            let changed: Vec<usize> = (header..tim.len()).filter(|&i| out[i] != tim[i]).collect();
+            assert_eq!(changed, [header]);
+            assert_eq!(out[header], 0x01);
+        }
+        // The two palettes do not overwrite each other when names follow the source tree.
+        let pngs: std::collections::BTreeSet<_> = dual.track_b_files.iter().collect();
+        assert_eq!(pngs.len(), 2);
     }
 
     #[test]

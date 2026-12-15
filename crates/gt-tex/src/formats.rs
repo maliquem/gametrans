@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow, bail};
 use gt_core::TextureFormat;
 use image::{Rgba, RgbaImage};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Decoded native texture image plus console metadata (CLUT, BPP, PS2 alpha scale).
 #[derive(Clone, Debug)]
@@ -15,6 +16,8 @@ pub struct DecodedTexture {
     pub has_alpha: bool,
     pub ps2_alpha: bool,
     pub byte_len: usize,
+    /// Original `.TIM`/`.TM2` bytes, shared by every palette and picture of the file.
+    pub native: Option<Arc<[u8]>>,
 }
 
 #[inline]
@@ -80,7 +83,7 @@ pub fn rgba_to_ps1_5551(px: [u8; 4]) -> u16 {
 
 /// Decode PS2 16-bit A1B5G5R5 pixel.
 #[inline]
-fn ps2_5551_to_rgba(v: u16) -> [u8; 4] {
+pub(crate) fn ps2_5551_to_rgba(v: u16) -> [u8; 4] {
     let r5 = (v & 0x1F) as u8;
     let g5 = ((v >> 5) & 0x1F) as u8;
     let b5 = ((v >> 10) & 0x1F) as u8;
@@ -191,6 +194,7 @@ pub fn decode_tim_with_cluts(
     }
     let px_data = &data[off + 12..off + 12 + expected_bytes];
     let total_len = off + img_bnum;
+    let native: Option<Arc<[u8]>> = Some(Arc::from(&data[..total_len]));
 
     let (width, bpp) = match bpp_mode {
         0 => (raw_w * 4, 4u8),
@@ -253,6 +257,7 @@ pub fn decode_tim_with_cluts(
                     has_alpha,
                     ps2_alpha: false,
                     byte_len: total_len,
+                    native: native.clone(),
                 });
             }
         }
@@ -277,6 +282,7 @@ pub fn decode_tim_with_cluts(
                 has_alpha,
                 ps2_alpha: false,
                 byte_len: total_len,
+                native: native.clone(),
             });
         }
         3 => {
@@ -304,6 +310,7 @@ pub fn decode_tim_with_cluts(
                 has_alpha: false,
                 ps2_alpha: false,
                 byte_len: total_len,
+                native: native.clone(),
             });
         }
         _ => unreachable!(),
@@ -674,6 +681,7 @@ pub fn decode_tm2(data: &[u8]) -> Result<Vec<DecodedTexture>> {
                 has_alpha,
                 ps2_alpha: true,
                 byte_len: off + total_size,
+                native: None,
             });
         }
 
@@ -682,6 +690,10 @@ pub fn decode_tm2(data: &[u8]) -> Result<Vec<DecodedTexture>> {
 
     if out.is_empty() {
         bail!("TIM2 contained no decodable pictures");
+    }
+    let native: Arc<[u8]> = Arc::from(&data[..off]);
+    for d in &mut out {
+        d.native = Some(native.clone());
     }
     Ok(out)
 }
@@ -860,6 +872,7 @@ pub fn decode_any_texture(bytes: &[u8], ext_hint: &str) -> Result<Vec<DecodedTex
             has_alpha,
             ps2_alpha: false,
             byte_len: bytes.len(),
+            native: None,
         }]);
     }
 
@@ -900,5 +913,6 @@ pub fn decode_any_texture(bytes: &[u8], ext_hint: &str) -> Result<Vec<DecodedTex
         has_alpha,
         ps2_alpha: false,
         byte_len: bytes.len(),
+        native: None,
     }])
 }

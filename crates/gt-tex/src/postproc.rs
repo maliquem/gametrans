@@ -1,8 +1,9 @@
-use crate::formats::{encode_tim, encode_tm2, u8_to_ps2_alpha};
-use crate::manifest::{ReusedTileConflict, reslice_tiles_checked};
+use crate::formats::u8_to_ps2_alpha;
+use crate::manifest::{ReusedTileConflict, native_ext, native_path, reslice_tiles_checked};
+use crate::native::replace_pixels;
 use anyhow::{Context, Result};
 use gt_core::{
-    LayoutReviewStatus, TargetLang, TargetRuntime, TextureFormat, TextureLayout, TextureRecord,
+    LayoutReviewStatus, TargetLang, TargetRuntime, TextureLayout, TextureRecord,
     TileAssemblySpec, TileReusePolicy,
 };
 use image::{Rgba, RgbaImage, imageops};
@@ -461,16 +462,33 @@ fn safe_rel_stem(source_path: &str) -> Option<PathBuf> {
     if out.as_os_str().is_empty() { None } else { Some(out) }
 }
 
-fn output_png_path(root: &Path, id: &str, trec: Option<&TextureRecord>, suffix: &str, preserve_tree: bool) -> Result<PathBuf> {
-    let p = if preserve_tree
+/// First texture of each source file: it keeps the plain name in `preserve_tree` exports. The other
+/// palettes, pictures and carved pieces of that file add their id, or they would overwrite each other.
+fn tree_owners(textures: &[TextureRecord]) -> BTreeMap<String, &str> {
+    let mut owners = BTreeMap::new();
+    for t in textures {
+        if let Some(stem) = safe_rel_stem(&t.source_path) {
+            owners.entry(stem.to_string_lossy().to_ascii_lowercase()).or_insert(t.id.as_str());
+        }
+    }
+    owners
+}
+
+fn output_png_path(
+    root: &Path,
+    id: &str,
+    trec: Option<&TextureRecord>,
+    suffix: &str,
+    tree_owners: Option<&BTreeMap<String, &str>>,
+) -> Result<PathBuf> {
+    let p = if let Some(owners) = tree_owners
         && let Some(tr) = trec
         && let Some(stem) = safe_rel_stem(&tr.source_path)
     {
-        let fname = format!(
-            "{}{suffix}.png",
-            stem.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-        );
-        root.join(stem.with_file_name(fname))
+        let name = stem.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let owner = owners.get(&stem.to_string_lossy().to_ascii_lowercase());
+        let extra = if owner == Some(&id) { String::new() } else { format!("_{id}") };
+        root.join(stem.with_file_name(format!("{name}{extra}{suffix}.png")))
     } else {
         root.join(format!("{id}{suffix}.png"))
     };
@@ -531,6 +549,7 @@ pub fn export_dual_track_with_opts(
     let tex_by_id: BTreeMap<&str, &TextureRecord> =
         textures.iter().map(|t| (t.id.as_str(), t)).collect();
 
+    let owners = opts.preserve_tree.then(|| tree_owners(textures));
     let mut a_files = Vec::new();
     let mut b_files = Vec::new();
     let mut c_files = Vec::new();
@@ -538,6 +557,7 @@ pub fn export_dual_track_with_opts(
     let mut export_entries = Vec::new();
     let mut all_conflicts = Vec::new();
     let mut roundtrip_warnings = Vec::new();
+    let mut natives = NativeFiles::default();
     let mut exported = 0usize;
     let mut skipped = 0usize;
 
@@ -667,7 +687,7 @@ pub fn export_dual_track_with_opts(
 
                 for (tid, img1x) in rep_1x.outputs {
                     let trec = tex_by_id.get(tid.as_str()).copied();
-                    let p_png = output_png_path(&track_a, &tid, trec, "", opts.preserve_tree)?;
+                    let p_png = output_png_path(&track_a, &tid, trec, "", owners.as_ref())?;
                     let final_1x = if subrects && p_png.exists() {
                         merge_subrects_onto_existing(&p_png, &img1x, &spec.slices, &tid, 1)?
                     } else {
@@ -679,12 +699,12 @@ pub fn export_dual_track_with_opts(
                         a_files.push(ps);
                     }
                     if let Some(tr) = trec {
-                        write_console_native(&final_1x, tr, &track_a, &mut a_files)?;
+                        natives.write(&final_1x, tr, &track_a, &mut a_files, &mut roundtrip_warnings)?;
                     }
                 }
                 for (tid, imghd) in rep_hd.outputs {
                     let trec = tex_by_id.get(tid.as_str()).copied();
-                    let p_hd = output_png_path(&track_b, &tid, trec, &hd_suffix, opts.preserve_tree)?;
+                    let p_hd = output_png_path(&track_b, &tid, trec, &hd_suffix, owners.as_ref())?;
                     let final_hd = if subrects && p_hd.exists() {
                         merge_subrects_onto_existing(&p_hd, &imghd, &spec.slices, &tid, scale)?
                     } else {
@@ -741,11 +761,11 @@ pub fn export_dual_track_with_opts(
             } else {
                 src_for_1x.clone()
             };
-            let a_png = output_png_path(&track_a, &base_id, trec, "", opts.preserve_tree)?;
+            let a_png = output_png_path(&track_a, &base_id, trec, "", owners.as_ref())?;
             img_1x.save(&a_png)?;
             a_files.push(a_png.to_string_lossy().into_owned());
             if let Some(tr) = trec {
-                write_console_native(&img_1x, tr, &track_a, &mut a_files)?;
+                natives.write(&img_1x, tr, &track_a, &mut a_files, &mut roundtrip_warnings)?;
             }
 
             // Trilha B: emulators & ISOs MUST receive exact 4:3 cropped HD; Recomp keeps full 16:9.
@@ -764,7 +784,7 @@ pub fn export_dual_track_with_opts(
                 bleed_alpha_rgb(&mut up, 4);
                 up
             };
-            let b_png = output_png_path(&track_b, &base_id, trec, &hd_suffix, opts.preserve_tree)?;
+            let b_png = output_png_path(&track_b, &base_id, trec, &hd_suffix, owners.as_ref())?;
             img_hd.save(&b_png)?;
             let bs = b_png.to_string_lossy().into_owned();
             b_files.push(bs.clone());
@@ -847,12 +867,13 @@ pub fn disassemble_single_layout(
     } else {
         (src.height() as f32 / spec.height.max(1) as f32).round().clamp(1.0, 8.0) as u32
     };
+    let owners = preserve_tree.then(|| tree_owners(textures));
     let rep = reslice_tiles_checked(src, spec, sc, reuse_policy)?;
     let suffix = if sc == 1 { String::new() } else { format!("_{sc}x") };
     let mut files = Vec::with_capacity(rep.outputs.len());
     for (tid, img) in rep.outputs {
         let trec = tex_by_id.get(tid.as_str()).copied();
-        let p = output_png_path(out_dir, &tid, trec, &suffix, preserve_tree)?;
+        let p = output_png_path(out_dir, &tid, trec, &suffix, owners.as_ref())?;
         img.save(&p)?;
         files.push(serde_json::json!({
             "texture_id": tid,
@@ -907,40 +928,64 @@ fn merge_subrects_onto_existing(
     Ok(base)
 }
 
-fn write_console_native(
-    img_1x: &RgbaImage,
-    trec: &TextureRecord,
-    track_a: &Path,
-    a_files: &mut Vec<String>,
-) -> Result<()> {
-    match trec.format {
-        TextureFormat::Tim => {
-            let bpp = if trec.bpp == 4 || trec.bpp == 8 {
-                trec.bpp
-            } else {
-                16
-            };
-            let bytes = encode_tim(img_1x, bpp)
-                .with_context(|| format!("encoding Trilha A 1x TIM ({}bpp) for {}", bpp, trec.id))?;
-            let p = track_a.join(format!("{}.tim", trec.id));
-            fs::write(&p, bytes)?;
-            a_files.push(p.to_string_lossy().into_owned());
+/// Console files being patched, by origin: pictures and palettes of one `.TIM`/`.TM2` share one result.
+#[derive(Default)]
+struct NativeFiles(BTreeMap<(String, Option<String>, Option<u64>), PatchedNative>);
+
+struct PatchedNative {
+    bytes: Vec<u8>,
+    copies: Vec<PathBuf>,
+}
+
+impl NativeFiles {
+    /// A texture that cannot go back into its original file is reported, never written with made-up headers.
+    fn write(
+        &mut self,
+        img_1x: &RgbaImage,
+        trec: &TextureRecord,
+        track_a: &Path,
+        a_files: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let (Some(ext), Some(original)) = (native_ext(trec.format), native_path(trec)) else {
+            return Ok(());
+        };
+        let out = track_a.join(format!("{}.{ext}", trec.id));
+        match self.patch(img_1x, trec, &original) {
+            Ok((file, missed)) => {
+                if !file.copies.contains(&out) {
+                    file.copies.push(out.clone());
+                    a_files.push(out.to_string_lossy().into_owned());
+                }
+                for copy in &file.copies {
+                    fs::write(copy, &file.bytes)?;
+                }
+                if missed * 100 > (img_1x.width() * img_1x.height()) as usize {
+                    warnings.push(format!(
+                        "{}: {missed} px use colours missing from the original palette and were approximated",
+                        trec.id
+                    ));
+                }
+            }
+            Err(e) => {
+                if out.exists() {
+                    fs::remove_file(&out)?; // left by an earlier export
+                }
+                warnings.push(format!("{}: no .{ext} written, only the PNG: {e:#}", trec.id));
+            }
         }
-        TextureFormat::Tm2 => {
-            let bpp = match trec.bpp {
-                4 => 4,
-                8 => 8,
-                _ => 32,
-            };
-            let bytes = encode_tm2(img_1x, bpp)
-                .with_context(|| format!("encoding Trilha A 1x TM2 ({}bpp) for {}", bpp, trec.id))?;
-            let p = track_a.join(format!("{}.tm2", trec.id));
-            fs::write(&p, bytes)?;
-            a_files.push(p.to_string_lossy().into_owned());
-        }
-        _ => {}
+        Ok(())
     }
-    Ok(())
+
+    fn patch(&mut self, img_1x: &RgbaImage, trec: &TextureRecord, original: &Path) -> Result<(&mut PatchedNative, usize)> {
+        let native = fs::read(original)
+            .with_context(|| format!("{} not found, run tex_extract again", original.display()))?;
+        let orig = image::open(&trec.extracted_png)?.to_rgba8();
+        let key = (trec.source_path.clone(), trec.container_path.clone(), trec.container_offset);
+        let file = self.0.entry(key).or_insert_with(|| PatchedNative { bytes: native.clone(), copies: Vec::new() });
+        let missed = replace_pixels(&native, &mut file.bytes, trec.format, &orig, img_1x)?;
+        Ok((file, missed))
+    }
 }
 
 // ---- Post-Colab HD & 16:9 Outpainting 0-Token Auditor ----

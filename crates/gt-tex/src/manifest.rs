@@ -340,6 +340,23 @@ fn assembly_base_key(group_id: &str) -> &str {
     group_id
 }
 
+/// Original console files kept by the extraction so the export can patch them instead of rebuilding them.
+const NATIVE_DIR: &str = "extracted_native";
+
+pub(crate) fn native_ext(format: TextureFormat) -> Option<&'static str> {
+    match format {
+        TextureFormat::Tim => Some("tim"),
+        TextureFormat::Tm2 => Some("tm2"),
+        _ => None,
+    }
+}
+
+/// Original `.tim`/`.tm2` saved next to the extracted PNG of `trec`.
+pub(crate) fn native_path(trec: &TextureRecord) -> Option<PathBuf> {
+    let root = Path::new(&trec.extracted_png).parent()?.parent()?;
+    Some(root.join(NATIVE_DIR).join(format!("{}.{}", trec.id, native_ext(trec.format)?)))
+}
+
 /// Native pure-Rust texture extractor replacing ETE: supports ISO9660/UDF, BIN+CUE, `game.toml`, carver, and dump folders.
 pub fn extract_textures(
     source: &Path,
@@ -347,8 +364,10 @@ pub fn extract_textures(
     opts: &ExtractOptions,
 ) -> Result<ExtractReport> {
     let raw_png_dir = out_dir.join("extracted_png");
+    let native_dir = out_dir.join(NATIVE_DIR);
     let assembled_dir = out_dir.join("assembled_orig");
     fs::create_dir_all(&raw_png_dir)?;
+    fs::create_dir_all(&native_dir)?;
     fs::create_dir_all(&assembled_dir)?;
 
     let mut raw_items: Vec<(
@@ -665,6 +684,9 @@ pub fn extract_textures(
         dec.image
             .save(&png_path)
             .with_context(|| format!("saving extracted RGBA PNG {}", png_path.display()))?;
+        if let (Some(bytes), Some(ext)) = (&dec.native, native_ext(dec.format)) {
+            fs::write(native_dir.join(format!("{id}.{ext}")), bytes)?;
+        }
 
         let raw_hash = blake3::hash(dec.image.as_raw()).to_hex().to_string();
         let sil_hash = compute_silhouette_hash(&dec.image);
