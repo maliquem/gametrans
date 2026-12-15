@@ -183,36 +183,51 @@ pub fn op_project_status(project_dir: &Path) -> Result<Value> {
     Ok(serde_json::to_value(db.status_summary()?)?)
 }
 
-/// Refuse to spend API credit before the user approved the cost. CLI and local roles are free.
-pub fn ensure_cost_approved(meta: &ProjectMeta, roles: &[&RoleTarget]) -> Result<()> {
-    let paid: Vec<_> = roles
+/// Models of the roles that spend API credit. CLI and local roles are free.
+fn paid_models(roles: &[&RoleTarget]) -> Vec<String> {
+    let mut paid: Vec<_> = roles
         .iter()
         .filter(|r| r.execution_mode() == RoleExecutionMode::ApiCredit)
         .map(|r| r.display_model())
         .collect();
-    if meta.cost_approved || paid.is_empty() {
+    paid.sort();
+    paid.dedup();
+    paid
+}
+
+const COST_APPROVED_MODELS: &str = "cost_approved_models";
+
+/// Refuse to spend API credit on a model whose cost the user did not approve.
+pub fn ensure_cost_approved(db: &ProjectDb, roles: &[&RoleTarget]) -> Result<()> {
+    let approved: Vec<String> = db.editorial(COST_APPROVED_MODELS)?.unwrap_or_default();
+    let mut missing = paid_models(roles);
+    missing.retain(|m| !approved.contains(m));
+    if missing.is_empty() {
         return Ok(());
     }
     Err(anyhow!(
         "this spends API credit ({}) and the cost was not approved yet: check `gametrans estimate`, then run `gametrans estimate --approve` (MCP: cost_estimate with approve=true)",
-        paid.join(", ")
+        missing.join(", ")
     ))
 }
 
 pub fn op_cost_estimate(project_dir: &Path, approve: bool) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let mut meta = db.get_meta()?;
-    if approve && !meta.cost_approved {
+    let scenes = db.list_scenes()?;
+    let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+    let roles = [&cfg.fast, &cfg.writer, &cfg.master, &cfg.vision_ocr, &cfg.image_edit];
+    if approve {
+        db.save_editorial(COST_APPROVED_MODELS, &paid_models(&roles))?;
         meta.cost_approved = true;
         meta.updated_at = Utc::now();
         db.save_meta(&meta)?;
     }
-    let scenes = db.list_scenes()?;
-    let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
     let pricing = cfg.to_pricing_table();
     let est = estimate_project_cost(&scenes, meta.source_lang, &meta.target_langs, &pricing);
     let mut out = serde_json::to_value(est)?;
-    out["cost_approved"] = json!(meta.cost_approved);
+    out["paid_models"] = json!(paid_models(&roles));
+    out["cost_approved"] = json!(ensure_cost_approved(&db, &roles).is_ok());
     Ok(out)
 }
 
@@ -662,7 +677,7 @@ pub async fn op_batch_run(
         return Ok(serde_json::to_value(summary)?);
     }
 
-    ensure_cost_approved(&meta, &[&cfg.fast, &cfg.writer, &cfg.master])?;
+    ensure_cost_approved(&db, &[&cfg.fast, &cfg.writer, &cfg.master])?;
 
     let lint_cfg = load_lint_config(project_dir, false);
     let mut queue = Vec::new();
@@ -1017,6 +1032,16 @@ mod tests {
         assert!(err.contains("missing environment variable"), "{err}");
         assert!(!err.contains("s2"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Another model has another price: the approval does not carry over.
+        let cfg_path = providers_cfg_path(dir.path());
+        let mut cfg = ProvidersConfig::load_or_default(&cfg_path).unwrap();
+        if let RoleTarget::Api { model, .. } = &mut cfg.master {
+            *model = "expensive".into();
+        }
+        cfg.save(&cfg_path).unwrap();
+        let err = op_batch_run(dir.path(), "run", None, 5).await.unwrap_err().to_string();
+        assert!(err.contains("(expensive)"), "{err}");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use gt_core::{BackupChannel, BackupKind, BackupReceipt, ProjectDb};
+use gt_core::{BackupChannel, BackupKind, BackupReceipt};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
@@ -561,77 +561,31 @@ pub fn create_and_deliver_backup_pack(
     })
 }
 
-/// Convenience wrapper when caller does not include the open `project.redb` file itself.
-pub fn backup_pack_to_prisma(
-    db: &ProjectDb,
-    kind: BackupKind,
-    include_paths: &[PathBuf],
-    dest_root_override: Option<&Path>,
-    force: bool,
-) -> Result<BackupSyncResult> {
-    let meta = db.get_meta()?;
-    let dest_root = dest_root_override
-        .map(PathBuf::from)
-        .or_else(|| meta.backup_dir.as_ref().map(PathBuf::from))
-        .unwrap_or_else(default_prisma_backup_root);
-    let prev = db
-        .list_backups()?
-        .into_iter()
-        .rev()
-        .find(|r| r.kind == kind);
-    let res = create_and_deliver_backup_pack(
-        &meta.slug,
-        kind,
-        Path::new(&meta.docs_dir),
-        include_paths,
-        &dest_root,
-        prev,
-        force,
-    )?;
-    if !res.skipped_unchanged {
-        db.record_backup(&res.receipt)?;
-    }
-    Ok(res)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gt_core::{ProjectMeta, SourceLang, TargetLang};
     use tempfile::tempdir;
 
     #[test]
     fn backup_pack_writes_atomic_zip_and_skips_unchanged() {
         let dir = tempdir().unwrap();
-        let db = ProjectDb::open(dir.path().join("project.redb")).unwrap();
         let src_doc = dir.path().join("biblia.md");
         fs::write(&src_doc, "# Biblia teste\n").unwrap();
 
-        db.save_meta(&ProjectMeta {
-            slug: "jh1".into(),
-            name: "Jack Hunter 1".into(),
-            series_slug: None,
-            series_db_path: None,
-            source_lang: SourceLang::Ja,
-            target_langs: vec![TargetLang::En, TargetLang::PtBr],
-            source_dir: "src".into(),
-            docs_dir: dir.path().to_string_lossy().into_owned(),
-            backup_dir: Some(dir.path().join("prisma_bk").to_string_lossy().into_owned()),
-            creative_direction_approved: true,
-            cost_approved: true,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        })
-        .unwrap();
-
-        let r1 = backup_pack_to_prisma(
-            &db,
-            BackupKind::Translation,
-            &[src_doc.clone()],
-            None,
-            false,
-        )
-        .unwrap();
+        let sync = |prev| {
+            let dest = dir.path().join("prisma_bk");
+            create_and_deliver_backup_pack(
+                "jh1",
+                BackupKind::Translation,
+                dir.path(),
+                std::slice::from_ref(&src_doc),
+                &dest,
+                prev,
+                false,
+            )
+            .unwrap()
+        };
+        let r1 = sync(None);
         assert!(!r1.skipped_unchanged);
         let pack = Path::new(&r1.receipt.pack_path);
 
@@ -651,14 +605,7 @@ mod tests {
         assert!(restore_backup_pack(&copy, &dir.path().join("other")).is_err());
 
         // Second run with unchanged content must deduplicate cleanly!
-        let r2 = backup_pack_to_prisma(
-            &db,
-            BackupKind::Translation,
-            &[src_doc],
-            None,
-            false,
-        )
-        .unwrap();
+        let r2 = sync(Some(r1.receipt.clone()));
         assert!(r2.skipped_unchanged);
         assert_eq!(r1.receipt.digest_blake3, r2.receipt.digest_blake3);
     }

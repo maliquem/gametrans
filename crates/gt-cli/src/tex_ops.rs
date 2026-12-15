@@ -112,7 +112,7 @@ pub async fn op_tex_ocr_run(
     let meta = db.get_meta()?;
     let providers = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
     if enable_stage2_vision {
-        ensure_cost_approved(&meta, &[&providers.vision_ocr])
+        ensure_cost_approved(&db, &[&providers.vision_ocr])
             .context("OCR Stage 2 (turn it off with stage2_vision=false to read only with the local OCR)")?;
     }
     let ocr_dir = textures_work_dir(project_dir).join("ocr");
@@ -273,7 +273,7 @@ pub async fn op_tex_recreate_ext(
             );
 
             let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-            ensure_cost_approved(&meta, &[&cfg.image_edit])?;
+            ensure_cost_approved(&db, &[&cfg.image_edit])?;
             let client = http_client()?;
             let resp = invoke_image_edit(&client, &cfg.image_edit, &orig_bytes, &edit_prompt).await?;
             let raw_path = trans_dir.join(format!("{}_r{}_raw.png", lyt.key, lyt.round_for(target_lang)));
@@ -696,8 +696,10 @@ pub fn op_tex_export_pack(
     };
     let mut dual_by_lang = serde_json::Map::new();
     let mut first_dual = None;
+    let mut native_missing = std::collections::BTreeSet::new();
     for lang in langs {
         let rep = export_dual_track_with_opts(&layouts, &textures, lang, &export_root, require_approved, opts)?;
+        native_missing.extend(rep.native_missing.iter().cloned());
         if first_dual.is_none() {
             first_dual = Some(rep.clone());
         }
@@ -736,11 +738,18 @@ pub fn op_tex_export_pack(
         backup = Some(res);
     }
 
-    Ok(json!({
+    let mut out = json!({
         "dual_track": first_dual,
         "dual_track_by_lang": dual_by_lang,
         "prisma_backup": backup
-    }))
+    });
+    if !native_missing.is_empty() {
+        out["warning"] = json!(format!(
+            "{} texture(s) have no .tim/.tm2 in this export and the game would keep the original picture: run tex_extract again and export once more (see native_missing and roundtrip_warnings)",
+            native_missing.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// Phase 4: `/inserir-iso` VWF overflow auto-shortening loop (sends ONLY overflowing lines to `role.writer`).
@@ -751,7 +760,7 @@ pub async fn op_vwf_shorten(
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-    ensure_cost_approved(&db.get_meta()?, &[&cfg.writer])?;
+    ensure_cost_approved(&db, &[&cfg.writer])?;
     let lint_cfg = load_lint_config(project_dir, false);
     let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, target_lang, max_rounds).await?;
     Ok(serde_json::to_value(rep)?)
@@ -1038,7 +1047,7 @@ pub async fn op_tex_upscale_run_wave(
         }
         "aistudio_api" => {
             let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-            ensure_cost_approved(&db.get_meta()?, &[&cfg.image_edit])?;
+            ensure_cost_approved(&db, &[&cfg.image_edit])?;
             let client = http_client()?;
             let mut completed_pairs: Vec<(String, String)> = Vec::new();
             let mut cache_hits = 0usize;

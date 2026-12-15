@@ -426,6 +426,9 @@ pub struct DualTrackExportReport {
     pub reused_tile_conflicts: Vec<ReusedTileConflict>,
     #[serde(default)]
     pub roundtrip_warnings: Vec<String>,
+    /// Textures without their `.tim`/`.tm2`: a disc built from this export keeps the original picture.
+    #[serde(default)]
+    pub native_missing: Vec<String>,
 }
 
 fn crop_center_4_3(img: &RgbaImage, lyt: &TextureLayout) -> RgbaImage {
@@ -838,6 +841,7 @@ pub fn export_dual_track_with_opts(
         export_manifest_path: Some(em_path.to_string_lossy().into_owned()),
         reused_tile_conflicts: all_conflicts,
         roundtrip_warnings,
+        native_missing: natives.missing,
     })
 }
 
@@ -930,7 +934,11 @@ fn merge_subrects_onto_existing(
 
 /// Console files being patched, by origin: pictures and palettes of one `.TIM`/`.TM2` share one result.
 #[derive(Default)]
-struct NativeFiles(BTreeMap<(String, Option<String>, Option<u64>), PatchedNative>);
+struct NativeFiles {
+    by_origin: BTreeMap<(String, Option<String>, Option<u64>), PatchedNative>,
+    /// Textures exported only as PNG, so the game file still has the original picture.
+    missing: Vec<String>,
+}
 
 struct PatchedNative {
     bytes: Vec<u8>,
@@ -972,6 +980,9 @@ impl NativeFiles {
                     fs::remove_file(&out)?; // left by an earlier export
                 }
                 warnings.push(format!("{}: no .{ext} written, only the PNG: {e:#}", trec.id));
+                if !self.missing.contains(&trec.id) {
+                    self.missing.push(trec.id.clone());
+                }
             }
         }
         Ok(())
@@ -982,7 +993,7 @@ impl NativeFiles {
             .with_context(|| format!("{} not found, run tex_extract again", original.display()))?;
         let orig = image::open(&trec.extracted_png)?.to_rgba8();
         let key = (trec.source_path.clone(), trec.container_path.clone(), trec.container_offset);
-        let file = self.0.entry(key).or_insert_with(|| PatchedNative { bytes: native.clone(), copies: Vec::new() });
+        let file = self.by_origin.entry(key).or_insert_with(|| PatchedNative { bytes: native.clone(), copies: Vec::new() });
         let missed = replace_pixels(&native, &mut file.bytes, trec.format, &orig, img_1x)?;
         Ok((file, missed))
     }

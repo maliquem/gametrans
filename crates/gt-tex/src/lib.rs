@@ -1755,6 +1755,7 @@ mod tests {
         )
         .unwrap();
         assert!(dual.roundtrip_warnings.is_empty(), "{:?}", dual.roundtrip_warnings);
+        assert!(dual.native_missing.is_empty());
 
         let tims: Vec<_> = dual.track_a_files.iter().filter(|f| f.ends_with(".tim")).collect();
         assert_eq!(tims.len(), 2);
@@ -1806,6 +1807,15 @@ mod tests {
 
         rebuild_iso9660(&src, &out, &RebuildOptions::default()).unwrap();
         assert!(fs::read(&out).unwrap() == iso, "a rebuild without replacements must be identical");
+
+        // Music in other files of the CUE sheet: a generated single-track CUE would lose it.
+        fs::write(
+            dir.path().join("game.cue"),
+            "FILE \"src.iso\" BINARY\n  TRACK 01 MODE1/2048\nFILE \"t2.bin\" BINARY\n  TRACK 02 AUDIO\n",
+        )
+        .unwrap();
+        let with_cue = RebuildOptions { generate_cue: true, ..Default::default() };
+        assert!(rebuild_iso9660(&src, &out, &with_cue).unwrap_err().to_string().contains("more than one track"));
 
         let big = dir.path().join("big.bin");
         fs::write(&big, vec![b'Z'; 3000]).unwrap();

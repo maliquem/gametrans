@@ -94,7 +94,8 @@ enum Cmd {
     Estimate {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
-        /// Approve spending API credit on this project. Paid commands refuse to run without it.
+        /// Approve spending API credit on this project with the models configured now. Paid commands
+        /// refuse to run without it, and again after a change to a model not approved yet.
         #[arg(long)]
         approve: bool,
     },
@@ -571,10 +572,12 @@ enum Cmd {
         fixed_lba: Vec<String>,
         #[arg(long = "raw-unchanged")]
         raw_unchanged: Vec<String>,
-        #[arg(long)]
-        preserve_sector_count: bool,
-        #[arg(long)]
-        generate_cue: bool,
+        /// Follows the insertion profile when not given; `=false` turns it off.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        preserve_sector_count: Option<bool>,
+        /// Follows the insertion profile when not given; `=false` turns it off.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        generate_cue: Option<bool>,
         #[arg(long)]
         expected_sectors: Option<u32>,
         #[arg(long)]

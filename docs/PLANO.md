@@ -55,7 +55,8 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 
 - Custo: `batch_run`, `vwf_shorten_overflows`, OCR Estágio 2, `tier2_aistudio` e onda `aistudio_api` recusam rodar com API paga até `gametrans estimate --approve` (MCP: `cost_estimate` com `approve=true`).
 - Custo: papéis por CLI ou locais não pedem aprovação.
-- Custo: a aprovação vale para o projeto inteiro; trocar de modelo não a desfaz.
+- Custo: a aprovação vale para os modelos pagos configurados naquele momento; modelo novo pede outra aprovação, cena nova não.
+- Texturas: `native_missing` e `warning` em `tex_export_pack` listam as que saíram sem `.tim`/`.tm2`.
 - API: limite de 600 s por chamada; até 4 tentativas em 408, 429, 5xx ou falha de conexão, respeitando `Retry-After` até 60 s.
 - API: chamada que passou do tempo não é repetida, porque pode já ter sido cobrada.
 - `batch_run`: cena que falha vai para `failed_scenes` e para o fim da fila; o lote segue.

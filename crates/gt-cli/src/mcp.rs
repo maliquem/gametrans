@@ -857,8 +857,8 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 raw: obj_map("raw_replacements"),
                 fixed_lba_files: str_vec("fixed_lba_files"),
                 raw_unchanged_files: str_vec("raw_unchanged_files"),
-                preserve_sector_count: args.get("preserve_sector_count").and_then(|v| v.as_bool()).unwrap_or(false),
-                generate_cue: args.get("generate_cue").and_then(|v| v.as_bool()).unwrap_or(false),
+                preserve_sector_count: args.get("preserve_sector_count").and_then(|v| v.as_bool()),
+                generate_cue: args.get("generate_cue").and_then(|v| v.as_bool()),
                 expected_sectors: args.get("expected_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
                 max_ecc_sectors: args.get("max_ecc_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
                 xdelta3_bin: args.get("xdelta3_bin").and_then(|v| v.as_str()).map(PathBuf::from),
@@ -952,7 +952,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_dir": {"type":"string"},
-                    "approve": {"type":"boolean", "description":"Record the user's approval to spend API credit. Only after the user said yes to the estimate."}
+                    "approve": {"type":"boolean", "description":"Record the user's approval to spend API credit with the models configured now. Only after the user said yes to the estimate."}
                 },
                 "required": ["project_dir"]
             }
