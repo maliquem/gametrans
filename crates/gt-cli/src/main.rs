@@ -2,6 +2,7 @@
 
 mod editorial_html;
 mod fmv_ops;
+mod insert_ops;
 mod mcp;
 mod ops;
 mod tex_ops;
@@ -428,6 +429,134 @@ enum Cmd {
         approve: bool,
         #[arg(long)]
         allow_unapproved: bool,
+    },
+    /// Initialize or validate `.gametrans/insertion_profile.toml` for Western-into-Eastern insertion.
+    InsertInit {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "custom")]
+        preset: String,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        series_profile: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        validate_only: bool,
+        #[arg(long)]
+        no_guide: bool,
+    },
+    /// Inspect Western-into-Eastern insertion rules, per-game quirks, and auto-detected project risks.
+    InsertRules {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        include_guide: bool,
+    },
+    /// Audit glyph coverage, suggest DTE/MTE pairs, remap spare .tbl slots, and pack bitmap font atlas.
+    InsertFontPlan {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en,pt-BR")]
+        langs: String,
+        #[arg(long)]
+        include_es_fr: bool,
+        #[arg(long, default_value_t = 32)]
+        dte_max: usize,
+        #[arg(long)]
+        generate_remap: bool,
+        #[arg(long)]
+        start_hex: Option<String>,
+        #[arg(long)]
+        end_hex: Option<String>,
+        #[arg(long)]
+        render_atlas: bool,
+        #[arg(long)]
+        font_path: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        cell_w: u32,
+        #[arg(long, default_value_t = 0)]
+        cell_h: u32,
+        #[arg(long, default_value_t = 16)]
+        cols: u32,
+        #[arg(long, default_value_t = 0)]
+        bpp: u8,
+        #[arg(long)]
+        lsb_first: bool,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Normalize, validate, wrap, encode, and round-trip verify translations into `prepared_<lang>.json`.
+    InsertPrepare {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        slot_map: Option<PathBuf>,
+        #[arg(long)]
+        translations: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        allow_draft: bool,
+        #[arg(long, default_value_t = 500)]
+        max_issues: usize,
+    },
+    /// Apply `prepared_<lang>.json` to declarative `[[targets]]` (fixed slots, pointers, length-prefixed, JSON).
+    InsertApply {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        prepared: Option<PathBuf>,
+        #[arg(long)]
+        targets: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_draft: bool,
+    },
+    /// Inspect, raw-aware rebuild, EDC/ECC verify (ISO9660 / PS1 MODE2/2352), or xdelta3-patch disc images.
+    DiscPack {
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        #[arg(long)]
+        modified: Option<PathBuf>,
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Repeatable `ISO_PATH=local_file` Form 1 (2048B) replacement.
+        #[arg(long = "form1")]
+        form1: Vec<String>,
+        /// Repeatable `ISO_PATH=local_raw_file` raw 2352B sector replacement (XA/STR/IKI).
+        #[arg(long = "raw")]
+        raw: Vec<String>,
+        #[arg(long = "fixed-lba")]
+        fixed_lba: Vec<String>,
+        #[arg(long = "raw-unchanged")]
+        raw_unchanged: Vec<String>,
+        #[arg(long)]
+        preserve_sector_count: bool,
+        #[arg(long)]
+        generate_cue: bool,
+        #[arg(long)]
+        expected_sectors: Option<u32>,
+        #[arg(long)]
+        max_ecc_sectors: Option<u32>,
+        #[arg(long)]
+        xdelta3_bin: Option<PathBuf>,
     },
 }
 
@@ -894,6 +1023,156 @@ async fn run_main() -> Result<()> {
             if approve { Some(true) } else { None },
             allow_unapproved,
         )?,
+        Cmd::InsertInit {
+            project_dir,
+            preset,
+            input,
+            series_profile,
+            overwrite,
+            validate_only,
+            no_guide,
+        } => insert_ops::op_insert_init(
+            &project_dir,
+            &preset,
+            input.as_deref(),
+            None,
+            series_profile.as_deref(),
+            overwrite,
+            validate_only,
+            !no_guide,
+        )?,
+        Cmd::InsertRules {
+            project_dir,
+            include_guide,
+        } => insert_ops::op_insert_rules(&project_dir, include_guide)?,
+        Cmd::InsertFontPlan {
+            project_dir,
+            langs,
+            include_es_fr,
+            dte_max,
+            generate_remap,
+            start_hex,
+            end_hex,
+            render_atlas,
+            font_path,
+            cell_w,
+            cell_h,
+            cols,
+            bpp,
+            lsb_first,
+            out_dir,
+        } => {
+            let parsed_langs: Vec<TargetLang> = langs
+                .split(',')
+                .filter_map(|s| TargetLang::parse(s.trim()))
+                .collect();
+            insert_ops::op_insert_font_plan(
+                &project_dir,
+                parsed_langs,
+                include_es_fr,
+                dte_max,
+                generate_remap,
+                start_hex.as_deref(),
+                end_hex.as_deref(),
+                render_atlas,
+                font_path.as_deref(),
+                cell_w,
+                cell_h,
+                cols,
+                bpp,
+                !lsb_first,
+                out_dir.as_deref(),
+            )?
+        }
+        Cmd::InsertPrepare {
+            project_dir,
+            lang,
+            profile,
+            slot_map,
+            translations,
+            out_dir,
+            allow_draft,
+            max_issues,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid lang (use en|pt-BR)"))?;
+            insert_ops::op_insert_prepare(
+                &project_dir,
+                tl,
+                profile.as_deref(),
+                slot_map.as_deref(),
+                translations.as_deref(),
+                out_dir.as_deref(),
+                allow_draft,
+                max_issues,
+            )?
+        }
+        Cmd::InsertApply {
+            project_dir,
+            lang,
+            prepared,
+            targets,
+            dry_run,
+            allow_draft,
+        } => {
+            let tl = TargetLang::parse(&lang)
+                .ok_or_else(|| anyhow!("invalid lang (use en|pt-BR)"))?;
+            insert_ops::op_insert_apply(
+                &project_dir,
+                tl,
+                prepared.as_deref(),
+                targets.as_deref(),
+                dry_run,
+                allow_draft,
+            )?
+        }
+        Cmd::DiscPack {
+            action,
+            project_dir,
+            source,
+            output,
+            reference,
+            modified,
+            patch,
+            form1,
+            raw,
+            fixed_lba,
+            raw_unchanged,
+            preserve_sector_count,
+            generate_cue,
+            expected_sectors,
+            max_ecc_sectors,
+            xdelta3_bin,
+        } => {
+            let parse_kv = |items: Vec<String>| -> Result<std::collections::BTreeMap<String, PathBuf>> {
+                let mut m = std::collections::BTreeMap::new();
+                for it in items {
+                    let (k, v) = it
+                        .split_once('=')
+                        .ok_or_else(|| anyhow!("expected ISO_PATH=LOCAL_FILE, got '{it}'"))?;
+                    m.insert(k.trim().to_string(), PathBuf::from(v.trim()));
+                }
+                Ok(m)
+            };
+            insert_ops::op_disc_pack(insert_ops::DiscPackArgs {
+                action,
+                project_dir,
+                source_image: source,
+                output_image: output,
+                reference_image: reference,
+                modified_image: modified,
+                patch_path: patch,
+                form1: parse_kv(form1)?,
+                raw: parse_kv(raw)?,
+                fixed_lba_files: fixed_lba,
+                raw_unchanged_files: raw_unchanged,
+                preserve_sector_count,
+                generate_cue,
+                expected_sectors,
+                max_ecc_sectors,
+                xdelta3_bin,
+            })?
+        }
     };
 
     println!("{}", serde_json::to_string_pretty(&out)?);

@@ -1010,3 +1010,191 @@ fn fmv_undub_pipeline_gate_and_export() {
         assert_eq!(mf2["fmvs"][1]["cues"][0]["start"], 4.0); // updated!
     }
 }
+
+#[test]
+fn western_insertion_pipeline_and_disc_pack() {
+    let tmp = tempdir().unwrap();
+    let pdir_p = tmp.path().join("proj");
+    let src_dir = tmp.path().join("scripts");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("dlg.json"),
+        serde_json::to_string_pretty(&json!({
+            "scenes": [{
+                "id": "s_intro",
+                "lines": [
+                    {"line_id": "L1", "source": "「%s、回復薬を%d個！」"},
+                    {"line_id": "L2", "source": "はい"}
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pdir = pdir_p.to_str().unwrap();
+    run_cli(&[
+        "init", "--project-dir", pdir, "--slug", "demo", "--name", "Demo",
+        "--source-lang", "ja", "--source-dir", src_dir.to_str().unwrap(),
+    ]);
+    run_cli(&["scan", "--project-dir", pdir]);
+
+    let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Submit Step 1-3 for PT-BR with accented chars & smart quotes.
+    let s1 = rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step1","payload":{"scene_id":"s_intro","source_lang":"ja","summary":"ok","tone_profile":"t","beats":[],"invariants":[],"cjk_notes":[],"model_used":"t"}}}}));
+    assert_ne!(s1["result"]["isError"], true, "{s1}");
+    let s2 = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step2","payload":{"scene_id":"s_intro","target_lang":"pt-BR","lines":{"L1":"“%s, %d poções!”","L2":"Sim"},"model_used":"t"}}}}));
+    assert_ne!(s2["result"]["isError"], true, "{s2}");
+    let s3 = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step3","payload":{"scene_id":"s_intro","target_lang":"pt-BR","approved":true,"has_real_conflict":false,"issues":[],"summary":"ok","model_used":"t"}}}}));
+    assert_ne!(s3["result"]["isError"], true, "{s3}");
+
+    // 1. insert_init with ps1_sjis_jp writes profile + guide.
+    let init = rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"insert_init","arguments":{"project_dir":pdir,"preset":"ps1_sjis_jp"}}}));
+    assert_ne!(init["result"]["isError"], true, "{init}");
+    let init_v: Value = serde_json::from_str(init["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(std::path::Path::new(init_v["profile_path"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(init_v["guide_path"].as_str().unwrap()).is_file());
+
+    // 2. insert_rules catches PT-BR in Shift-JIS, SOV->SVO multi-var, and unverified critical quirks.
+    let rules = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"insert_rules","arguments":{"project_dir":pdir,"include_guide":true}}}));
+    assert_ne!(rules["result"]["isError"], true, "{rules}");
+    let rules_v: Value = serde_json::from_str(rules["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let risk_ids: Vec<&str> = rules_v["risks"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(risk_ids.contains(&"PT_BR_DIACRITICS_ENCODING"), "{risk_ids:?}");
+    assert!(risk_ids.contains(&"SOV_SVO_MULTI_VAR"), "{risk_ids:?}");
+    assert!(risk_ids.contains(&"UNVERIFIED_CRITICAL_QUIRKS"), "{risk_ids:?}");
+    assert!(rules_v["guide_markdown"].as_str().unwrap().contains("Regras de Inserção"));
+
+    // 3. scene_context_pack exposes insertion_hints.
+    let ctx = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_context_pack","arguments":{"project_dir":pdir,"scene_id":"s_intro"}}}));
+    let ctx_v: Value = serde_json::from_str(ctx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ctx_v["insertion_hints"]["encoding"], "shift_jis");
+
+    // 4. insert_font_plan detects missing PT-BR chars and generates remap + 1bpp atlas + font_widths.json.
+    let fp = rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"insert_font_plan","arguments":{"project_dir":pdir,"target_langs":["pt-BR"],"generate_remap":true,"start_hex":"E0","end_hex":"FF","render_atlas":true,"cell_w":12,"cell_h":12,"bpp":1}}}));
+    assert_ne!(fp["result"]["isError"], true, "{fp}");
+    let fp_v: Value = serde_json::from_str(fp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(fp_v["remap_count"].as_u64().unwrap() > 10);
+    assert!(std::path::Path::new(fp_v["remap_tbl_path"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(fp_v["atlas_png_path"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(fp_v["atlas_bin_path"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(fp_v["font_widths_path"].as_str().unwrap()).is_file());
+
+    // 5. insert_prepare blocks under ps1_sjis_jp (unverified quirks + disallowed PT-BR diacritics).
+    let blk = rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"insert_prepare","arguments":{"project_dir":pdir,"target_lang":"pt-BR"}}}));
+    let blk_v: Value = serde_json::from_str(blk["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(blk_v["export_blocked"], true);
+    assert!(blk_v["counts_by_code"]["DISALLOWED_DIACRITIC"].as_u64().unwrap() >= 1);
+
+    // 6. Switch to UTF-8 profile with a pointer_table LZSS-compressed binary target & pass gate.
+    let clean_bin_raw = vec![0u8; 0x60];
+    let clean_bin_lzss = gt_tex::compress_and_verify_roundtrip("lzss", &clean_bin_raw).unwrap();
+    let in_file = pdir_p.join("clean.lzss");
+    let out_file = pdir_p.join("patched.lzss");
+    let slot_file = pdir_p.join("slots.json");
+    fs::write(&in_file, &clean_bin_lzss).unwrap();
+    fs::write(
+        &slot_file,
+        serde_json::to_string(&json!({
+            "L1": {"pointer_offset": 0},
+            "L2": {"pointer_offset": 4}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let prof_toml = format!(
+        r#"
+[game]
+slug = "demo"
+title = "Demo"
+platform = "PS2"
+target_langs = ["pt-BR"]
+[encoding]
+kind = "utf8"
+terminator_hex = "00"
+string_align = 4
+[normalization]
+fold_smart_quotes = true
+diacritics = "keep"
+[tags]
+ordered_tags = ["%s", "%d"]
+[wrap]
+mode = "preserve_manual"
+[boxes.default]
+forbid_empty = true
+[[targets]]
+id = "main_script"
+kind = "pointer_table"
+source_file = "clean.lzss"
+output_file = "patched.lzss"
+compression = "lzss"
+slot_map_path = "slots.json"
+pointer_kind = "u32_le"
+align = 4
+regions = [{{ start = 8, end = 96 }}]
+reserved_ranges = []
+"#
+    );
+    fs::write(pdir_p.join(".gametrans/insertion_profile.toml"), prof_toml).unwrap();
+
+    let ok_p = rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"insert_prepare","arguments":{"project_dir":pdir,"target_lang":"pt-BR"}}}));
+    assert_ne!(ok_p["result"]["isError"], true, "{ok_p}");
+    let ok_v: Value = serde_json::from_str(ok_p["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_v["gate_passed"], true, "{ok_v}");
+    assert_eq!(ok_v["export_blocked"], false);
+
+    // 7. insert_apply writes LZSS-compressed patched.lzss without touching clean.lzss.
+    let app = rpc(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR"}}}));
+    assert_ne!(app["result"]["isError"], true, "{app}");
+    let app_v: Value = serde_json::from_str(app["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(app_v["targets_processed"], 1);
+    assert_eq!(fs::read(&in_file).unwrap(), clean_bin_lzss);
+    let dec = gt_tex::decompress_by_name("lzss", &fs::read(&out_file).unwrap()).unwrap();
+    let p1 = u32::from_le_bytes(dec[0..4].try_into().unwrap()) as usize;
+    assert!(dec[p1..].starts_with("\"%s, %d poções!\"".as_bytes()));
+
+    // 8. disc_pack inspect + verify on a tiny valid MODE2/2352 disc via MCP.
+    let mut disc = vec![0u8; 22 * gt_tex::disc_write::SECTOR_2352];
+    for lba in 0..22u32 {
+        let s = gt_tex::disc_write::build_mode2_form1_sector(lba, [0, 0, 0x08, 0], &[]);
+        disc[lba as usize * 2352..(lba as usize + 1) * 2352].copy_from_slice(&s);
+    }
+    let mut pvd = [0u8; 2048];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[80..84].copy_from_slice(&22u32.to_le_bytes());
+    pvd[158..162].copy_from_slice(&18u32.to_le_bytes());
+    pvd[166..170].copy_from_slice(&2048u32.to_le_bytes());
+    let spvd = gt_tex::disc_write::build_mode2_form1_sector(16, [0, 0, 0x08, 0], &pvd);
+    disc[16 * 2352..17 * 2352].copy_from_slice(&spvd);
+    let disc_p = tmp.path().join("tiny.bin");
+    fs::write(&disc_p, &disc).unwrap();
+    let dv = rpc(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"disc_pack","arguments":{"action":"verify","source_image":disc_p.to_str().unwrap()}}}));
+    assert_ne!(dv["result"]["isError"], true, "{dv}");
+    let dv_v: Value = serde_json::from_str(dv["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dv_v["passed"], true, "{dv_v}");
+    assert_eq!(dv_v["sectors_checked_ecc"], 22);
+
+    // 9. tools/list reports all 44 tools.
+    let tl = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}));
+    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 44);
+
+    drop(stdin);
+    let _ = child.wait();
+}

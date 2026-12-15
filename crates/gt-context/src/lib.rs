@@ -1,4 +1,5 @@
 pub mod compiler;
+pub mod insert;
 pub mod lint;
 pub mod markdown_sync;
 pub mod scanner;
@@ -153,11 +154,9 @@ mod tests {
             font: Some(FontMetrics {
                 default_glyph_px: 8,
                 space_px: 4,
-                glyph_widths: BTreeMap::new(),
-                allowed_charset: Default::default(),
+                ..Default::default()
             }),
-            strict_slop_blocking: false,
-            max_crutch_in_window: 3,
+            ..Default::default()
         };
 
         let (report, log) = lint_scene(
@@ -243,17 +242,15 @@ mod tests {
             font: Some(FontMetrics {
                 default_glyph_px: 8,
                 space_px: 4,
-                glyph_widths: BTreeMap::new(),
-                allowed_charset: Default::default(),
+                ..Default::default()
             }),
-            strict_slop_blocking: false,
-            max_crutch_in_window: 3,
+            ..Default::default()
         };
         let (rep_font, _) = lint_scene(&scene, TargetLang::En, &tr, &knowledge, &BTreeMap::new(), &font_cfg);
         assert!(!rep_font.failing_line_ids.contains(&"P1".to_string()));
         assert!(rep_font.failing_line_ids.contains(&"P2".to_string()));
 
-        let no_font_cfg = LintConfig { font: None, strict_slop_blocking: false, max_crutch_in_window: 3 };
+        let no_font_cfg = LintConfig::default();
         let (rep_nf, _) = lint_scene(&scene, TargetLang::En, &tr, &knowledge, &BTreeMap::new(), &no_font_cfg);
         assert!(!rep_nf.failing_line_ids.contains(&"P1".to_string()));
         assert!(rep_nf.failing_line_ids.contains(&"P2".to_string()));

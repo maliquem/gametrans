@@ -656,17 +656,25 @@ fn parse_plain_txt(
     )])
 }
 
-/// Extract control codes / placeholders that MUST be preserved verbatim across translation.
-pub fn extract_tags(text: &str) -> Vec<String> {
+/// Extract byte spans `(start, end)` of control codes / placeholders in `text`.
+pub fn extract_tag_spans(text: &str) -> Vec<(usize, usize)> {
     use std::sync::OnceLock;
     static TAG_RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = TAG_RE.get_or_init(|| {
         regex::Regex::new(
-            r"(%[0-9.#\-+]*[sdifuxXo%]|\{[A-Za-z0-9_.:-]+\}|<[A-Za-z0-9_=/:-]+>|\[[A-Za-z0-9_=/:#-]+\]|\\x[0-9A-Fa-f]{2})",
+            r"(%[0-9.#\-+]*[sdifuxXo%]|\{[A-Za-z0-9_.:/-]+\}|<[A-Za-z0-9_=/:-]+>|\[[A-Za-z0-9_=/:#+-]+\]|\\x[0-9A-Fa-f]{2})",
         )
         .expect("valid tag regex")
     });
-    re.find_iter(text).map(|m| m.as_str().to_string()).collect()
+    re.find_iter(text).map(|m| (m.start(), m.end())).collect()
+}
+
+/// Extract control codes / placeholders that MUST be preserved verbatim across translation.
+pub fn extract_tags(text: &str) -> Vec<String> {
+    extract_tag_spans(text)
+        .into_iter()
+        .map(|(s, e)| text[s..e].to_string())
+        .collect()
 }
 
 /// Build a compact editorial sampling pack for franchise research & creative direction discussion.

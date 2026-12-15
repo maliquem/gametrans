@@ -1,4 +1,6 @@
 pub mod color;
+pub mod disc_write;
+pub mod font_pack;
 pub mod formats;
 pub mod manifest;
 pub mod media;
@@ -1553,5 +1555,156 @@ mod tests {
         generate_texture_conference_html("T", "t", TargetLang::En, 1, &[ap_lyt], false, &ap_html_p).unwrap();
         let ap_html = fs::read_to_string(&ap_html_p).unwrap();
         assert!(ap_html.contains("king\\'s_field.png"), "apostrophe must be JS-escaped in onclick");
+    }
+
+    #[test]
+    fn disc_write_mode2_rebuild_shifts_subdir_preserves_form2_and_checks_ecc() {
+        use disc_write::*;
+        let dir = tempdir().unwrap();
+        // Build a valid 30-sector PS1 MODE2/2352 disc:
+        // 16: PVD, 17: VDT, 18: L-path, 19: M-path, 20: root dir (A.BIN + SUB),
+        // 21: A.BIN (1 sector), 22: SUB dir (B.XA), 23: B.XA (1 Form 2 raw sector), 24..29: postgap.
+        let total = 30usize;
+        let sub_data = [0u8, 0, 0x08, 0];
+        let sub_eof = [0u8, 0, 0x89, 0];
+        let mut raw = vec![0u8; total * SECTOR_2352];
+        let put_f1 = |buf: &mut [u8], lba: u32, sub: [u8; 4], data: &[u8]| {
+            let s = build_mode2_form1_sector(lba, sub, data);
+            buf[lba as usize * SECTOR_2352..(lba as usize + 1) * SECTOR_2352].copy_from_slice(&s);
+        };
+        for lba in 0..total as u32 {
+            put_f1(&mut raw, lba, sub_data, &[]);
+        }
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[80..84].copy_from_slice(&(total as u32).to_le_bytes());
+        pvd[84..88].copy_from_slice(&(total as u32).to_be_bytes());
+        pvd[132..136].copy_from_slice(&22u32.to_le_bytes()); // path table size: 10 (root) + 12 (SUB)
+        pvd[140..144].copy_from_slice(&18u32.to_le_bytes());
+        pvd[148..152].copy_from_slice(&19u32.to_be_bytes());
+        pvd[158..162].copy_from_slice(&20u32.to_le_bytes());
+        pvd[166..170].copy_from_slice(&2048u32.to_le_bytes());
+        put_f1(&mut raw, 16, sub_data, &pvd);
+
+        let mut pt_l = [0u8; 2048];
+        pt_l[0] = 1; pt_l[2..6].copy_from_slice(&20u32.to_le_bytes()); pt_l[6..8].copy_from_slice(&1u16.to_le_bytes());
+        pt_l[10] = 3; pt_l[12..16].copy_from_slice(&22u32.to_le_bytes()); pt_l[16..18].copy_from_slice(&1u16.to_le_bytes()); pt_l[18..21].copy_from_slice(b"SUB");
+        put_f1(&mut raw, 18, sub_eof, &pt_l);
+        let mut pt_m = [0u8; 2048];
+        pt_m[0] = 1; pt_m[2..6].copy_from_slice(&20u32.to_be_bytes()); pt_m[6..8].copy_from_slice(&1u16.to_be_bytes());
+        pt_m[10] = 3; pt_m[12..16].copy_from_slice(&22u32.to_be_bytes()); pt_m[16..18].copy_from_slice(&1u16.to_be_bytes()); pt_m[18..21].copy_from_slice(b"SUB");
+        put_f1(&mut raw, 19, sub_eof, &pt_m);
+
+        let write_rec = |sec: &mut [u8], pos: usize, lba: u32, sz: u32, flags: u8, name: &[u8]| -> usize {
+            let len = 33 + name.len() + ((33 + name.len()) & 1);
+            sec[pos] = len as u8;
+            sec[pos + 2..pos + 6].copy_from_slice(&lba.to_le_bytes());
+            sec[pos + 6..pos + 10].copy_from_slice(&lba.to_be_bytes());
+            sec[pos + 10..pos + 14].copy_from_slice(&sz.to_le_bytes());
+            sec[pos + 14..pos + 18].copy_from_slice(&sz.to_be_bytes());
+            sec[pos + 25] = flags;
+            sec[pos + 32] = name.len() as u8;
+            sec[pos + 33..pos + 33 + name.len()].copy_from_slice(name);
+            pos + len
+        };
+        let mut root = [0u8; 2048];
+        let mut p = write_rec(&mut root, 0, 20, 2048, 0x02, b"\x00");
+        p = write_rec(&mut root, p, 20, 2048, 0x02, b"\x01");
+        p = write_rec(&mut root, p, 21, 100, 0x00, b"A.BIN;1");
+        let _ = write_rec(&mut root, p, 22, 2048, 0x02, b"SUB");
+        put_f1(&mut raw, 20, sub_eof, &root);
+        put_f1(&mut raw, 21, sub_eof, b"OLD");
+
+        let mut subd = [0u8; 2048];
+        let mut sp = write_rec(&mut subd, 0, 22, 2048, 0x02, b"\x00");
+        sp = write_rec(&mut subd, sp, 20, 2048, 0x02, b"\x01");
+        let _ = write_rec(&mut subd, sp, 23, 2048, 0x00, b"B.XA;1");
+        put_f1(&mut raw, 22, sub_eof, &subd);
+
+        // Form 2 XA sector at LBA 23 with valid Form 2 EDC.
+        let mut f2 = [0u8; SECTOR_2352];
+        stamp_mode2_msf(&mut f2, 23);
+        let f2_sub = [0x01, 0x02, 0x64, 0x01]; // Form 2 audio + realtime
+        f2[16..20].copy_from_slice(&f2_sub);
+        f2[20..24].copy_from_slice(&f2_sub);
+        for (i, b) in f2[24..0x92C].iter_mut().enumerate() {
+            *b = ((i * 7 + 3) & 0xFF) as u8;
+        }
+        let f2_edc = compute_edc(&f2[0x10..0x92C]);
+        f2[0x92C..0x930].copy_from_slice(&f2_edc.to_le_bytes());
+        raw[23 * SECTOR_2352..24 * SECTOR_2352].copy_from_slice(&f2);
+
+        let src_bin = dir.path().join("orig.bin");
+        let src_cue = dir.path().join("orig.cue");
+        fs::write(&src_bin, &raw).unwrap();
+        write_cue_file(&src_cue, "orig.bin", SectorGeometry::MODE2_2352).unwrap();
+
+        // Replace A.BIN with a 3000-byte file (grows 1 -> 2 sectors, shifting SUB to 23 & B.XA to 24!).
+        let big_a = dir.path().join("a_new.bin");
+        fs::write(&big_a, vec![0x5Au8; 3000]).unwrap();
+        let out_bin = dir.path().join("mod.bin");
+
+        // Refuses overwriting source.
+        assert!(rebuild_iso9660(&src_cue, &src_bin, &RebuildOptions::default()).is_err());
+
+        // Fixed LBA lock catches moving B.XA.
+        let mut locked = RebuildOptions::default();
+        locked.form1_replacements.insert("A.BIN".into(), big_a.clone());
+        locked.fixed_lba_files.push("SUB/B.XA".into());
+        assert!(rebuild_iso9660(&src_cue, &out_bin, &locked).is_err());
+
+        // Rebuild succeeds, preserves postgap (30 -> 31), generates .cue, shifts SUB & B.XA.
+        let mut opts = RebuildOptions {
+            fixed_lba_files: vec!["A.BIN".into()],
+            generate_cue: true,
+            ..Default::default()
+        };
+        opts.form1_replacements.insert("A.BIN".into(), big_a);
+        let rep = rebuild_iso9660(&src_cue, &out_bin, &opts).unwrap();
+        assert_eq!(rep.new_sectors, 31);
+        assert_eq!(rep.dirs_relocated, 1);
+        assert_eq!(rep.files_relocated, 1);
+        assert!(out_bin.with_extension("cue").is_file());
+
+        // Verify passes 100% EDC/ECC/MSF + fixed LBA A.BIN + raw B.XA bit-for-bit against orig!
+        let vrep = verify_disc(
+            &out_bin.with_extension("cue"),
+            &VerifyOptions {
+                reference_image: Some(src_cue),
+                fixed_lba_files: vec!["A.BIN".into()],
+                raw_unchanged_files: vec!["SUB/*.XA".into()],
+                expected_sectors: Some(31),
+                max_ecc_sectors: None,
+            },
+        )
+        .unwrap();
+        assert!(vrep.passed, "verify errors: {:?}", vrep.errors);
+        assert_eq!(vrep.form2_sectors, 1);
+        assert_eq!(vrep.raw_sectors_verified_unchanged, 1);
+
+        // Corrupt 1 byte in rebuilt sector 21 -> verify MUST catch it.
+        let mut bad = fs::read(&out_bin).unwrap();
+        bad[21 * SECTOR_2352 + 40] ^= 0xFF;
+        fs::write(&out_bin, &bad).unwrap();
+        let vbad = verify_disc(&out_bin, &VerifyOptions::default()).unwrap();
+        assert!(!vbad.passed);
+    }
+
+    #[test]
+    fn font_pack_measures_widths_and_packs_1bpp_4bpp() {
+        let mut img = RgbaImage::from_pixel(16, 8, Rgba([0, 0, 0, 0]));
+        // Cell 0 (0..8): 1 pixel at x=0,y=0. Cell 1 (8..16): opaque x=8..16,y=0.
+        img.put_pixel(0, 0, Rgba([255, 255, 255, 255]));
+        for x in 8..16 {
+            img.put_pixel(x, 0, Rgba([255, 255, 255, 255]));
+        }
+        let b1 = font_pack::pack_grid_tiles(&img, 2, 1, 8, 8, 1, true, 128);
+        assert_eq!(b1.len(), 16);
+        assert_eq!(b1[0], 0x80); // MSB-first
+        assert_eq!(b1[8], 0xFF);
+        let b4 = font_pack::pack_grid_tiles(&img, 2, 1, 8, 8, 4, true, 128);
+        assert_eq!(b4.len(), 64);
+        assert_eq!(b4[0], 0xF0);
     }
 }

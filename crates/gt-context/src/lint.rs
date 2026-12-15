@@ -13,9 +13,26 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct FontMetrics {
     pub default_glyph_px: u32,
     pub space_px: u32,
+    #[serde(default)]
     pub glyph_widths: BTreeMap<char, u32>,
     /// Optional explicit set of supported characters; if non-empty, unknown glyphs raise hard error.
+    #[serde(default)]
     pub allowed_charset: BTreeSet<char>,
+    /// Extra inter-glyph horizontal tracking in pixels (may be negative for tight condensed fonts).
+    #[serde(default)]
+    pub tracking_px: i32,
+    /// Optional 2-character kerning adjustments (e.g. `"AV": -1`, `"To": -1`).
+    #[serde(default)]
+    pub kerning: BTreeMap<String, i32>,
+    /// Visible width in pixels for inline icons or dynamic variables (e.g. `"<FIRE>": 12`, `"%s": 48`).
+    #[serde(default)]
+    pub tag_widths_px: BTreeMap<String, u32>,
+    /// Optional fallback pixel width for unknown printf/variable tags (`%s`, `{VAR:*}`, `<VAR*>`).
+    #[serde(default)]
+    pub default_var_px: u32,
+    /// Nominal line height in pixels (used for dynamic box-height computation).
+    #[serde(default)]
+    pub line_height_px: u32,
 }
 
 impl FontMetrics {
@@ -33,10 +50,58 @@ impl FontMetrics {
             .unwrap_or(self.default_glyph_px.max(8))
     }
 
+    pub fn tag_px(&self, tag: &str) -> u32 {
+        if let Some(&w) = self.tag_widths_px.get(tag) {
+            return w;
+        }
+        if self.default_var_px > 0 && is_variable_tag(tag) {
+            return self.default_var_px;
+        }
+        0
+    }
+
+    /// Measure real pixel width of a single line, counting inline icon/var tags, tracking, and kerning.
     pub fn measure_line_px(&self, line: &str) -> u32 {
-        // Strip control tags before measuring visible pixel width.
-        let visible = strip_tags(line);
-        visible.chars().map(|c| self.glyph_px(c)).sum()
+        let mut total: i64 = 0;
+        let mut prev_visible: Option<char> = None;
+        let mut pair = String::with_capacity(8);
+        let mut pos = 0usize;
+        let tags = crate::scanner::extract_tag_spans(line);
+        let mut ti = 0usize;
+        while pos < line.len() {
+            if ti < tags.len() && tags[ti].0 == pos {
+                let (s, e) = tags[ti];
+                ti += 1;
+                let tw = self.tag_px(&line[s..e]);
+                if tw > 0 {
+                    if prev_visible.is_some() {
+                        total += self.tracking_px as i64;
+                    }
+                    total += tw as i64;
+                    prev_visible = Some('\u{FFFC}');
+                }
+                pos = e;
+                continue;
+            }
+            let next_tag = tags.get(ti).map(|t| t.0).unwrap_or(line.len());
+            for ch in line[pos..next_tag].chars() {
+                if let Some(p) = prev_visible {
+                    total += self.tracking_px as i64;
+                    if !self.kerning.is_empty() && p != '\u{FFFC}' {
+                        pair.clear();
+                        pair.push(p);
+                        pair.push(ch);
+                        if let Some(&k) = self.kerning.get(&pair) {
+                            total += k as i64;
+                        }
+                    }
+                }
+                total += self.glyph_px(ch) as i64;
+                prev_visible = Some(ch);
+            }
+            pos = next_tag;
+        }
+        total.max(0) as u32
     }
 
     /// Word-wrap text strictly by real pixel width and report resulting wrapped lines.
@@ -45,7 +110,7 @@ impl FontMetrics {
         for paragraph in text.split('\n') {
             let mut cur = String::new();
             let mut cur_px = 0u32;
-            for word in paragraph.split_whitespace() {
+            for word in split_words_preserving_tags(paragraph) {
                 let w_px = self.measure_line_px(word);
                 let space = if cur.is_empty() { 0 } else { self.glyph_px(' ') };
                 if !cur.is_empty() && cur_px + space + w_px > max_px {
@@ -67,6 +132,43 @@ impl FontMetrics {
     }
 }
 
+pub fn is_variable_tag(tag: &str) -> bool {
+    (tag.starts_with('%') && tag != "%%")
+        || tag.starts_with("{VAR")
+        || tag.starts_with("<VAR")
+        || tag.starts_with("{PLAYER")
+        || tag.starts_with("<PLAYER")
+}
+
+/// Split a paragraph on ASCII whitespace while keeping inline tags intact.
+pub fn split_words_preserving_tags(paragraph: &str) -> Vec<&str> {
+    let spans = crate::scanner::extract_tag_spans(paragraph);
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut si = 0usize;
+    let mut i = 0usize;
+    while i < paragraph.len() {
+        while si < spans.len() && spans[si].1 <= i {
+            si += 1;
+        }
+        let in_tag = si < spans.len() && spans[si].0 <= i && i < spans[si].1;
+        let ch = paragraph[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if !in_tag && ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push(&paragraph[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+        i += clen;
+    }
+    if let Some(s) = start {
+        out.push(&paragraph[s..]);
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct LintConfig {
     pub font: Option<FontMetrics>,
@@ -74,6 +176,12 @@ pub struct LintConfig {
     pub strict_slop_blocking: bool,
     /// Maximum occurrences of the same crutch phrase allowed in the recent scene window.
     pub max_crutch_in_window: u32,
+    /// Tags excluded from source/target multiset parity (e.g. `{PAGE}`, `<LINE>` added during wrap).
+    pub ignored_tags: BTreeSet<String>,
+    /// Eastern punctuation/symbols explicitly permitted by the game's font (e.g. `「`, `・`, `▼`).
+    pub allow_eastern_chars: BTreeSet<char>,
+    /// Allow fullwidth ASCII (`U+FF01..=U+FF5E`) when the game renders Shift-JIS zenkaku Latin.
+    pub allow_fullwidth_ascii: bool,
 }
 
 impl Default for LintConfig {
@@ -82,6 +190,9 @@ impl Default for LintConfig {
             font: None,
             strict_slop_blocking: false,
             max_crutch_in_window: 3,
+            ignored_tags: BTreeSet::new(),
+            allow_eastern_chars: BTreeSet::new(),
+            allow_fullwidth_ascii: false,
         }
     }
 }
@@ -143,7 +254,15 @@ const CRUTCHES_PT: &[&str] = &[
 /// Split text on `{PAGE}` boundaries, stripping at most one adjacent separator newline
 /// (plus horizontal spaces/tabs on that separator line) without discarding intentional blank lines.
 fn split_pages(text: &str) -> Vec<&str> {
-    let raw: Vec<&str> = text.split("{PAGE}").collect();
+    split_pages_by(text, "{PAGE}")
+}
+
+/// Split text on an explicit page-break token, stripping at most one adjacent separator newline.
+pub fn split_pages_by<'a>(text: &'a str, token: &str) -> Vec<&'a str> {
+    if token.is_empty() {
+        return vec![text];
+    }
+    let raw: Vec<&str> = text.split(token).collect();
     let n = raw.len();
     raw.into_iter()
         .enumerate()
@@ -261,13 +380,17 @@ pub fn lint_scene(
             continue;
         }
 
-        // 1. Exact control tag / placeholder parity.
-        let src_tags = if line.tags.is_empty() {
+        // 1. Exact control tag / placeholder parity (excluding profile-ignored layout tags).
+        let mut src_tags = if line.tags.is_empty() {
             extract_tags(&line.source)
         } else {
             line.tags.clone()
         };
-        let dst_tags = extract_tags(target);
+        let mut dst_tags = extract_tags(target);
+        if !cfg.ignored_tags.is_empty() {
+            src_tags.retain(|t| !cfg.ignored_tags.contains(t));
+            dst_tags.retain(|t| !cfg.ignored_tags.contains(t));
+        }
         if !multiset_equal(&src_tags, &dst_tags) {
             hard_errors.push(LintIssue {
                 line_id: line.line_id.clone(),
@@ -279,8 +402,13 @@ pub fn lint_scene(
             failing_ids.insert(line.line_id.clone());
         }
 
-        // 2. Residual CJK leak check.
-        if let Some(ch) = find_cjk_char(target) {
+        // 2. Residual CJK / Eastern script leak check.
+        let eastern = if cfg.allow_eastern_chars.is_empty() && !cfg.allow_fullwidth_ascii {
+            find_cjk_char(target)
+        } else {
+            find_eastern_char(target, cfg.allow_fullwidth_ascii, &cfg.allow_eastern_chars)
+        };
+        if let Some(ch) = eastern {
             hard_errors.push(LintIssue {
                 line_id: line.line_id.clone(),
                 code: "RESIDUAL_CJK".into(),
@@ -499,7 +627,7 @@ pub fn lint_scene(
     (report, crutch_log)
 }
 
-fn strip_tags(text: &str) -> String {
+pub fn strip_tags(text: &str) -> String {
     let mut out = text.to_string();
     for tag in extract_tags(text) {
         out = out.replace(&tag, "");
@@ -523,11 +651,37 @@ fn multiset_equal(a: &[String], b: &[String]) -> bool {
 }
 
 pub fn find_cjk_char(text: &str) -> Option<char> {
+    text.chars().find(|&ch| is_cjk_core(ch))
+}
+
+fn is_cjk_core(ch: char) -> bool {
+    ('\u{3040}'..='\u{309F}').contains(&ch) // Hiragana
+        || ('\u{30A0}'..='\u{30FF}').contains(&ch) // Katakana
+        || ('\u{4E00}'..='\u{9FFF}').contains(&ch) // CJK Unified Ideographs
+        || ('\u{3400}'..='\u{4DBF}').contains(&ch) // CJK Extension A
+        || ('\u{AC00}'..='\u{D7AF}').contains(&ch) // Hangul Syllables
+        || ('\u{1100}'..='\u{11FF}').contains(&ch) // Hangul Jamo
+        || ('\u{3130}'..='\u{318F}').contains(&ch) // Hangul Compatibility Jamo
+        || ('\u{FF66}'..='\u{FF9F}').contains(&ch) // Halfwidth Katakana
+}
+
+/// Find any residual Eastern script, CJK punctuation, or unexpected fullwidth ASCII character.
+pub fn find_eastern_char(
+    text: &str,
+    allow_fullwidth_ascii: bool,
+    allowlist: &BTreeSet<char>,
+) -> Option<char> {
     text.chars().find(|&ch| {
-        ('\u{3040}'..='\u{309F}').contains(&ch) // Hiragana
-            || ('\u{30A0}'..='\u{30FF}').contains(&ch) // Katakana
-            || ('\u{4E00}'..='\u{9FFF}').contains(&ch) // CJK Unified Ideographs
-            || ('\u{3400}'..='\u{4DBF}').contains(&ch) // CJK Extension A
-            || ('\u{AC00}'..='\u{D7AF}').contains(&ch) // Hangul Syllables
+        if allowlist.contains(&ch) {
+            return false;
+        }
+        if is_cjk_core(ch)
+            || ('\u{3000}'..='\u{303F}').contains(&ch) // CJK Symbols & Punctuation
+            || ('\u{FF61}'..='\u{FF65}').contains(&ch) // Halfwidth CJK Punctuation
+            || ('\u{FFE0}'..='\u{FFE6}').contains(&ch) // Fullwidth currency/symbol variants
+        {
+            return true;
+        }
+        !allow_fullwidth_ascii && ('\u{FF01}'..='\u{FF60}').contains(&ch)
     })
 }

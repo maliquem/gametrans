@@ -39,11 +39,14 @@ pub fn load_lint_config(project_dir: &Path, strict_slop: bool) -> LintConfig {
     let parsed_font = fs::read_to_string(&font)
         .ok()
         .and_then(|s| serde_json::from_str::<FontMetrics>(&s).ok());
-    LintConfig {
+    let mut cfg = LintConfig {
         font: parsed_font,
         strict_slop_blocking: strict_slop,
         max_crutch_in_window: 3,
-    }
+        ..Default::default()
+    };
+    crate::insert_ops::apply_profile_to_lint_cfg(project_dir, &mut cfg);
+    cfg
 }
 
 pub fn op_series_init(
@@ -354,6 +357,9 @@ pub fn op_scene_context(project_dir: &Path, scene_id: &str) -> Result<Value> {
         obj.insert("category".into(), serde_json::to_value(scene.category)?);
         obj.insert("is_key_scene".into(), serde_json::Value::Bool(scene.is_key_scene));
         obj.insert("lines".into(), serde_json::to_value(&scene.lines)?);
+        if let Some(hints) = crate::insert_ops::scene_insertion_hints(project_dir, &scene) {
+            obj.insert("insertion_hints".into(), hints);
+        }
     }
     Ok(val)
 }

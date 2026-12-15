@@ -1,4 +1,4 @@
-use crate::{fmv_ops, ops, tex_ops};
+use crate::{fmv_ops, insert_ops, ops, tex_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, ColorLockMode, GlossaryEntry, GoldSample, RelationEdge,
@@ -736,6 +736,125 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .unwrap_or(false);
             fmv_ops::op_fmv_apply_edits(pdir, inline, ep, approve, allow_unapproved)
         }
+        "insert_init" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("custom");
+            let ip = args.get("input_path").and_then(|v| v.as_str()).map(Path::new);
+            let pjson = args.get("profile").filter(|v| !v.is_null()).cloned();
+            let sp = args.get("series_profile").and_then(|v| v.as_str()).map(Path::new);
+            let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+            let validate_only = args.get("validate_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let write_guide = args.get("write_guide").and_then(|v| v.as_bool()).unwrap_or(true);
+            insert_ops::op_insert_init(pdir, preset, ip, pjson, sp, overwrite, validate_only, write_guide)
+        }
+        "insert_rules" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let inc = args.get("include_guide").and_then(|v| v.as_bool()).unwrap_or(false);
+            insert_ops::op_insert_rules(pdir, inc)
+        }
+        "insert_font_plan" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let langs: Vec<TargetLang> = args
+                .get("target_langs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().and_then(TargetLang::parse)).collect())
+                .unwrap_or_default();
+            let include_es_fr = args.get("include_es_fr").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dte_max = args.get("dte_max").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+            let generate_remap = args.get("generate_remap").and_then(|v| v.as_bool()).unwrap_or(false);
+            let start_hex = args.get("start_hex").and_then(|v| v.as_str());
+            let end_hex = args.get("end_hex").and_then(|v| v.as_str());
+            let render_atlas = args.get("render_atlas").and_then(|v| v.as_bool()).unwrap_or(false);
+            let font_path = args.get("font_path").and_then(|v| v.as_str()).map(Path::new);
+            let cell_w = args.get("cell_w").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let cell_h = args.get("cell_h").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(16) as u32;
+            let bpp = args.get("bpp").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            let msb_first = args.get("msb_first").and_then(|v| v.as_bool()).unwrap_or(true);
+            let out_dir = args.get("out_dir").and_then(|v| v.as_str()).map(Path::new);
+            insert_ops::op_insert_font_plan(
+                pdir,
+                langs,
+                include_es_fr,
+                dte_max,
+                generate_remap,
+                start_hex,
+                end_hex,
+                render_atlas,
+                font_path,
+                cell_w,
+                cell_h,
+                cols,
+                bpp,
+                msb_first,
+                out_dir,
+            )
+        }
+        "insert_prepare" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang").and_then(|v| v.as_str()).unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let pp = args.get("profile_path").and_then(|v| v.as_str()).map(Path::new);
+            let sm = args.get("slot_map_path").and_then(|v| v.as_str()).map(Path::new);
+            let tp = args.get("translations_path").and_then(|v| v.as_str()).map(Path::new);
+            let out = args.get("out_dir").and_then(|v| v.as_str()).map(Path::new);
+            let draft = args.get("allow_draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_i = args.get("max_issues").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+            insert_ops::op_insert_prepare(pdir, lang, pp, sm, tp, out, draft, max_i)
+        }
+        "insert_apply" => {
+            let pdir = Path::new(req_str(&args, "project_dir")?);
+            let lang = TargetLang::parse(
+                args.get("target_lang").and_then(|v| v.as_str()).unwrap_or("en"),
+            )
+            .ok_or_else(|| anyhow!("invalid target_lang (use en|pt-BR)"))?;
+            let prep = args.get("prepared_path").and_then(|v| v.as_str()).map(Path::new);
+            let tids = args.get("target_ids").and_then(|v| v.as_str());
+            let dry = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let draft = args.get("allow_draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            insert_ops::op_insert_apply(pdir, lang, prep, tids, dry, draft)
+        }
+        "disc_pack" => {
+            let obj_map = |key: &str| -> BTreeMap<String, PathBuf> {
+                args.get(key)
+                    .and_then(|v| v.as_object())
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), PathBuf::from(s))))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let str_vec = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default()
+            };
+            let dp = insert_ops::DiscPackArgs {
+                action: req_str(&args, "action")?.to_string(),
+                project_dir: args.get("project_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                source_image: args.get("source_image").and_then(|v| v.as_str()).map(PathBuf::from),
+                output_image: args.get("output_image").and_then(|v| v.as_str()).map(PathBuf::from),
+                reference_image: args.get("reference_image").and_then(|v| v.as_str()).map(PathBuf::from),
+                modified_image: args.get("modified_image").and_then(|v| v.as_str()).map(PathBuf::from),
+                patch_path: args.get("patch_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                form1: obj_map("form1_replacements"),
+                raw: obj_map("raw_replacements"),
+                fixed_lba_files: str_vec("fixed_lba_files"),
+                raw_unchanged_files: str_vec("raw_unchanged_files"),
+                preserve_sector_count: args.get("preserve_sector_count").and_then(|v| v.as_bool()).unwrap_or(false),
+                generate_cue: args.get("generate_cue").and_then(|v| v.as_bool()).unwrap_or(false),
+                expected_sectors: args.get("expected_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
+                max_ecc_sectors: args.get("max_ecc_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
+                xdelta3_bin: args.get("xdelta3_bin").and_then(|v| v.as_str()).map(PathBuf::from),
+            };
+            tokio::task::spawn_blocking(move || insert_ops::op_disc_pack(dp))
+                .await
+                .map_err(|e| anyhow!("disc_pack task join error: {e}"))?
+        }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
     }
 }
@@ -1293,6 +1412,121 @@ fn tool_definitions() -> Value {
                     "allow_unapproved": {"type":"boolean"}
                 },
                 "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "insert_init",
+            "description": "Create or validate `.gametrans/insertion_profile.toml` capturing Western-into-Eastern insertion rules and per-game quirks (with 8 platform presets and optional series_profile inheritance). Automatically hooked into text_lint and scene_context_pack.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "preset": {"type":"string", "enum":["ps1_sjis_jp","ps1_custom_tbl","ps2_sjis_iso","ps2_utf8_iso","retro_8_16bit","handheld_nds_psp","pc_utf8","custom"]},
+                    "input_path": {"type":"string"},
+                    "profile": {"type":"object"},
+                    "series_profile": {"type":"string"},
+                    "overwrite": {"type":"boolean"},
+                    "validate_only": {"type":"boolean"},
+                    "write_guide": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "insert_rules",
+            "description": "Read-only Western-into-Eastern insertion advisor: returns profile validation, per-game quirks, auto-detected risks (PT-BR accents in Shift-JIS, tategaki vertical text, SOV->SVO multi-var order, fixed-width expansion, unverified critical quirks, unapproved FMV), and optionally the full embedded guide Markdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "include_guide": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "insert_font_plan",
+            "description": "Audit corpus glyph usage & missing chars against encoding/font, rank DTE/MTE compression candidates, optionally remap missing Western glyphs into spare .tbl slots or a hex range, and optionally render a TrueType RGBA atlas + measured tight VWF font_widths.json + raw 1/2/4/8bpp packed tiles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_langs": {"type":"array", "items":{"type":"string"}},
+                    "include_es_fr": {"type":"boolean"},
+                    "dte_max": {"type":"integer"},
+                    "generate_remap": {"type":"boolean"},
+                    "start_hex": {"type":"string"},
+                    "end_hex": {"type":"string"},
+                    "render_atlas": {"type":"boolean"},
+                    "font_path": {"type":"string"},
+                    "cell_w": {"type":"integer"},
+                    "cell_h": {"type":"integer"},
+                    "cols": {"type":"integer"},
+                    "bpp": {"type":"integer", "enum":[1,2,4,8]},
+                    "msb_first": {"type":"boolean"},
+                    "out_dir": {"type":"string"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "insert_prepare",
+            "description": "Deterministic 0-token Western-into-Eastern insertion pass: normalizes typography/width/diacritics, validates tag parity/order/pairs/anchors/eastern leaks/custom per-game regex checks, performs pixel/char/balanced/page wrapping, encodes (UTF-8/UTF-16/Shift-JIS/EUC-JP/GBK/GB18030/Big5/EUC-KR/Win-1252/ASCII/.tbl+DTE+raw escapes) with round-trip verification, enforces global gates (unreviewed scenes, critical quirks, FMV approval), and emits report_<lang>.json + gated prepared_<lang>.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "profile_path": {"type":"string"},
+                    "slot_map_path": {"type":"string"},
+                    "translations_path": {"type":"string"},
+                    "out_dir": {"type":"string"},
+                    "allow_draft": {"type":"boolean"},
+                    "max_issues": {"type":"integer"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "insert_apply",
+            "description": "Apply gated prepared_<lang>.json into declarative [[targets]] (fixed_slots, pointer_table u16/u24/u32/i32 LE/BE with shift/bias/or_mask/deduplicate/reserved_ranges/size_field, length_prefixed, or json_map) with optional zlib/lzss/rle round-trip compression, read-only source guard, dry_run, and mandatory pointer/payload read-back verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "prepared_path": {"type":"string"},
+                    "target_ids": {"type":"string"},
+                    "dry_run": {"type":"boolean"},
+                    "allow_draft": {"type":"boolean"}
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "disc_pack",
+            "description": "Streaming disc-image and patch tool: inspect (ISO9660/UDF/MODE2-2352), rebuild (raw-aware ISO9660 preserving Form 2 XA/STR/IKI bit-for-bit, shifting interleaved subdirs + L/M path tables, fixed_lba_files lock, ECMA-130 EDC/ECC/MSF regeneration, .cue output), verify (sync/MSF/EDC/ECC, fixed LBAs, raw_unchanged_files bit-for-bit with wildcard *), or xdelta (xdelta3 encode + mandatory BLAKE3 decode round-trip).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type":"string", "enum":["inspect","rebuild","verify","xdelta"]},
+                    "project_dir": {"type":"string"},
+                    "source_image": {"type":"string"},
+                    "output_image": {"type":"string"},
+                    "reference_image": {"type":"string"},
+                    "modified_image": {"type":"string"},
+                    "patch_path": {"type":"string"},
+                    "form1_replacements": {"type":"object"},
+                    "raw_replacements": {"type":"object"},
+                    "fixed_lba_files": {"type":"array", "items":{"type":"string"}},
+                    "raw_unchanged_files": {"type":"array", "items":{"type":"string"}},
+                    "preserve_sector_count": {"type":"boolean"},
+                    "generate_cue": {"type":"boolean"},
+                    "expected_sectors": {"type":"integer"},
+                    "max_ecc_sectors": {"type":"integer"},
+                    "xdelta3_bin": {"type":"string"}
+                },
+                "required": ["action"]
             }
         }
     ])

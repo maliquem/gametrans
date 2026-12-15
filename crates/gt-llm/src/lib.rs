@@ -175,11 +175,10 @@ mod tests {
             font: Some(FontMetrics {
                 default_glyph_px: 8,
                 space_px: 4,
-                glyph_widths: BTreeMap::new(),
-                allowed_charset: std::collections::BTreeSet::new(),
+                ..Default::default()
             }),
-            strict_slop_blocking: false,
             max_crutch_in_window: 5,
+            ..Default::default()
         };
 
         let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, TargetLang::En, 3)

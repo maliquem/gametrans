@@ -132,7 +132,7 @@ fn manifest_path(project_dir: &Path) -> PathBuf {
     fmv_dir(project_dir).join("manifest.json")
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

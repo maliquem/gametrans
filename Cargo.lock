@@ -652,6 +652,7 @@ name = "gt-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chrono",
  "clap",
  "gt-context",
@@ -683,6 +684,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "unicode-segmentation",
  "walkdir",
 ]

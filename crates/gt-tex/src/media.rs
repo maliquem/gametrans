@@ -306,7 +306,7 @@ impl DiscImageReader {
     }
 }
 
-fn parse_cue_sheet(cue_path: &Path) -> Result<(std::path::PathBuf, Option<SectorGeometry>)> {
+pub(crate) fn parse_cue_sheet(cue_path: &Path) -> Result<(std::path::PathBuf, Option<SectorGeometry>)> {
     let raw = fs::read_to_string(cue_path)?;
     let mut bin_name: Option<String> = None;
     let mut geom: Option<SectorGeometry> = None;
