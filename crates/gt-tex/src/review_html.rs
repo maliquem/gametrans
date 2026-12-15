@@ -144,9 +144,10 @@ pub fn generate_texture_conference_html(
             extra_figures.push_str(&format!(
                 r#"<figure>
       <figcaption><span>Mapa UV Diff (Branco=OK · Vermelho=Vazou · Ciano=Faltou)</span><a href="{du}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame" onclick="openZoom('{du}','Mapa UV Diff',false)"><img src="{du}" alt="UV Diff" loading="lazy"></div>
+      <div class="frame" onclick="openZoom('{du_js}','Mapa UV Diff',false)"><img src="{du}" alt="UV Diff" loading="lazy"></div>
     </figure>"#,
-                du = esc_attr(&diff_uri)
+                du = esc_attr(&diff_uri),
+                du_js = esc_js_attr(&diff_uri)
             ));
         }
         let prop_list = l
@@ -159,10 +160,11 @@ pub fn generate_texture_conference_html(
                 extra_figures.push_str(&format!(
                     r#"<figure>
       <figcaption><span>Variante CLUT propagada #{idx}</span><a href="{pu}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame" onclick="openZoom('{pu}','Variante CLUT #{idx}',false)"><img src="{pu}" alt="Variante CLUT #{idx}" loading="lazy"></div>
+      <div class="frame" onclick="openZoom('{pu_js}','Variante CLUT #{idx}',false)"><img src="{pu}" alt="Variante CLUT #{idx}" loading="lazy"></div>
     </figure>"#,
                     idx = p_idx + 1,
-                    pu = esc_attr(&p_uri)
+                    pu = esc_attr(&p_uri),
+                    pu_js = esc_js_attr(&p_uri)
                 ));
             }
         }
@@ -225,11 +227,11 @@ pub fn generate_texture_conference_html(
   <div class="pair">
     <figure>
       <figcaption><span>Original 1×</span><a href="{orig_uri}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame" onclick="openZoom('{orig_uri}','Original 1× — {rep_js}',true)"><img class="pixelated" src="{orig_uri}" alt="Original {rep}" loading="lazy"></div>
+      <div class="frame" onclick="openZoom('{orig_js}','Original 1× — {rep_js}',true)"><img class="pixelated" src="{orig_uri}" alt="Original {rep}" loading="lazy"></div>
     </figure>
     <figure>
       <figcaption><span class="hd-cap" data-base="Melhorada / Traduzida ({lang})">Melhorada / Traduzida ({lang})</span><a href="{trans_uri}" target="_blank">abrir 1:1</a></figcaption>
-      <div class="frame" onclick="openZoom('{trans_uri}','Melhorada ({lang}) — {rep_js}',false)"><img class="hd-img" data-orig="{orig_uri}" data-trans="{trans_uri}" src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
+      <div class="frame" onclick="openZoom('{trans_js}','Melhorada ({lang}) — {rep_js}',false)"><img class="hd-img" data-orig="{orig_uri}" data-trans="{trans_uri}" src="{trans_uri}" alt="Traduzida {rep}" loading="lazy"></div>
     </figure>
   </div>
 {extra_details}
@@ -242,7 +244,9 @@ pub fn generate_texture_conference_html(
             id = l.id,
             key = esc_attr(&l.key),
             rep = esc_html(&rep_name),
-            rep_js = esc_attr(&rep_name).replace('\\', "\\\\"),
+            rep_js = esc_js_attr(&rep_name),
+            orig_js = esc_js_attr(&orig_uri),
+            trans_js = esc_js_attr(&trans_uri),
             cnt = var_count,
             type_badge = type_badge,
             series_badge = series_badge,
@@ -400,4 +404,14 @@ fn esc_html(s: &str) -> String {
 
 fn esc_attr(s: &str) -> String {
     esc_html(s).replace('\'', "&#39;")
+}
+
+/// Escape a string placed inside a single-quoted JS literal within a double-quoted HTML attribute.
+fn esc_js_attr(s: &str) -> String {
+    let js = s
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\r', "")
+        .replace('\n', "\\n");
+    esc_html(&js)
 }

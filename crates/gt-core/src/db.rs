@@ -1561,19 +1561,6 @@ impl ProjectDb {
         Ok(())
     }
 
-    pub fn upsert_atlas_jobs(&self, jobs: &[AtlasJob]) -> CoreResult<usize> {
-        let wtx = self.db.begin_write()?;
-        {
-            let mut t = wtx.open_table(T_ATLAS_JOBS)?;
-            for job in jobs {
-                let bytes = enc(job)?;
-                t.insert(job.atlas_id.as_str(), bytes.as_slice())?;
-            }
-        }
-        wtx.commit()?;
-        Ok(jobs.len())
-    }
-
     pub fn replace_atlas_jobs_for_lang(
         &self,
         lang: TargetLang,

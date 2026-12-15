@@ -126,31 +126,6 @@ pub struct RecreateExtraOpts<'a> {
 /// - `sdf_font`: crisp Euclidean SDF 2x..8x bitmap-font upscaler (`T8`, 0 NB3 calls)
 /// - `font_grid`: uniform pixel-aligned TrueType `T8` atlas generator (EN + PT-BR accents)
 /// - `tier2_aistudio` / `tier3_next_job` / `tier3_submit`
-#[allow(clippy::too_many_arguments)]
-pub async fn op_tex_recreate(
-    project_dir: &Path,
-    mode: &str,
-    layout_key: Option<&str>,
-    target_lang: TargetLang,
-    text_override: Option<&str>,
-    typography: Option<TypographySpec>,
-    style_hint: Option<&str>,
-    submitted_png_path: Option<&Path>,
-) -> Result<Value> {
-    op_tex_recreate_ext(
-        project_dir,
-        mode,
-        layout_key,
-        target_lang,
-        text_override,
-        typography,
-        style_hint,
-        submitted_png_path,
-        RecreateExtraOpts::default(),
-    )
-    .await
-}
-
 fn resolve_typography_spec(
     project_dir: &Path,
     typography: Option<TypographySpec>,
@@ -162,7 +137,7 @@ fn resolve_typography_spec(
                 .font_presets_path
                 .map(PathBuf::from)
                 .unwrap_or_else(|| project_dir.join("font_presets.toml"));
-            if p.exists() {
+            if extra.preset.is_some() || extra.font_presets_path.is_some() || p.exists() {
                 let mut base = load_font_preset(&p, pname)?;
                 if !spec.text.is_empty() {
                     base.text = spec.text;

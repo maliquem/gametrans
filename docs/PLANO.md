@@ -27,7 +27,7 @@ Próximo passo: copiar/reinstalar `gametrans.exe` release em `~/.cargo/bin/gamet
 | `crates/gt-prisma` | Zip determinístico + BLAKE3 dedup, cliente Named Pipe `prisma-link-{SID}` (`cap::BACKUP_PACK` + `cap::SAVES` live Drive upload) e fallback atômico na pasta monitorada do Prisma. |
 | `crates/gt-tex` | Decodificadores/codificadores `TIM`/`TM2`/`DDS`/PC, ISO9660/UDF + BIN+CUE Mode 2, `LZSS`/`RLE`/`Zlib`, carver, dedup CLUT (maior contraste), tiles, `cosmic-text`+`tiny-skia`, módulo `/upscale-nanobanana` (`T1..T8`, chroma zero-conflito, atlas `1024×1024`, ondas `run_workflow`, despill/ATST `<20`, `UV IoU`+`uv_diff.png`, propagação CLUT YCbCr/afim), conferência HTML/TSV, auditoria Colab HD e exportação Dual-Track 1×(4:3)/4×(16:9). |
 | `crates/gt-ocr` | Pré-filtro 0-token (bordas/componentes), runtime dinâmico `onnxruntime.dll` (`libloading`) + CTC/rotação vertical CJK, escalonamento cirúrgico Estágio 2 (Qwen VL / Gemini Vision) e ingestão em `project.redb`. |
-| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (32 ferramentas) + `templates/revisao_editorial.html` + `templates/conferencia.html`. |
+| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (34 ferramentas) + `templates/revisao_editorial.html` + `templates/conferencia.html`. |
 
 ## 3. Fases e Estado
 

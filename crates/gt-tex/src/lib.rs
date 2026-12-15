@@ -1455,5 +1455,103 @@ mod tests {
         let pext = extract_textures(&psrc, &dir.path().join("pwork"), &ExtractOptions::default()).unwrap();
         let probed = probe_uniform_grid(&pext.textures, None, "grad_scene").unwrap();
         assert_eq!((probed.cols, probed.rows, probed.column_major), (3, 2, false));
+
+        // 9. Regression (analise #1, #3): T1-Wide with bottom transparent strip + asymmetric side alpha
+        //    must keep chroma_mode=Opaque, trim vertically only, detect mask residue, keep green art opaque,
+        //    and restore bottom alpha=0 padding!
+        let wsrc = dir.path().join("ps2_wide");
+        fs::create_dir_all(&wsrc).unwrap();
+        let mut ps2_bg = RgbaImage::from_pixel(256, 192, Rgba([20, 210, 20, 255]));
+        for y in 176..192 {
+            for x in 0..256 {
+                ps2_bg.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        for y in 0..176 {
+            for x in 0..8 {
+                ps2_bg.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        ps2_bg.save(wsrc.join("ps2_scene.png")).unwrap();
+        let wext = extract_textures(&wsrc, &dir.path().join("wwork"), &ExtractOptions::default()).unwrap();
+        let mut wlyts = wext.layouts.clone();
+        let mut tov = BTreeMap::new();
+        tov.insert(wlyts[0].key.clone(), TextureTypeId::T1Wide169);
+        let wplan = build_upscale_plan(
+            "Test",
+            "t",
+            &[],
+            &wext.textures,
+            &mut wlyts,
+            &BTreeMap::new(),
+            &dir.path().join("wup"),
+            &UpscalePlanOptions {
+                scale: 2,
+                target_runtime: TargetRuntime::Recomp,
+                type_overrides: tov,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wj = &wplan.atlas_jobs[0];
+        assert_eq!(wj.chroma_mode, ChromaMode::Opaque);
+        assert_eq!(wj.cells[0].active_trim, Some([0, 0, 256, 176]));
+        let wraw = unpack_and_qa_atlas(
+            wj,
+            std::path::Path::new(&wj.input_png),
+            &mut wlyts.clone(),
+            &dir.path().join("wt_raw"),
+            &dir.path().join("wp_raw"),
+            &dir.path().join("wu_raw"),
+        )
+        .unwrap();
+        assert!(wraw[0].qa.mask_residue_px > 0, "mask residue must not be erased by chroma-key");
+        let wfill_p = dir.path().join("ps2_wide_ok.png");
+        RgbaImage::from_pixel(wj.canvas_w, wj.canvas_h, Rgba([20, 210, 20, 255]))
+            .save(&wfill_p)
+            .unwrap();
+        let wok = unpack_and_qa_atlas(
+            wj,
+            &wfill_p,
+            &mut wlyts,
+            &dir.path().join("wt_ok"),
+            &dir.path().join("wp_ok"),
+            &dir.path().join("wu_ok"),
+        )
+        .unwrap();
+        let wok_im = image::open(&wok[0].output_png).unwrap().to_rgba8();
+        assert_eq!(wok_im.get_pixel(wok_im.width() / 2, 100)[3], 255, "green interior must stay opaque");
+        assert_eq!(wok_im.get_pixel(wok_im.width() / 2, 184 * 2)[3], 0, "bottom trim padding must be restored");
+
+        // 10. Regression (analise #2): stale macro part with different total must NOT trigger premature stitch.
+        let stale_dir = dir.path().join("stale_macro");
+        fs::create_dir_all(&stale_dir).unwrap();
+        let safe_mk = mlayouts[0].key.clone();
+        fs::write(stale_dir.join(format!("{safe_mk}_s2_t4_mt001.json")), "{}").unwrap();
+        RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 255]))
+            .save(stale_dir.join(format!("{safe_mk}_s2_t4_mt001.png")))
+            .unwrap();
+        let r_stale = unpack_and_qa_atlas_with_opts(
+            &mplan.atlas_jobs[0],
+            std::path::Path::new(&mplan.atlas_jobs[0].input_png),
+            &mut mlayouts.clone(),
+            &dir.path().join("mtrans2"),
+            &dir.path().join("mprop2"),
+            &dir.path().join("muv2"),
+            &stale_dir,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r_stale[0].qa.status, "pending_macro_1/2");
+
+        // 11. Regression (analise #4): apostrophe in filename must be JS-escaped inside openZoom onclick.
+        let mut ap_lyt = wlyts[0].clone();
+        ap_lyt.arquivo_rep = "king's_field.png".into();
+        ap_lyt.translated_paths.clear();
+        ap_lyt.translated_path = None;
+        let ap_html_p = dir.path().join("ap.html");
+        generate_texture_conference_html("T", "t", TargetLang::En, 1, &[ap_lyt], false, &ap_html_p).unwrap();
+        let ap_html = fs::read_to_string(&ap_html_p).unwrap();
+        assert!(ap_html.contains("king\\'s_field.png"), "apostrophe must be JS-escaped in onclick");
     }
 }

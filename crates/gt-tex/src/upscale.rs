@@ -1046,7 +1046,13 @@ pub fn build_upscale_plan(
 
         for chunk in indices.chunks(step_cap) {
             let chunk_imgs: Vec<&RgbaImage> = chunk.iter().map(|i| &loaded_imgs[i]).collect();
-            let chroma = choose_chroma_mode(&chunk_imgs);
+            let chroma = if tier == PackTier::Wide169 {
+                // 16:9 outpaints are composited onto a solid mask in `pack_widescreen_169` and have
+                // vertical `active_trim` padding restored on ingest; never chroma-key the generated art!
+                ChromaMode::Opaque
+            } else {
+                choose_chroma_mode(&chunk_imgs)
+            };
             let chroma_rgb = chroma.rgb();
             let first_lyt = &layouts[chunk[0]];
 
@@ -1158,7 +1164,12 @@ pub fn build_upscale_plan(
                 if tier == PackTier::Wide169 {
                     let (cv, cw, ch, mm, cell) =
                         pack_widescreen_169(first_lyt, chunk_imgs[0], scale);
-                    (cv, cw, ch, 0, Some(mm), "16:9".to_string(), vec![cell])
+                    let ar = if first_lyt.display_aspect.as_deref() == Some("4:3") {
+                        "16:9".to_string()
+                    } else {
+                        closest_supported_aspect(cw, ch).0.to_string()
+                    };
+                    (cv, cw, ch, 0, Some(mm), ar, vec![cell])
                 } else if tier == PackTier::Single1x1 {
                     let (cv, cw, ch, mm, ar, cell) =
                         pack_single_native(first_lyt, chunk_imgs[0], chroma, scale, None);
@@ -1714,7 +1725,15 @@ fn pack_widescreen_169(
     src: &RgbaImage,
     scale: u32,
 ) -> (RgbaImage, u32, u32, ChromaMode, AtlasCell) {
-    let active_trim = detect_active_trim(src, DEFAULT_ATST_CUTOFF);
+    // Restrict 16:9 trim to vertical-only bands (`x=0, w=src.width()`) so horizontal `anchor_x`
+    // stays 100% aligned with `lyt.anchor_x` even if a texture has asymmetric side transparency.
+    let active_trim = detect_active_trim(src, DEFAULT_ATST_CUTOFF).and_then(|[_, ty, _, th]| {
+        if ty == 0 && th == src.height() {
+            None
+        } else {
+            Some([0, ty, src.width(), th])
+        }
+    });
     let owned_active;
     let active = if let Some([tx, ty, tw, th]) = active_trim {
         owned_active = imageops::crop_imm(src, tx, ty, tw, th).to_image();
@@ -2434,7 +2453,12 @@ pub fn unpack_and_qa_atlas_with_opts(
         .with_context(|| format!("opening raw NB3 output {}", raw_output_path.display()))?
         .to_rgba8();
 
-    let clean_canvas = extract_rgba_clean(&raw_img, job.chroma_mode, DEFAULT_ATST_CUTOFF);
+    let is_widescreen_job = job.cells.iter().any(|c| c.is_widescreen);
+    let clean_canvas = if is_widescreen_job {
+        raw_img
+    } else {
+        extract_rgba_clean(&raw_img, job.chroma_mode, DEFAULT_ATST_CUTOFF)
+    };
     let scale_x = clean_canvas.width() as f32 / job.canvas_w.max(1) as f32;
     let scale_y = clean_canvas.height() as f32 / job.canvas_h.max(1) as f32;
     let lock_mode = color_lock_override.unwrap_or(job.color_lock);
@@ -2475,12 +2499,8 @@ pub fn unpack_and_qa_atlas_with_opts(
                 (active_h * job.scale).max(1),
                 imageops::FilterType::Lanczos3,
             );
-            let cw_px = orig_active.width() * job.scale;
-            let ax = if cell.active_trim.is_some() {
-                resized_active.width().saturating_sub(cw_px) / 2
-            } else {
-                (cell.anchor_x * job.scale).min(resized_active.width().saturating_sub(cw_px))
-            };
+            let cw_px = cell.orig_w * job.scale;
+            let ax = (cell.anchor_x * job.scale).min(resized_active.width().saturating_sub(cw_px));
             let mask_residue_px = job
                 .mask_mode
                 .map(|m| count_mask_residue_wings(&resized_active, m, ax, cw_px))
@@ -2594,19 +2614,25 @@ pub fn unpack_and_qa_atlas_with_opts(
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                     .collect();
-                let part_png = macro_dir.join(format!("{safe_k}_mt{:03}.png", mr.index));
-                let part_json = macro_dir.join(format!("{safe_k}_mt{:03}.json", mr.index));
+                let tag = format!("{safe_k}_s{}_t{}", job.scale, mr.total);
+                let part_png = macro_dir.join(format!("{tag}_mt{:03}.png", mr.index));
+                let part_json = macro_dir.join(format!("{tag}_mt{:03}.json", mr.index));
                 resized.save(&part_png)?;
                 fs::write(&part_json, serde_json::to_string(mr)?)?;
 
                 let mut parts = Vec::new();
                 for i in 0..mr.total {
-                    let pp = macro_dir.join(format!("{safe_k}_mt{i:03}.png"));
-                    let pj = macro_dir.join(format!("{safe_k}_mt{i:03}.json"));
+                    let pp = macro_dir.join(format!("{tag}_mt{i:03}.png"));
+                    let pj = macro_dir.join(format!("{tag}_mt{i:03}.json"));
                     if pp.exists()
                         && pj.exists()
                         && let (Ok(im), Ok(raw_j)) = (image::open(&pp), fs::read_to_string(&pj))
                         && let Ok(r) = serde_json::from_str::<MacroRegion>(&raw_j)
+                        && r.total == mr.total
+                        && r.w == mr.w
+                        && r.h == mr.h
+                        && im.width() == r.w * job.scale
+                        && im.height() == r.h * job.scale
                     {
                         parts.push((r, im.to_rgba8()));
                     }

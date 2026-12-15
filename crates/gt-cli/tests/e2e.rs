@@ -785,6 +785,24 @@ fn end_to_end_nanobanana_upscale_plan_wave_cache_ingest_and_html() {
     assert!(html_src.contains("toggleBlink"));
     assert!(html_src.contains("Modo: 1 por vez"));
 
+    // 7. Regression (analise #5): explicit missing font preset alongside typography must fail loudly!
+    let bad_preset = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {
+            "name": "tex_recreate",
+            "arguments": {
+                "project_dir": pdir,
+                "mode": "font_grid",
+                "preset": "missing_preset",
+                "font_presets_path": tmp.path().join("does_not_exist.toml").to_string_lossy(),
+                "typography": { "text": "A" }
+            }
+        }
+    }));
+    assert_eq!(bad_preset["result"]["isError"], true);
+
     drop(stdin);
     let _ = child.wait();
 }

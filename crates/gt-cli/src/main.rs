@@ -194,6 +194,26 @@ enum Cmd {
         style_hint: Option<String>,
         #[arg(long)]
         submitted_png: Option<PathBuf>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        font_presets_path: Option<PathBuf>,
+        #[arg(long)]
+        series_id: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        scale: u32,
+        #[arg(long)]
+        charset: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        grid_cols: u32,
+        #[arg(long, default_value_t = 0)]
+        grid_rows: u32,
+        #[arg(long, default_value_t = 0)]
+        cell_w: u32,
+        #[arg(long, default_value_t = 0)]
+        cell_h: u32,
+        #[arg(long)]
+        out_png: Option<PathBuf>,
     },
     /// Generate standalone dark-theme texture conference HTML (/ocr checkerboard, assembled tiles, TSV export).
     TexReviewHtml {
@@ -528,10 +548,20 @@ async fn run_main() -> Result<()> {
             text,
             style_hint,
             submitted_png,
+            preset,
+            font_presets_path,
+            series_id,
+            scale,
+            charset,
+            grid_cols,
+            grid_rows,
+            cell_w,
+            cell_h,
+            out_png,
         } => {
             let tl = TargetLang::parse(&lang)
                 .ok_or_else(|| anyhow!("invalid target lang (use en|pt-BR)"))?;
-            tex_ops::op_tex_recreate(
+            Box::pin(tex_ops::op_tex_recreate_ext(
                 &project_dir,
                 &mode,
                 layout_key.as_deref(),
@@ -540,7 +570,19 @@ async fn run_main() -> Result<()> {
                 None,
                 style_hint.as_deref(),
                 submitted_png.as_deref(),
-            )
+                tex_ops::RecreateExtraOpts {
+                    preset: preset.as_deref(),
+                    font_presets_path: font_presets_path.as_deref(),
+                    series_id: series_id.as_deref(),
+                    scale,
+                    charset: charset.as_deref(),
+                    grid_cols,
+                    grid_rows,
+                    cell_w,
+                    cell_h,
+                    out_png: out_png.as_deref(),
+                },
+            ))
             .await?
         }
         Cmd::TexReviewHtml {
