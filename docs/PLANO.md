@@ -1,8 +1,9 @@
 # Plano — gametrans (c:\src\GameTranslation)
 
-Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (45 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
+Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (46 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
 Estado: Fases 0–5 concluídas (incluindo Undub/FMV e inserção ocidental com perfis por jogo, `.tbl`/DTE/MTE, empacotamento de fontes e `disc_pack`).
-Próximo passo: com OK da usuária, compilar/atualizar `gametrans.exe` release em `~/.cargo/bin/gametrans.exe` e subir para `origin/main`.
+Próximo passo: ela testa uma cópia do branch `correcoes-revisao`; com o OK dela, juntar ao `main` e atualizar `~/.cargo/bin/gametrans.exe`.
+Decisão dela pendente: `export_translation_pack` inclui rascunhos e cenas recusadas; recomendado exportar só as revisadas, com opção para rascunhos.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
 
@@ -29,7 +30,7 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 | `crates/gt-prisma` | Zip determinístico + BLAKE3 dedup, cliente Named Pipe `prisma-link-{SID}` (`cap::BACKUP_PACK` + `cap::SAVES` live Drive upload) e fallback atômico na pasta monitorada do Prisma. |
 | `crates/gt-tex` | Decodificadores/codificadores `TIM`/`TM2`/`DDS`/PC, ISO9660/UDF + BIN+CUE Mode 2, `disc_write` (rebuilder streaming ISO9660/Mode 2/2352 preservando Form 2 bruto, ECMA-130 EDC/ECC P-Q, MSF BCD, Path Tables L/M, trava `fixed_lba_files`), `font_pack` (atlas TrueType + larguras VWF tight + tiles `1/2/4/8bpp`), `LZSS`/`RLE`/`Zlib`, carver, dedup CLUT, tiles, `cosmic-text`+`tiny-skia`, módulo `/upscale-nanobanana`, conferência HTML/TSV, auditoria Colab HD e exportação Dual-Track. |
 | `crates/gt-ocr` | Pré-filtro 0-token (bordas/componentes), runtime dinâmico `onnxruntime.dll` (`libloading`) + CTC/rotação vertical CJK, escalonamento cirúrgico Estágio 2 (Qwen VL / Gemini Vision) e ingestão em `project.redb`. |
-| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (45 ferramentas) + `templates/{revisao_editorial.html,conferencia.html,fmv_review.html,fmv_align_worker.py}` + `docs/REGRAS_INSERCAO_OCIDENTAL.md` embutido. |
+| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (46 ferramentas) + `templates/{revisao_editorial.html,conferencia.html,fmv_review.html,fmv_align_worker.py}` + `docs/REGRAS_INSERCAO_OCIDENTAL.md` embutido. |
 
 ## 3. Fases e Estado
 
@@ -40,7 +41,7 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 - **Fase 4 — Prisma `prisma-link` Live + `/inserir-iso` Dual-Track & VWF [pronta]:** `gt-prisma` conectado ao pipe exato `\\.\pipe\prisma-link-{SID}` (usando `cap::SAVES` ao vivo hoje + `cap::BACKUP_PACK` futuro), `tex_export_pack` (Trilha A 1× fatiada/`TIM`/`TM2` + Trilha B 4× HD + backup automático Prisma), `vwf_shorten_overflows` e skill `/inserir-iso` integrada.
 - **Fase 5 — Inserção Ocidental em Jogos Orientais + `disc_pack` [pronta]:** `gt-context/src/insert/*`, `gt-tex/src/{font_pack,disc_write}.rs`, `gt-cli/src/insert_ops.rs`, `docs/REGRAS_INSERCAO_OCIDENTAL.md` (decisão dela, 2026-12-15); 6 novas ferramentas MCP/CLI + integração em `text_lint` e `scene_context_pack`. UDF puro sem PVD no setor 16 fica como limite explícito (`shortcut:` em `disc_write.rs`).
 
-## 4. Contrato MCP (45 ferramentas)
+## 4. Contrato MCP (46 ferramentas)
 
 - Projeto/Config (7): `series_init`, `project_init`, `project_scan`, `project_sample`, `project_status`, `cost_estimate`, `providers_config`.
 - Conhecimento/Contexto (5): `bible_sync`, `glossary_upsert`, `glossary_promote_to_series`, `gold_samples_manage`, `scene_context_pack`.
@@ -48,4 +49,25 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 - Texturas/OCR/Upscale NB3/Cenários/Colab (12): `tex_extract`, `tex_assemble`, `tex_disassemble`, `tex_classify`, `tex_ocr_run`, `tex_recreate` (`tier1_rust`/`tier1_batch`/`sdf_font`/`font_grid`/`tier2_aistudio`/`tier3_*`), `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
 - Undub/FMV (4): `fmv_init`, `fmv_align` (Demucs `htdemucs` + Whisper `large-v3` fp16/`LayerNorm` fp32 + Silero VAD por blocos com fallback em áudio cru e recorte de suspeitas), `fmv_review_html` (preview WAV com `±0,1 s`, loop e `Omitir`), `fmv_apply_edits` (trava anti-sobreposição por frame + gate `approve=true` para exportar `fmv_index.json` e `.srt`).
 - Inserção Ocidental & Disco (6): `insert_init` (cria/valida `.gametrans/insertion_profile.toml` com 8 presets + `series_profile` + `regras_insercao.md`), `insert_rules` (regras, quirks e detector de riscos: PT-BR em Shift-JIS, tategaki, SOV->SVO, fonte fixa, FMV pendente), `insert_font_plan` (auditoria de glifos, sugestões DTE/MTE, remap `.tbl`, atlas PNG + `font_widths.json` + tiles `1/2/4/8bpp`), `insert_prepare` (normalização, validação completa, wrap/paginação, encode + round-trip, gates e `prepared_<lang>.json`), `insert_apply` (aplica `fixed_slots`/`pointer_table`/`length_prefixed`/`json_map` com compressão `zlib`/`lzss`/`rle`, proteção de fonte limpa e releitura), `disc_pack` (`inspect`/`rebuild`/`verify`/`xdelta` para ISO9660 e PS1 `MODE2/2352`).
-- Revisão/Export/Inserir-ISO/Backup (5): `review_editorial_html`, `export_translation_pack`, `tex_export_pack`, `vwf_shorten_overflows`, `backup_sync`.
+- Revisão/Export/Inserir-ISO/Backup (6): `review_editorial_html`, `export_translation_pack`, `tex_export_pack`, `vwf_shorten_overflows`, `backup_sync`, `backup_restore`.
+
+## 5. Garantias (revisão de 2026-12-15)
+
+- Custo: `batch_run`, `vwf_shorten_overflows`, OCR Estágio 2, `tier2_aistudio` e onda `aistudio_api` recusam rodar com API paga até `gametrans estimate --approve` (MCP: `cost_estimate` com `approve=true`).
+- Custo: papéis por CLI ou locais não pedem aprovação.
+- Custo: a aprovação vale para o projeto inteiro; trocar de modelo não a desfaz.
+- API: limite de 600 s por chamada; até 4 tentativas em 408, 429, 5xx ou falha de conexão, respeitando `Retry-After` até 60 s.
+- API: chamada que passou do tempo não é repetida, porque pode já ter sido cobrada.
+- `batch_run`: cena que falha vai para `failed_scenes` e para o fim da fila; o lote segue.
+- `batch_run`: para cedo (`stopped_early`) só quando o provedor está indisponível (sem chave, sem rede, cota, recusa).
+- `batch_run`: cena à espera de voto dela aparece em `awaiting_user_decision` e não ocupa o limite.
+- Texto auditado que muda: rascunho, lint e auditoria vão para o histórico; `editorial` com `action=previous` devolve o rascunho anterior.
+- `vwf_shorten_overflows`: `review_again` lista as cenas aprovadas que mudaram.
+- OCR: layouts já lidos são pulados, mesmo depois de extrair de novo; `force=true` relê e paga de novo.
+- OCR: cada leitura paga é salva na hora.
+- Conferência de texturas: o TSV tem a coluna `imagem`; linha sem ela, de imagem que mudou ou de outro idioma vai para `ignored_rows`.
+- Backup `full`: pasta `.gametrans` inteira, documentos, `dist` e série.
+- Backup `textures`: banco e tudo o que foi pago ou traduzido em `.gametrans/textures`; fica fora só o que `tex_extract` recria.
+- Backup: o zip é relido e comparado por BLAKE3 antes de valer.
+- `backup_restore`: confere o pacote e desempacota só em pasta nova ou vazia; o banco guarda caminhos absolutos, então o projeto precisa voltar à pasta de origem.
+- Opções ligadas por padrão na CLI aceitam `=false` (ex.: `--auto-backup=false`).

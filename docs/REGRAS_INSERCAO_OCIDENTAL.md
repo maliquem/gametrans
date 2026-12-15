@@ -72,6 +72,10 @@ Próximo passo: rodar `insert_init --preset <plataforma>` antes da tradução, p
 
 - **Declarativo (`insert_apply`):** suporta `fixed_slots`, `pointer_table` (`u16/u24/u32/i32` LE/BE, `file_start`/`table_start`/`pointer_self`/`table_end`, `shift`, `bias`, `or_mask`, `stride`, `size_field`), `length_prefixed` (`u8/u16/u32`) e `json_map` (`flat`/`nested`).
 - **Compressão:** `none`, `zlib`, `lzss`, `rle` (PackBits) com round-trip obrigatório e trava `max_compressed_size`.
+- **Fala sem tradução:** o texto original dela fica no lugar e o espaço não é reaproveitado.
+- **Vários `[[targets]]` com a mesma saída:** são aplicados em sequência sobre o mesmo arquivo; precisam ter a mesma origem, compressão e tipo, e um filtro não pode deixar um deles de fora.
+- **Ordem dos slots:** segue a ordem do arquivo de slots, não a alfabética.
+- **Texturas `TIM`/`TM2`:** a exportação troca só os pixels no arquivo original, mantendo posição na VRAM, paletas, registros e tamanho. Projeto extraído antes de 2026-12-15 precisa rodar `tex_extract` de novo.
 - **Segurança:** `reserved_ranges` bloqueia sobreposição com código/dados; `allow_append` respeita `max_file_size`; todo ponteiro/slot gravado passa por releitura obrigatória (`verified_readback`).
 - **Engines proprietárias (ex.: BPE/MRG do LoD, SLZ/bytecode do VP):** registrar comando/notas em `[hook]` (apenas metadado; não executado automaticamente) e fazer o script fino do jogo ler `prepared_<lang>.json` + `report.json` (`gate_passed == true`).
 
@@ -79,6 +83,8 @@ Próximo passo: rodar `insert_init --preset <plataforma>` antes da tradução, p
 
 - `disc_pack inspect`: lista geometria (`ISO_2048` / `MODE2/2352`), arquivos, LBA, tamanho, setores e flag Form 2.
 - `disc_pack rebuild`: preserva setores Form 2 (XA/STR/IKI) bit-a-bit, desloca subdiretórios intercalados atualizando `.`/`..` e Path Tables L/M, trava `fixed_lba_files`, respeita `preserve_sector_count`, regenera MSF BCD + EDC + ECC P/Q em Mode 2/2352 e gera `.cue`.
+- `disc_pack rebuild`: arquivos que dividem setores continuam dividindo; trocar só um deles é recusado. Arquivo vazio não ocupa setor.
+- `disc_pack rebuild`: com faixa de áudio na imagem, recusa deslocar setores ou gerar `.cue`.
 - `disc_pack verify`: confere 100% dos setores Mode 2 (sync, MSF, modo, subheader duplicado, EDC, ECC P/Q), limites ISO9660, `fixed_lba_files` e paridade bit-a-bit de `raw_unchanged_files` (suporta `*`, ex.: `XA/*`, ignorando apenas o cabeçalho MSF quando realocado).
 - **FMV / Undub:** se existir `.gametrans/fmv/manifest.json`, `insert_prepare` exige `approved = true` (`fmv_apply_edits --approve`). Nunca pular `line_id` renumerando; pular entradas `skip: true`.
 - `disc_pack xdelta`: gera `.xdelta` via `xdelta3` e executa decodificação obrigatória validando igualdade BLAKE3 exata com o arquivo modificado.
