@@ -561,12 +561,36 @@ struct PlannedFile<'a> {
 
 /// Rebuild an ISO9660 (`ISO_2048`) or PS1 `MODE2/2352` image preserving raw Form 2 sectors
 /// bit-for-bit, shifting interleaved files/subdirectories cleanly, and updating EDC/ECC/MSF.
+/// Music in separate files is only visible in the CUE sheet that comes with the data track.
+fn has_multi_track_cue(source_image: &Path, bin_path: &Path) -> Result<bool> {
+    let folder = match bin_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut cues = vec![source_image.to_path_buf()];
+    for entry in fs::read_dir(folder)? {
+        cues.push(entry?.path());
+    }
+    cues.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")));
+    Ok(cues.iter().any(|cue| {
+        parse_cue_sheet(cue).is_ok_and(|(bin, _)| paths_same_file(&bin, bin_path))
+            && fs::read_to_string(cue).is_ok_and(|raw| {
+                raw.lines().filter(|l| l.trim().to_ascii_uppercase().starts_with("TRACK ")).count() > 1
+            })
+    }))
+}
+
 pub fn rebuild_iso9660(
     source_image: &Path,
     output_image: &Path,
     opts: &RebuildOptions,
 ) -> Result<RebuildReport> {
     let layout = parse_iso9660_layout(source_image)?;
+    if opts.generate_cue && has_multi_track_cue(source_image, &layout.bin_path)? {
+        bail!(
+            "this disc has more than one track (music) and generate_cue writes a single-track CUE, which would lose it. Use generate_cue=false and a copy of the original CUE pointing to the new data track"
+        );
+    }
     if paths_same_file(&layout.bin_path, output_image) {
         bail!(
             "refusing to overwrite clean source disc image {}",

@@ -1177,7 +1177,9 @@ fn western_insertion_pipeline_and_disc_pack() {
     assert!(blk_v["counts_by_code"]["DISALLOWED_DIACRITIC"].as_u64().unwrap() >= 1);
 
     // 6. Switch to UTF-8 profile with a pointer_table LZSS-compressed binary target & pass gate.
-    let clean_bin_raw = vec![0u8; 0x60];
+    let mut clean_bin_raw = vec![0u8; 0x60];
+    // A menu line nobody translated, where the first target would otherwise start writing.
+    clean_bin_raw[8..16].copy_from_slice(b"ORIGINAL");
     let clean_bin_lzss = gt_tex::compress_and_verify_roundtrip("lzss", &clean_bin_raw).unwrap();
     let in_file = pdir_p.join("clean.lzss");
     let out_file = pdir_p.join("patched.lzss");
@@ -1192,7 +1194,7 @@ fn western_insertion_pipeline_and_disc_pack() {
         .unwrap(),
     )
     .unwrap();
-    fs::write(pdir_p.join("slots_menu.json"), r#"{"L2":{"pointer_offset":88}}"#).unwrap();
+    fs::write(pdir_p.join("slots_menu.json"), r#"{"L2":{"pointer_offset":88},"L9":{"pointer_offset":92,"orig_offset":8,"orig_len":8}}"#).unwrap();
     let prof_toml = format!(
         r#"
 [game]
@@ -1257,6 +1259,7 @@ regions = [{{ start = 8, end = 80 }}]
         let at = u32::from_le_bytes(dec[ptr..ptr + 4].try_into().unwrap()) as usize;
         assert!(dec[at..].starts_with(b"Sim\0"), "pointer {ptr}");
     }
+    assert_eq!(&dec[8..16], b"ORIGINAL", "the first target wrote over the second one's untranslated line");
     // Applying only one of the targets that share an output would drop the other's patches.
     let half = rpc(json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR","target_ids":"menu"}}}));
     assert_eq!(half["result"]["isError"], true, "{half}");

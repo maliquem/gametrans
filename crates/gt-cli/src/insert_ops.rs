@@ -7,7 +7,7 @@ use gt_context::insert::{
     TextCodec, TranslationLookup, apply_binary_target, apply_json_map, audit_corpus_glyphs,
     build_effective_font, build_glyph_remap, evaluate_project_risks, expand_hex_slot_range,
     insertion_dir, insertion_profile_path, is_safe_id, load_profile_merged, load_slot_list,
-    prepare_insertion, resolve_rel_path, serialize_profile_toml,
+    prepare_insertion, resolve_rel_path, serialize_profile_toml, untranslated_ranges,
 };
 use gt_core::{ProjectDb, Scene, SceneCategory, SceneLine, SceneState, TargetLang, blake3_hex};
 use gt_tex::disc_write::{RebuildOptions, VerifyOptions, inspect_disc, rebuild_iso9660, verify_disc};
@@ -849,6 +849,15 @@ pub fn op_insert_apply(
         if let Some(i) = earlier {
             guarded.reserved_ranges.extend_from_slice(&patched_files[i].written);
         }
+        // Lines the other targets of this file leave untranslated must survive this one too.
+        for other in profile.targets.iter().filter(|t| t.id != target.id) {
+            if let Some(slot_p) = other.slot_map_path.as_deref()
+                && same_canonical_path(&resolve_rel_path(project_dir, &other.output_file), &dst)
+            {
+                let slots = load_slot_list(&resolve_rel_path(project_dir, slot_p))?;
+                guarded.reserved_ranges.extend(untranslated_ranges(other, &slots, &by_id)?);
+            }
+        }
         let (patched_work, rep) = apply_binary_target(&guarded, &work_src, &slots, &by_id)?;
         let final_bytes = compress_and_verify_roundtrip(&target.compression, &patched_work)
             .with_context(|| format!("target '{}': compressing ({})", target.id, target.compression))?;
@@ -914,8 +923,9 @@ pub struct DiscPackArgs {
     pub raw: BTreeMap<String, PathBuf>,
     pub fixed_lba_files: Vec<String>,
     pub raw_unchanged_files: Vec<String>,
-    pub preserve_sector_count: bool,
-    pub generate_cue: bool,
+    /// `None` follows the insertion profile.
+    pub preserve_sector_count: Option<bool>,
+    pub generate_cue: Option<bool>,
     pub expected_sectors: Option<u32>,
     pub max_ecc_sectors: Option<u32>,
     pub xdelta3_bin: Option<PathBuf>,
@@ -949,14 +959,12 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
                 .as_deref()
                 .ok_or_else(|| anyhow!("disc_pack rebuild requires output_image"))?;
             let mut fixed = args.fixed_lba_files;
-            let mut preserve = args.preserve_sector_count;
-            let mut gen_cue = args.generate_cue;
-            if let Some(dp) = disc_prof {
-                if fixed.is_empty() {
-                    fixed = dp.fixed_lba_files;
-                }
-                preserve = preserve || dp.preserve_sector_count;
-                gen_cue = gen_cue || dp.generate_cue;
+            let profile_flags = disc_prof.as_ref().map(|dp| (dp.preserve_sector_count, dp.generate_cue));
+            let (profile_preserve, profile_cue) = profile_flags.unwrap_or_default();
+            if let Some(dp) = disc_prof
+                && fixed.is_empty()
+            {
+                fixed = dp.fixed_lba_files;
             }
             let rep = rebuild_iso9660(
                 src,
@@ -965,8 +973,8 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
                     form1_replacements: args.form1,
                     raw_replacements: args.raw,
                     fixed_lba_files: fixed,
-                    preserve_sector_count: preserve,
-                    generate_cue: gen_cue,
+                    preserve_sector_count: args.preserve_sector_count.unwrap_or(profile_preserve),
+                    generate_cue: args.generate_cue.unwrap_or(profile_cue),
                 },
             )?;
             Ok(serde_json::to_value(rep)?)

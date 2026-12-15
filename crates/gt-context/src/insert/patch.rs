@@ -264,6 +264,29 @@ pub fn apply_binary_target(
     }
 }
 
+/// Original text of the lines that stay as they are: it must be neither cleared nor written over.
+pub fn untranslated_ranges(
+    target: &TargetSpec,
+    slots: &[SlotOverride],
+    prepared: &PreparedIndex<'_>,
+) -> Result<Vec<ByteRange>> {
+    let mut ranges = Vec::new();
+    for slot in slots {
+        let (start, len) = if target.kind == "fixed_slots" {
+            (slot.offset, slot.max_bytes.or(slot.orig_len))
+        } else {
+            (slot.orig_offset, slot.orig_len)
+        };
+        if let (Some(start), Some(len)) = (start, len)
+            && let Some(end) = start.checked_add(len)
+            && prepared.resolve(slot, &target.id)?.is_none()
+        {
+            ranges.push(ByteRange { start, end });
+        }
+    }
+    Ok(ranges)
+}
+
 fn apply_fixed_slots(
     target: &TargetSpec,
     out: &mut [u8],
@@ -361,23 +384,16 @@ fn apply_relocatable(
         None
     };
 
-    // Lines that stay as they are keep their original text: never clear it, never allocate over it.
     let mut reserved = target.reserved_ranges.clone();
-    let mut replaced = Vec::new();
-    for slot in slots {
-        if let (Some(start), Some(len)) = (slot.orig_offset, slot.orig_len)
-            && let Some(end) = start.checked_add(len)
-        {
-            if prepared.resolve(slot, &target.id)?.is_some() {
-                replaced.push((start, len, end));
-            } else {
-                reserved.push(ByteRange { start, end });
-            }
-        }
-    }
+    reserved.extend(untranslated_ranges(target, slots, prepared)?);
     if let Some(fill) = target.clear_old_byte {
-        for (start, len, end) in replaced {
-            if end <= out.len() && find_overlapping_reserved(&reserved, start, len).is_none() {
+        for slot in slots {
+            if let (Some(start), Some(len)) = (slot.orig_offset, slot.orig_len)
+                && let Some(end) = start.checked_add(len)
+                && end <= out.len()
+                && prepared.resolve(slot, &target.id)?.is_some()
+                && find_overlapping_reserved(&reserved, start, len).is_none()
+            {
                 out[start..end].fill(fill);
             }
         }
