@@ -28,6 +28,10 @@ pub struct SurgicalContextPack {
     pub matched_gold_samples: Vec<GoldSample>,
     pub active_callbacks: Vec<CallbackEntry>,
     pub prev_scene_tail: Option<PrevSceneTail>,
+    #[serde(default)]
+    pub approved_memory: Vec<crate::MemoryTurn>,
+    #[serde(default)]
+    pub variants: Vec<gt_core::TermVariant>,
     /// Empirical input token savings vs. sending full Bible + Glossary + Voices.
     pub full_knowledge_est_tokens: usize,
     pub surgical_est_tokens: usize,
@@ -55,13 +59,23 @@ pub fn compile_surgical_context(
     let matched_glossary = match_glossary(&haystack, &knowledge.glossary);
 
     // 2. Voices only for speakers present (or explicitly referenced) in this scene.
-    let present_speakers: BTreeSet<String> = scene.unique_speakers().into_iter().collect();
+    let mut present_speakers: BTreeSet<String> = scene.unique_speakers().into_iter().collect();
+    // A listener can be silent for the whole scene. Only accept exact IDs from Step 1.
+    if let Some(analysis) = step1 {
+        present_speakers.extend(
+            analysis.cjk_notes.iter().filter_map(|n| n.addressee.clone()),
+        );
+    }
     let mut active_voices: Vec<VoiceProfile> = Vec::new();
     let mut active_speaker_ids: BTreeSet<String> = present_speakers.clone();
 
     for (sp_id, profile) in &knowledge.voices {
         let mentioned = present_speakers.contains(sp_id)
-            || (!sp_id.is_empty() && haystack.contains(sp_id.as_str()));
+            || (!sp_id.is_empty() && scene.lines.iter().any(|line| {
+                line.source.match_indices(sp_id.as_str()).any(|(i, _)| {
+                    valid_term_boundary(&line.source, i, i + sp_id.len(), sp_id)
+                })
+            }));
         if mentioned {
             active_speaker_ids.insert(sp_id.clone());
             active_voices.push(profile.clone());
@@ -99,7 +113,7 @@ pub fn compile_surgical_context(
 
     // 5. Up to 2 approved Gold Samples ("Cenas-Farol") matching the scene_id or tone/category.
     let tone_hint = step1
-        .map(|s| s.tone_profile.to_ascii_lowercase())
+        .map(|s| s.tone_profile.trim().to_lowercase())
         .unwrap_or_else(|| scene.category.as_str().to_ascii_lowercase());
     let matched_gold_samples = pick_gold_samples(&knowledge.gold_samples, &scene.id, &tone_hint, 2);
 
@@ -122,11 +136,7 @@ pub fn compile_surgical_context(
 
     // 7. Compact cacheable Bible core.
     let b = &knowledge.bible;
-    let arc_tone = scene
-        .arc_id
-        .as_ref()
-        .and_then(|a| b.arc_tones.get(a))
-        .cloned();
+    let arc_tone = b.arc_tones.get(arc).or_else(|| b.arc_tones.get("default")).cloned();
     let cacheable_bible_core = format_bible_core(knowledge.series_name.as_deref(), b);
 
     // Token reduction telemetry.
@@ -150,6 +160,12 @@ pub fn compile_surgical_context(
         arc_id: scene.arc_id.clone(),
         arc_tone,
         cacheable_bible_core,
+        approved_memory: Vec::new(),
+        variants: knowledge.editorial.variants.iter().filter(|v| {
+            matched_glossary.iter().any(|g| g.source == v.source)
+                && v.arc_id.as_deref().is_none_or(|a| a == arc)
+                && v.scene_id.as_ref().is_none_or(|id| id == &scene.id)
+        }).cloned().collect(),
         matched_glossary,
         active_voices,
         active_relations,
@@ -270,16 +286,18 @@ fn pick_gold_samples(
         .iter()
         .filter(|s| s.approved_by_user)
         .map(|s| {
-            let tag = s.mood_tag.to_ascii_lowercase();
-            let mut score = 1;
+            let tag = s.mood_tag.trim().to_lowercase();
+            let mut score = 0;
             if s.scene_id.as_deref() == Some(scene_id) {
                 score += 100;
             }
-            if tone_hint.contains(&tag) || tag.contains(tone_hint) {
+            if !tag.is_empty() && !tone_hint.is_empty() && tone_hint == tag {
                 score += 10;
             }
             for word in tag.split(['_', '-', ' ', ',']) {
-                if word.len() >= 3 && tone_hint.contains(word) {
+                if word.chars().count() >= 3
+                    && tone_hint.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
+                {
                     score += 4;
                 }
             }
@@ -289,6 +307,7 @@ fn pick_gold_samples(
     scored.sort_by(|a, b| b.0.cmp(&a.0));
     scored
         .into_iter()
+        .filter(|(score, _)| *score > 0)
         .take(limit)
         .map(|(_, s)| s.clone())
         .collect()

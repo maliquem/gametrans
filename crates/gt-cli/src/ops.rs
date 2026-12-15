@@ -2,7 +2,7 @@ use crate::editorial_html::generate_editorial_html;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use gt_context::{
-    EditorialSamplePack, FontMetrics, LintConfig, build_editorial_sample, compile_surgical_context,
+    EditorialSamplePack, FontMetrics, LintConfig, build_editorial_sample, route_context,
     compute_vitality_report, lint_scene, scan_directory, sync_project_markdown,
     sync_series_markdown,
 };
@@ -147,13 +147,16 @@ pub fn op_project_scan(project_dir: &Path, source_dir_override: Option<&Path>) -
 
     let report = scan_directory(&src_dir, &meta.target_langs)
         .with_context(|| format!("scanning {}", src_dir.display()))?;
+    crate::editorial::track(&db)?;
     let saved_scenes = db.upsert_scenes(&report.scenes)?;
+    let reopened = crate::editorial::track(&db)?;
     let saved_graphics = db.upsert_graphic_assets(&report.graphics)?;
     let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
 
     Ok(json!({
         "files_scanned": report.files_scanned,
         "scenes_indexed": saved_scenes,
+        "reopened": reopened,
         "total_lines": report.total_lines,
         "total_chars": report.total_chars,
         "graphic_assets": saved_graphics,
@@ -224,8 +227,10 @@ pub fn op_bible_sync(
     relations: Vec<RelationEdge>,
     callbacks: Vec<CallbackEntry>,
     to_series: bool,
+    allow_override_locked: bool,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
+    let mut reopened = crate::editorial::track(&db)?;
     let meta = db.get_meta()?;
 
     if to_series {
@@ -236,7 +241,7 @@ pub fn op_bible_sync(
             sdb.save_bible(&b)?;
         }
         for v in voices {
-            sdb.upsert_voice(v)?;
+            sdb.write_voice(v, allow_override_locked)?;
         }
         for r in relations {
             sdb.upsert_relation(r)?;
@@ -248,15 +253,16 @@ pub fn op_bible_sync(
         let sdocs = sync_series_markdown(&sdb, series_dir)?;
         // Drop series DB handle before merged_knowledge() re-opens it inside sync_project_markdown.
         drop(sdb);
+        reopened.extend(crate::editorial::track(&db)?);
         let pdocs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
-        return Ok(json!({ "scope": "series", "series_docs": sdocs, "project_docs": pdocs }));
+        return Ok(json!({"reopened":reopened,  "scope": "series", "series_docs": sdocs, "project_docs": pdocs }));
     }
 
     if let Some(b) = bible {
         db.save_bible(&b)?;
     }
     for v in voices {
-        db.upsert_voice(v, false)?;
+        db.upsert_voice(v, allow_override_locked)?;
     }
     for r in relations {
         db.upsert_relation(r)?;
@@ -264,8 +270,9 @@ pub fn op_bible_sync(
     for c in callbacks {
         db.upsert_callback(c)?;
     }
+    reopened.extend(crate::editorial::track(&db)?);
     let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
-    Ok(json!({ "scope": "game", "project_docs": docs }))
+    Ok(json!({"reopened":reopened,  "scope": "game", "project_docs": docs }))
 }
 
 pub fn op_glossary_upsert(
@@ -274,13 +281,14 @@ pub fn op_glossary_upsert(
     allow_override_locked: bool,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
+    let mut reopened = crate::editorial::track(&db)?;
     let meta = db.get_meta()?;
     let mut inserted = 0usize;
     for mut e in entries {
         if e.scope == KnowledgeScope::Series
             && let Some(sdb) = db.open_linked_series()?
         {
-            sdb.upsert_glossary(e.clone())?;
+            sdb.write_glossary(e, allow_override_locked)?;
             inserted += 1;
             continue;
         }
@@ -288,8 +296,9 @@ pub fn op_glossary_upsert(
         db.upsert_glossary(e, allow_override_locked)?;
         inserted += 1;
     }
+    reopened.extend(crate::editorial::track(&db)?);
     let docs = sync_project_markdown(&db, Path::new(&meta.docs_dir))?;
-    Ok(json!({ "upserted": inserted, "markdown_synced": docs }))
+    Ok(json!({"reopened":reopened,  "upserted": inserted, "markdown_synced": docs }))
 }
 
 pub fn op_promote_to_series(
@@ -299,6 +308,7 @@ pub fn op_promote_to_series(
     lock: bool,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
+    let mut reopened = crate::editorial::track(&db)?;
     let meta = db.get_meta()?;
     let mut promoted_terms = Vec::new();
     let mut promoted_voices = Vec::new();
@@ -314,8 +324,9 @@ pub fn op_promote_to_series(
         let sdir = sdb.path().parent().unwrap_or(Path::new("."));
         let _ = sync_series_markdown(&sdb, sdir);
     }
+    reopened.extend(crate::editorial::track(&db)?);
     let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
-    Ok(json!({
+    Ok(json!({"reopened":reopened,
         "promoted_terms": promoted_terms,
         "promoted_voices": promoted_voices,
         "locked": lock
@@ -324,34 +335,22 @@ pub fn op_promote_to_series(
 
 pub fn op_gold_samples(project_dir: &Path, upsert: Vec<GoldSample>) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
+    let mut reopened = crate::editorial::track(&db)?;
     for g in upsert {
         db.upsert_gold_sample(g)?;
     }
+    reopened.extend(crate::editorial::track(&db)?);
     let all = db.list_gold_samples()?;
-    Ok(json!({ "count": all.len(), "gold_samples": all }))
+    Ok(json!({"reopened":reopened,  "count": all.len(), "gold_samples": all }))
 }
 
 pub fn op_scene_context(project_dir: &Path, scene_id: &str) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let scene = db.get_scene(scene_id)?;
     let all = db.list_scenes()?;
-    let prev = all
-        .iter()
-        .position(|s| s.id == scene.id)
-        .and_then(|i| i.checked_sub(1))
-        .map(|i| &all[i]);
-    let prev_s1 = match prev {
-        Some(ps) => db.get_step1(&ps.id)?,
-        None => None,
-    };
     let s1 = db.get_step1(&scene.id)?;
     let knowledge = db.merged_knowledge()?;
-    let pack = compile_surgical_context(
-        &scene,
-        &knowledge,
-        s1.as_ref(),
-        prev.map(|ps| (ps, prev_s1.as_ref())),
-    );
+    let pack = route_context(&db, &all, &scene, &knowledge, s1.as_ref())?;
     let mut val = serde_json::to_value(pack)?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("category".into(), serde_json::to_value(scene.category)?);
@@ -384,24 +383,16 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
         None => meta.target_langs.clone(),
     };
 
-    for (idx, sc) in scenes.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| &scenes[i]);
-        let prev_s1 = match prev {
-            Some(ps) => db.get_step1(&ps.id)?,
-            None => None,
-        };
+    for sc in &scenes {
         if db.get_step1(&sc.id)?.is_none() {
-            let ctx = compile_surgical_context(
-                sc,
-                &knowledge,
-                None,
-                prev.map(|ps| (ps, prev_s1.as_ref())),
-            );
+            let ctx = route_context(&db, &scenes, sc, &knowledge, None)?;
             return Ok(with_insertion_hints(
                 project_dir,
                 sc,
                 json!({
                     "next_step": "step1",
+                    "source_lang": meta.source_lang,
+                    "editorial_direction": gt_llm::analysis_direction(meta.source_lang),
                     "recommended_role": "writer",
                     "scene": sc,
                     "context": ctx
@@ -409,12 +400,7 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
             ));
         }
         let s1 = db.get_step1(&sc.id)?.unwrap();
-        let ctx = compile_surgical_context(
-            sc,
-            &knowledge,
-            Some(&s1),
-            prev.map(|ps| (ps, prev_s1.as_ref())),
-        );
+        let ctx = route_context(&db, &scenes, sc, &knowledge, Some(&s1))?;
         for &lang in &langs {
             let st = sc
                 .state_by_lang
@@ -424,11 +410,18 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
             match st {
                 SceneState::Pending | SceneState::Step1Done | SceneState::LintFailed => {
                     let lint = db.get_lint(&sc.id, lang)?;
+                    let previous = db.get_step2(&sc.id, lang)?;
+                    let archived:Option<Step2Localization> = db.editorial(&format!("previous/{}|{}",sc.id,lang.as_str()))?;
+                    let rejection = db.get_step3(&sc.id, lang)?
+                        .filter(|a| !a.approved && !a.has_real_conflict);
                     return Ok(with_insertion_hints(
                         project_dir,
                         sc,
                         json!({
                             "next_step": "step2",
+                            "editorial_direction": gt_llm::editorial_direction(lang),
+                            "previous_step2": previous.or(archived),
+                            "previous_audit": rejection,
                             "target_lang": lang,
                             "recommended_role": if sc.is_key_scene { "master" } else { "writer" },
                             "scene": sc,
@@ -440,11 +433,21 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                 }
                 SceneState::Step2Done | SceneState::LintPassed => {
                     let s2 = db.get_step2(&sc.id, lang)?;
+                    let draft=s2.as_ref().context("missing Step 2")?;
+                    let key=gt_context::blind_key(draft);
+                    let feedback:Option<String>=db.editorial(&key)?;
+                    if knowledge.editorial.blind_review && feedback.is_none() {
+                        return Ok(json!({"next_step":"blind","scene_id":sc.id,"target_lang":lang,
+                            "task":gt_context::BLIND_TASK,"draft_id":key,"reading":gt_context::blind_lines(sc,draft)}));
+                    }
                     return Ok(with_insertion_hints(
                         project_dir,
                         sc,
                         json!({
                             "next_step": "step3",
+                            "blind_feedback":feedback,
+                            "editorial_direction": gt_llm::editorial_direction(lang),
+                            "lint": db.get_lint(&sc.id, lang)?,
                             "target_lang": lang,
                             "recommended_role": "fast",
                             "scene": sc,
@@ -462,12 +465,14 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                         sc,
                         json!({
                             "next_step": "step4",
+                            "editorial_direction": gt_llm::editorial_direction(lang),
                             "target_lang": lang,
                             "recommended_role": "2x_writer_1x_master",
                             "scene": sc,
                             "step1": s1,
                             "step2": s2,
                             "step3": s3,
+                            "previous_tiebreak": db.get_step4(&sc.id, lang)?,
                             "context": ctx
                         }),
                     ));
@@ -512,6 +517,10 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
         }
         "step3" => {
             let s3: Step3Audit = serde_json::from_value(payload)?;
+            if db.merged_knowledge()?.editorial.blind_review {
+                let draft=db.get_step2(&s3.scene_id,s3.target_lang)?.context("missing Step 2")?;
+                anyhow::ensure!(db.editorial::<String>(&gt_context::blind_key(&draft))?.is_some(),"submit editorial feedback for this draft first");
+            }
             let lang = s3.target_lang;
             let sc = db.submit_step3(s3)?;
             let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
@@ -525,7 +534,12 @@ pub fn op_scene_submit_step(project_dir: &Path, step: &str, payload: Value) -> R
         "step4" => {
             let s4: Step4Tiebreak = serde_json::from_value(payload)?;
             let lang = s4.target_lang;
-            let sc = db.submit_step4(s4)?;
+            let knowledge = db.merged_knowledge()?;
+            let recent = db.recent_crutch_counts(lang, db.get_scene(&s4.scene_id)?.order_index, 12)?;
+            let cfg = load_lint_config(project_dir, false);
+            let sc = db.submit_step4(s4, |scene, draft| {
+                lint_scene(scene, lang, &draft.lines, &knowledge, &recent, &cfg)
+            })?;
             let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
             Ok(json!({
                 "accepted": "step4",
@@ -628,7 +642,10 @@ pub async fn op_batch_run(
     let lint_cfg = load_lint_config(project_dir, false);
     let scenes = db.list_scenes()?;
     let mut results = Vec::new();
-    for sc in scenes.into_iter().take(limit_scenes.max(1)) {
+    for sc in scenes {
+        if results.len() >= limit_scenes.max(1) {
+            break;
+        }
         let done_all = meta.target_langs.iter().all(|l| {
             matches!(
                 sc.state_by_lang.get(l),

@@ -86,7 +86,7 @@ mod tests {
             created_at: Utc::now(),
         })
         .unwrap();
-        db.submit_step2(s2).unwrap();
+        db.submit_step2(s2.clone()).unwrap();
 
         // Step 3 before Rust Lint MUST fail!
         let s3 = Step3Audit {
@@ -102,7 +102,7 @@ mod tests {
         assert!(matches!(db.submit_step3(s3.clone()), Err(CoreError::GateViolation(_))));
 
         // Record passing Lint -> Step 3 succeeds -> state becomes Reviewed -> mark_audited works.
-        db.record_lint(LintReport {
+        let lint = LintReport {
             scene_id: "ch01_s01".into(),
             target_lang: TargetLang::En,
             passed: true,
@@ -110,12 +110,30 @@ mod tests {
             style_warnings: vec![],
             failing_line_ids: vec![],
             checked_at: Utc::now(),
-        })
-        .unwrap();
+        };
+        db.record_lint(lint.clone()).unwrap();
+        let mut rejected = s3.clone();
+        rejected.issues.push(AuditIssue {
+            line_id: "L001".into(),
+            kind: "voice".into(),
+            detail: "Keep the abrupt command.".into(),
+            blocks_approval: true,
+        });
+        assert!(db.submit_step3(rejected.clone()).is_err());
+        rejected.approved = false;
+        db.submit_step3(rejected).unwrap();
+        db.record_lint(lint.clone()).unwrap();
+        assert!(db.submit_step3(s3.clone()).is_err());
+        db.submit_step2(s2).unwrap();
+        assert!(db.get_step3("ch01_s01", TargetLang::En).unwrap().is_none());
+        assert!(db.submit_step3(s3.clone()).is_err());
+        db.record_lint(lint.clone()).unwrap();
         let sc = db.submit_step3(s3).unwrap();
         assert_eq!(sc.state_by_lang.get(&TargetLang::En), Some(&SceneState::Reviewed));
         let sc = db.mark_audited("ch01_s01", TargetLang::En).unwrap();
         assert_eq!(sc.state_by_lang.get(&TargetLang::En), Some(&SceneState::Audited));
+        let sc = db.record_lint(lint).unwrap();
+        assert_eq!(sc.state_by_lang[&TargetLang::En], SceneState::Audited);
     }
 
     #[test]
@@ -185,5 +203,36 @@ mod tests {
         assert_eq!(merged.series_name.as_deref(), Some("Jack Hunter Series"));
         assert_eq!(merged.glossary.len(), 1);
         assert_eq!(merged.glossary[0].en, "Relic");
+
+        let mut term = merged.glossary[0].clone();
+        term.aliases.push("神器".into());
+        pdb.upsert_glossary(term.clone(), false).unwrap();
+        assert_eq!(pdb.merged_knowledge().unwrap().glossary[0].aliases, ["神器"]);
+        term.en = "Artifact".into();
+        let series = pdb.open_linked_series().unwrap().unwrap();
+        assert!(series.upsert_glossary(term).is_err());
+        let mut voice = VoiceProfile {
+            speaker_id: "jack".into(),
+            display_name_en: "Jack".into(),
+            display_name_pt: "Jack".into(),
+            formality: "informal".into(),
+            vocabulary: "plain".into(),
+            cadence: "clipped".into(),
+            verbal_tics: vec![],
+            pronouns_cjk: "俺".into(),
+            uses_en_contractions: Some(true),
+            signature_lines_en: vec![],
+            signature_lines_pt: vec![],
+            notes: String::new(),
+            locked_by_user: true,
+            scope: KnowledgeScope::Series,
+        };
+        series.upsert_voice(voice.clone()).unwrap();
+        voice.cadence = "florid".into();
+        assert!(series.upsert_voice(voice.clone()).is_err());
+        drop(series);
+        assert!(pdb.upsert_voice(voice.clone(), false).is_err());
+        pdb.upsert_voice(voice, true).unwrap();
+        assert_eq!(pdb.merged_knowledge().unwrap().voices["jack"].cadence, "clipped");
     }
 }

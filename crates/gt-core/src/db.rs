@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 // ---- Project DB tables ----
 const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const EDITORIAL: TableDefinition<&str, &[u8]> = TableDefinition::new("editorial_v1");
 const T_BIBLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bible");
 const T_SCENES: TableDefinition<&str, &[u8]> = TableDefinition::new("scenes");
 const T_GLOSSARY: TableDefinition<&str, &[u8]> = TableDefinition::new("glossary");
@@ -49,6 +50,10 @@ fn dec<T: DeserializeOwned>(bytes: &[u8]) -> CoreResult<T> {
 
 fn lang_key(scene_id: &str, lang: TargetLang) -> String {
     format!("{scene_id}|{}", lang.as_str())
+}
+
+fn crutch_key(log: &CrutchHitLog) -> String {
+    format!("{:08}|{}|{}", log.scene_order, log.scene_id, log.target_lang.as_str())
 }
 
 fn relation_key(edge: &RelationEdge) -> String {
@@ -613,7 +618,20 @@ impl SeriesDb {
         Ok(read_one(&self.db, S_BIBLE, "bible")?.unwrap_or_default())
     }
 
-    pub fn upsert_glossary(&self, mut entry: GlossaryEntry) -> CoreResult<()> {
+    pub fn upsert_glossary(&self, entry: GlossaryEntry) -> CoreResult<()> {
+        self.write_glossary(entry, false)
+    }
+
+    pub fn write_glossary(&self, mut entry: GlossaryEntry, allow_override_locked: bool) -> CoreResult<()> {
+        if !allow_override_locked
+            && let Some(old) = read_one::<GlossaryEntry>(&self.db, S_GLOSSARY, &entry.source)?
+            && old.locked_by_user
+        {
+            if old.en != entry.en || old.pt_br != entry.pt_br {
+                return Err(CoreError::LockedConflict(format!("series term '{}' is locked", entry.source)));
+            }
+            entry.locked_by_user = true;
+        }
         entry.scope = KnowledgeScope::Series;
         let bytes = enc(&entry)?;
         let wtx = self.db.begin_write()?;
@@ -629,8 +647,18 @@ impl SeriesDb {
         read_all(&self.db, S_GLOSSARY)
     }
 
-    pub fn upsert_voice(&self, mut voice: VoiceProfile) -> CoreResult<()> {
+    pub fn upsert_voice(&self, voice: VoiceProfile) -> CoreResult<()> {
+        self.write_voice(voice, false)
+    }
+
+    pub fn write_voice(&self, mut voice: VoiceProfile, allow_override_locked: bool) -> CoreResult<()> {
         voice.scope = KnowledgeScope::Series;
+        if !allow_override_locked
+            && let Some(old) = read_one::<VoiceProfile>(&self.db, S_VOICES, &voice.speaker_id)?
+            && old.locked_by_user && old != voice
+        {
+            return Err(CoreError::LockedConflict(format!("series voice '{}' is locked", voice.speaker_id)));
+        }
         let bytes = enc(&voice)?;
         let wtx = self.db.begin_write()?;
         {
@@ -717,6 +745,7 @@ impl ProjectDb {
         let wtx = self.db.begin_write()?;
         {
             let _ = wtx.open_table(T_META)?;
+            let _ = wtx.open_table(EDITORIAL)?;
             let _ = wtx.open_table(T_BIBLE)?;
             let _ = wtx.open_table(T_SCENES)?;
             let _ = wtx.open_table(T_GLOSSARY)?;
@@ -739,6 +768,45 @@ impl ProjectDb {
             let _ = wtx.open_table(T_BACKUPS)?;
         }
         wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn editorial<T: DeserializeOwned>(&self, key: &str) -> CoreResult<Option<T>> {
+        read_one(&self.db, EDITORIAL, key)
+    }
+
+    pub fn save_editorial<T: Serialize>(&self, key: &str, data: &T) -> CoreResult<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(EDITORIAL)?.insert(key, enc(data)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reopen_editorial(&self, ids: &[String]) -> CoreResult<()> {
+        let langs = self.get_meta()?.target_langs;
+        let tx = self.db.begin_write()?;
+        for id in ids {
+            let mut scene = self.get_scene(id)?;
+            let archive = format!("history/{}/{}",id,Utc::now().timestamp_nanos_opt().unwrap_or_default());
+            if let Some(step1)=self.get_step1(id)? {
+                tx.open_table(EDITORIAL)?.insert(archive.as_str(),enc(&step1)?.as_slice())?;
+            }
+            tx.open_table(T_STEP1)?.remove(id.as_str())?;
+            for lang in &langs {
+                scene.state_by_lang.insert(*lang, SceneState::Pending);
+                let key = lang_key(id, *lang);
+                if let Some(draft) = self.get_step2(id, *lang)? {
+                    let history=(&draft,self.get_lint(id,*lang)?,self.get_step3(id,*lang)?,self.get_step4(id,*lang)?);
+                    tx.open_table(EDITORIAL)?.insert(format!("{archive}/{}",lang.as_str()).as_str(),enc(&history)?.as_slice())?;
+                    tx.open_table(EDITORIAL)?.insert(format!("previous/{key}").as_str(), enc(&draft)?.as_slice())?;
+                }
+                for table in [T_STEP2, T_LINT, T_STEP3, T_STEP4] {
+                    tx.open_table(table)?.remove(key.as_str())?;
+                }
+            }
+            tx.open_table(T_SCENES)?.insert(id.as_str(), enc(&scene)?.as_slice())?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -782,16 +850,18 @@ impl ProjectDb {
         Ok(read_one(&self.db, T_BIBLE, "bible")?.unwrap_or_default())
     }
 
-    pub fn upsert_glossary(&self, entry: GlossaryEntry, allow_override_locked: bool) -> CoreResult<()> {
+    pub fn upsert_glossary(&self, mut entry: GlossaryEntry, allow_override_locked: bool) -> CoreResult<()> {
         if !allow_override_locked
             && let Some(existing) = read_one::<GlossaryEntry>(&self.db, T_GLOSSARY, &entry.source)?
             && existing.locked_by_user
-            && (existing.en != entry.en || existing.pt_br != entry.pt_br)
         {
-            return Err(CoreError::LockedConflict(format!(
-                "glossary term '{}' is locked by user (EN='{}', PT-BR='{}')",
-                existing.source, existing.en, existing.pt_br
-            )));
+            if existing.en != entry.en || existing.pt_br != entry.pt_br {
+                return Err(CoreError::LockedConflict(format!(
+                    "glossary term '{}' is locked by user (EN='{}', PT-BR='{}')",
+                    existing.source, existing.en, existing.pt_br
+                )));
+            }
+            entry.locked_by_user = true;
         }
         // Also guard against overriding a series-locked term silently.
         if !allow_override_locked
@@ -837,13 +907,22 @@ impl ProjectDb {
         if !allow_override_locked
             && let Some(existing) = read_one::<VoiceProfile>(&self.db, T_VOICES, &voice.speaker_id)?
             && existing.locked_by_user
-            && (existing.display_name_en != voice.display_name_en
-                || existing.display_name_pt != voice.display_name_pt)
+            && existing != voice
         {
             return Err(CoreError::LockedConflict(format!(
-                "voice '{}' display names are locked by user",
+                "voice '{}' is locked by user",
                 existing.speaker_id
             )));
+        }
+        if !allow_override_locked
+            && let Some(series) = self.open_linked_series()?
+            && let Some(mut old) = read_one::<VoiceProfile>(&series.db, S_VOICES, &voice.speaker_id)?
+            && old.locked_by_user
+        {
+            old.scope = voice.scope;
+            if old != voice {
+                return Err(CoreError::LockedConflict(format!("series voice '{}' is locked", voice.speaker_id)));
+            }
         }
         let bytes = enc(&voice)?;
         let wtx = self.db.begin_write()?;
@@ -923,6 +1002,7 @@ impl ProjectDb {
     /// Locked Series terms are always respected.
     pub fn merged_knowledge(&self) -> CoreResult<MergedKnowledge> {
         let mut merged = MergedKnowledge::default();
+        merged.editorial = self.editorial("settings")?.unwrap_or_default();
         let game_bible = self.get_bible()?;
 
         let mut glossary_map: BTreeMap<String, GlossaryEntry> = BTreeMap::new();
@@ -954,9 +1034,13 @@ impl ProjectDb {
         }
 
         for g in self.list_glossary()? {
-            match glossary_map.get(&g.source) {
+            match glossary_map.get_mut(&g.source) {
                 Some(series_entry) if series_entry.locked_by_user => {
-                    // Preserve series-locked translation, optionally merge aliases/notes.
+                    for alias in g.aliases {
+                        if !series_entry.aliases.contains(&alias) {
+                            series_entry.aliases.push(alias);
+                        }
+                    }
                 }
                 _ => {
                     glossary_map.insert(g.source.clone(), g);
@@ -964,7 +1048,9 @@ impl ProjectDb {
             }
         }
         for v in self.list_voices()? {
-            voices_map.insert(v.speaker_id.clone(), v);
+            if !voices_map.get(&v.speaker_id).is_some_and(|series| series.locked_by_user) {
+                voices_map.insert(v.speaker_id.clone(), v);
+            }
         }
         for r in self.list_relations()? {
             rel_map.insert(relation_key(&r), r);
@@ -1110,6 +1196,12 @@ impl ProjectDb {
                 )));
             }
         }
+        if step2.lines.len() != scene.lines.len() {
+            return Err(CoreError::GateViolation(format!(
+                "Step 2 for '{}' requires exactly the source line IDs",
+                step2.scene_id
+            )));
+        }
 
         scene.state_by_lang.insert(step2.target_lang, SceneState::Step2Done);
         let key = lang_key(&step2.scene_id, step2.target_lang);
@@ -1119,6 +1211,10 @@ impl ProjectDb {
         {
             let mut t2 = wtx.open_table(T_STEP2)?;
             t2.insert(key.as_str(), s2_bytes.as_slice())?;
+            // A verdict belongs to one draft in one language, even when the new one looks similar.
+            wtx.open_table(T_LINT)?.remove(key.as_str())?;
+            wtx.open_table(T_STEP3)?.remove(key.as_str())?;
+            wtx.open_table(T_STEP4)?.remove(key.as_str())?;
             let mut ts = wtx.open_table(T_SCENES)?;
             ts.insert(scene.id.as_str(), sc_bytes.as_slice())?;
         }
@@ -1136,10 +1232,18 @@ impl ProjectDb {
             )));
         }
         let mut scene = self.get_scene(&report.scene_id)?;
-        let next_state = if report.passed {
-            SceneState::LintPassed
-        } else {
+        let current = scene.state_by_lang.get(&report.target_lang).copied();
+        let next_state = if !report.passed {
             SceneState::LintFailed
+        } else if let Some(st @ (SceneState::Reviewed | SceneState::Audited | SceneState::Step4Conflict)) = current {
+            st
+        } else if self.get_step3(&report.scene_id, report.target_lang)?
+            .is_some_and(|a| !a.approved && !a.has_real_conflict)
+        {
+            // Running text_lint alone cannot resolve an editorial rejection.
+            SceneState::Step1Done
+        } else {
+            SceneState::LintPassed
         };
         scene.state_by_lang.insert(report.target_lang, next_state);
 
@@ -1191,6 +1295,28 @@ impl ProjectDb {
         }
 
         let mut scene = self.get_scene(&audit.scene_id)?;
+        if scene.state_by_lang.get(&audit.target_lang) == Some(&SceneState::Step4Conflict) {
+            return Err(CoreError::GateViolation(
+                "Resolve the outstanding Step 4 conflict before approving this draft.".into(),
+            ));
+        }
+        if scene.state_by_lang.get(&audit.target_lang) == Some(&SceneState::Step1Done) {
+            return Err(CoreError::GateViolation(
+                "Step 3 rejected this draft. Submit revised Step 2 first.".into(),
+            ));
+        }
+        if audit.approved && (audit.has_real_conflict || audit.issues.iter().any(|i| i.blocks_approval)) {
+            return Err(CoreError::GateViolation(
+                "Step 3 cannot approve a blocking issue or unresolved conflict".into(),
+            ));
+        }
+        if audit.issues.iter().any(|i| !scene.lines.iter().any(|l| l.line_id == i.line_id))
+            || (audit.has_real_conflict && audit.issues.is_empty())
+        {
+            return Err(CoreError::GateViolation(
+                "Step 3 must identify conflicts and cite existing line IDs".into(),
+            ));
+        }
         let next_state = if audit.has_real_conflict {
             SceneState::Step4Conflict
         } else if audit.approved {
@@ -1216,7 +1342,11 @@ impl ProjectDb {
     }
 
     /// Persist Step 4 (Blind 3-vote tie-breaker). Only valid when Step 3 flagged a real conflict.
-    pub fn submit_step4(&self, tiebreak: Step4Tiebreak) -> CoreResult<Scene> {
+    pub fn submit_step4(
+        &self,
+        tiebreak: Step4Tiebreak,
+        validate: impl FnOnce(&Scene, &Step2Localization) -> (LintReport, CrutchHitLog),
+    ) -> CoreResult<Scene> {
         let mut scene = self.get_scene(&tiebreak.scene_id)?;
         let current = scene
             .state_by_lang
@@ -1238,12 +1368,33 @@ impl ProjectDb {
             )));
         }
 
-        // Update Step 2 winning lines if resolved so exports always read the canonical winning lines.
+        let audit = self.get_step3(&scene.id, tiebreak.target_lang)?
+            .ok_or_else(|| CoreError::GateViolation("missing Step 3 conflict".into()))?;
+        let disputed: std::collections::BTreeSet<_> =
+            audit.issues.iter().map(|issue| &issue.line_id).collect();
+        if disputed.is_empty()
+            || !tiebreak.winning_lines.keys().eq(disputed.iter().copied())
+            || tiebreak.votes.iter().any(|v| !v.chosen_lines.keys().eq(disputed.iter().copied()))
+        {
+            return Err(CoreError::GateViolation(
+                "Step 4 votes and winners must cover exactly the disputed line IDs".into(),
+            ));
+        }
+
+        // Tentative votes stay in Step 4 until resolved. Never export a tentative line.
         let mut updated_s2 = self
             .get_step2(&tiebreak.scene_id, tiebreak.target_lang)?
             .ok_or_else(|| CoreError::GateViolation("missing Step 2 for Step 4 update".into()))?;
-        for (line_id, text) in &tiebreak.winning_lines {
-            updated_s2.lines.insert(line_id.clone(), text.clone());
+        if !tiebreak.needs_user_decision {
+            for (line_id, text) in &tiebreak.winning_lines {
+                updated_s2.lines.insert(line_id.clone(), text.clone());
+            }
+        }
+        let (lint, crutches) = validate(&scene, &updated_s2);
+        if !lint.passed {
+            return Err(CoreError::GateViolation(format!(
+                "Step 4 failed lint, draft unchanged: {:?}", lint.hard_errors
+            )));
         }
 
         let next_state = if tiebreak.needs_user_decision {
@@ -1261,6 +1412,8 @@ impl ProjectDb {
         {
             let mut t4 = wtx.open_table(T_STEP4)?;
             t4.insert(key.as_str(), s4_bytes.as_slice())?;
+            wtx.open_table(T_LINT)?.insert(key.as_str(), enc(&lint)?.as_slice())?;
+            wtx.open_table(T_CRUTCHES)?.insert(crutch_key(&crutches).as_str(), enc(&crutches)?.as_slice())?;
             let mut t2 = wtx.open_table(T_STEP2)?;
             t2.insert(key.as_str(), s2_bytes.as_slice())?;
             let mut ts = wtx.open_table(T_SCENES)?;
@@ -1310,12 +1463,7 @@ impl ProjectDb {
     // ---- Sliding-window Crutch Log & Backup Receipts ----
 
     pub fn record_crutch_hits(&self, log: &CrutchHitLog) -> CoreResult<()> {
-        let key = format!(
-            "{:08}|{}|{}",
-            log.scene_order,
-            log.scene_id,
-            log.target_lang.as_str()
-        );
+        let key = crutch_key(log);
         let bytes = enc(log)?;
         let wtx = self.db.begin_write()?;
         {

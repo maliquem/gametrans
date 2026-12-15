@@ -1,10 +1,12 @@
 # Plano — gametrans (c:\src\GameTranslation)
 
-Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (44 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
+Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (45 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
 Estado: Fases 0–5 concluídas (incluindo Undub/FMV e inserção ocidental com perfis por jogo, `.tbl`/DTE/MTE, empacotamento de fontes e `disc_pack`).
 Próximo passo: com OK da usuária, compilar/atualizar `gametrans.exe` release em `~/.cargo/bin/gametrans.exe` e subir para `origin/main`.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
+
+Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia de qualidade editorial](QUALIDADE_EDITORIAL.md).
 
 - Stack pura Rust moderna e leve: banco ACID embarcado `redb` (`series.redb` + `project.redb`), `postcard`, `blake3`, `aho-corasick`, `rayon`, `tokio`, `image`, `flate2` (`rust_backend`), `cosmic-text` + `tiny-skia`, `libloading`, Rust Edition 2024.
 - Escopo de idiomas: CJK (`ja`, `zh`, `ko`) -> destino exclusivo `en` (primário) e `pt-BR` em paralelo direto do original (sem cascata).
@@ -27,7 +29,7 @@ Próximo passo: com OK da usuária, compilar/atualizar `gametrans.exe` release e
 | `crates/gt-prisma` | Zip determinístico + BLAKE3 dedup, cliente Named Pipe `prisma-link-{SID}` (`cap::BACKUP_PACK` + `cap::SAVES` live Drive upload) e fallback atômico na pasta monitorada do Prisma. |
 | `crates/gt-tex` | Decodificadores/codificadores `TIM`/`TM2`/`DDS`/PC, ISO9660/UDF + BIN+CUE Mode 2, `disc_write` (rebuilder streaming ISO9660/Mode 2/2352 preservando Form 2 bruto, ECMA-130 EDC/ECC P-Q, MSF BCD, Path Tables L/M, trava `fixed_lba_files`), `font_pack` (atlas TrueType + larguras VWF tight + tiles `1/2/4/8bpp`), `LZSS`/`RLE`/`Zlib`, carver, dedup CLUT, tiles, `cosmic-text`+`tiny-skia`, módulo `/upscale-nanobanana`, conferência HTML/TSV, auditoria Colab HD e exportação Dual-Track. |
 | `crates/gt-ocr` | Pré-filtro 0-token (bordas/componentes), runtime dinâmico `onnxruntime.dll` (`libloading`) + CTC/rotação vertical CJK, escalonamento cirúrgico Estágio 2 (Qwen VL / Gemini Vision) e ingestão em `project.redb`. |
-| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (44 ferramentas) + `templates/{revisao_editorial.html,conferencia.html,fmv_review.html,fmv_align_worker.py}` + `docs/REGRAS_INSERCAO_OCIDENTAL.md` embutido. |
+| `crates/gt-cli` | Binário único `gametrans.exe`: CLI `clap` + servidor MCP `stdio` JSON-RPC 2.0 (45 ferramentas) + `templates/{revisao_editorial.html,conferencia.html,fmv_review.html,fmv_align_worker.py}` + `docs/REGRAS_INSERCAO_OCIDENTAL.md` embutido. |
 
 ## 3. Fases e Estado
 
@@ -38,11 +40,11 @@ Próximo passo: com OK da usuária, compilar/atualizar `gametrans.exe` release e
 - **Fase 4 — Prisma `prisma-link` Live + `/inserir-iso` Dual-Track & VWF [pronta]:** `gt-prisma` conectado ao pipe exato `\\.\pipe\prisma-link-{SID}` (usando `cap::SAVES` ao vivo hoje + `cap::BACKUP_PACK` futuro), `tex_export_pack` (Trilha A 1× fatiada/`TIM`/`TM2` + Trilha B 4× HD + backup automático Prisma), `vwf_shorten_overflows` e skill `/inserir-iso` integrada.
 - **Fase 5 — Inserção Ocidental em Jogos Orientais + `disc_pack` [pronta]:** `gt-context/src/insert/*`, `gt-tex/src/{font_pack,disc_write}.rs`, `gt-cli/src/insert_ops.rs`, `docs/REGRAS_INSERCAO_OCIDENTAL.md` (decisão dela, 2026-12-15); 6 novas ferramentas MCP/CLI + integração em `text_lint` e `scene_context_pack`. UDF puro sem PVD no setor 16 fica como limite explícito (`shortcut:` em `disc_write.rs`).
 
-## 4. Contrato MCP (44 ferramentas)
+## 4. Contrato MCP (45 ferramentas)
 
 - Projeto/Config (7): `series_init`, `project_init`, `project_scan`, `project_sample`, `project_status`, `cost_estimate`, `providers_config`.
 - Conhecimento/Contexto (5): `bible_sync`, `glossary_upsert`, `glossary_promote_to_series`, `gold_samples_manage`, `scene_context_pack`.
-- Tradução/Qualidade (5): `scene_next`, `scene_submit_step`, `text_lint`, `vitality_report`, `batch_run`.
+- Tradução/Qualidade (6): `editorial`,  `scene_next`, `scene_submit_step`, `text_lint`, `vitality_report`, `batch_run`.
 - Texturas/OCR/Upscale NB3/Cenários/Colab (12): `tex_extract`, `tex_assemble`, `tex_disassemble`, `tex_classify`, `tex_ocr_run`, `tex_recreate` (`tier1_rust`/`tier1_batch`/`sdf_font`/`font_grid`/`tier2_aistudio`/`tier3_*`), `tex_upscale_plan`, `tex_upscale_run_wave`, `tex_upscale_ingest`, `tex_review_html`, `tex_review_import_tsv`, `tex_colab_pack`.
 - Undub/FMV (4): `fmv_init`, `fmv_align` (Demucs `htdemucs` + Whisper `large-v3` fp16/`LayerNorm` fp32 + Silero VAD por blocos com fallback em áudio cru e recorte de suspeitas), `fmv_review_html` (preview WAV com `±0,1 s`, loop e `Omitir`), `fmv_apply_edits` (trava anti-sobreposição por frame + gate `approve=true` para exportar `fmv_index.json` e `.srt`).
 - Inserção Ocidental & Disco (6): `insert_init` (cria/valida `.gametrans/insertion_profile.toml` com 8 presets + `series_profile` + `regras_insercao.md`), `insert_rules` (regras, quirks e detector de riscos: PT-BR em Shift-JIS, tategaki, SOV->SVO, fonte fixa, FMV pendente), `insert_font_plan` (auditoria de glifos, sugestões DTE/MTE, remap `.tbl`, atlas PNG + `font_widths.json` + tiles `1/2/4/8bpp`), `insert_prepare` (normalização, validação completa, wrap/paginação, encode + round-trip, gates e `prepared_<lang>.json`), `insert_apply` (aplica `fixed_slots`/`pointer_table`/`length_prefixed`/`json_map` com compressão `zlib`/`lzss`/`rle`, proteção de fonte limpa e releitura), `disc_pack` (`inspect`/`rebuild`/`verify`/`xdelta` para ISO9660 e PS1 `MODE2/2352`).

@@ -126,6 +126,7 @@ fn parse_langs(args: &Value) -> Vec<TargetLang> {
 
 async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
     match name {
+        "editorial" => crate::editorial::run(Path::new(req_str(&args,"project_dir")?),args.clone()),
         "series_init" => {
             let dir = Path::new(req_str(&args, "series_dir")?);
             let slug = req_str(&args, "slug")?;
@@ -189,7 +190,8 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .transpose()?
                 .unwrap_or_default();
             let to_series = args.get("to_series").and_then(|v| v.as_bool()).unwrap_or(false);
-            ops::op_bible_sync(pdir, bible, voices, relations, callbacks, to_series)
+            let override_locked = args.get("allow_override_locked").and_then(Value::as_bool).unwrap_or(false);
+            ops::op_bible_sync(pdir, bible, voices, relations, callbacks, to_series, override_locked)
         }
         "glossary_upsert" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -864,6 +866,17 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
 fn tool_definitions() -> Value {
     json!([
         {
+            "name":"editorial",
+            "description":"Manage narrative continuity, glossary variants, blind readings and A/B scoring. configure replaces supplied sections. parents maps scene IDs to earlier scene IDs or null. variants entries require source, lang, forms and optional scene_id/arc_id. blind returns a target-only reading. Send feedback with draft_id before Step 3 when enabled. compare takes an unused id, optional first (defaults to saved draft) and second line maps. Give ballot to a fresh reader. score records A and B integer scores 1-5 for voice, naturalness, clarity and timing, line_id and evidence. result reveals mapping after scoring. impact reopens changed scenes. previous retrieves archived draft.",
+            "inputSchema":{"type":"object","required":["project_dir","action"],"properties":{
+                "project_dir":{"type":"string"},"action":{"enum":["configure","settings","impact","previous","blind","feedback","compare","ballot","score","result"]},
+                "scene_id":{"type":"string"},"target_lang":{"enum":["en","pt-BR"]},"parents":{"type":"object"},"variants":{"type":"array"},
+                "blind_review":{"type":"boolean"},"draft_id":{"type":"string"},"feedback":{"type":"string"},
+                "id":{"type":"string"},"first":{"type":"object"},"second":{"type":"object"},"scores":{"type":"object"},
+                "line_id":{"type":"string"},"evidence":{"type":"string"}
+            }}
+        },
+        {
             "name": "series_init",
             "description": "Initialize a shared Series/Universe redb database + Bible/Glossary Markdown for sequels/trilogies.",
             "inputSchema": {
@@ -953,7 +966,8 @@ fn tool_definitions() -> Value {
                     "voices": {"type":"array"},
                     "relations": {"type":"array"},
                     "callbacks": {"type":"array"},
-                    "to_series": {"type":"boolean"}
+                    "to_series": {"type":"boolean"},
+                    "allow_override_locked": {"type":"boolean", "description":"Explicitly replace a locked voice in the selected scope. Locked series profiles take precedence over game profiles."}
                 },
                 "required": ["project_dir"]
             }
@@ -1005,7 +1019,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "scene_next",
-            "description": "Return the next pending scene, exact required step (step1|step2|step3|step4), recommended role, and surgical context pack.",
+            "description": "Return the next scene, required step, editorial_direction and context. On revision, address previous_audit and previous_lint using previous_step2. Preserve unaffected lines and submit the complete Step 2 map. Cite line IDs and concrete fixes for Step 3 issues.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project_dir": {"type":"string"}, "target_lang": {"type":"string"} },
@@ -1014,7 +1028,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "scene_submit_step",
-            "description": "Submit Step 1, Step 2 (auto-runs 0-token Rust Lint), Step 3, Step 4, or mark_audited. Strictly enforces anti-shortcut gates.",
+            "description": "Submit Step 1, complete Step 2 (auto-lint), Step 3, Step 4 or mark_audited. Set approved=false for any blocker or conflict. Every issue needs a valid line_id. All three Step 4 votes and winning_lines must cover exactly the cited IDs. Winners are linted before replacement.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

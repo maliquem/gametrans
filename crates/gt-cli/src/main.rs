@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod editorial_html;
+mod editorial;
 mod fmv_ops;
 mod insert_ops;
 mod mcp;
@@ -26,6 +27,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Route memory, glossary forms, blind readings, impact and A/B evaluations.
+    Editorial {
+        #[arg(long,default_value=".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+    },
     /// Start MCP stdio JSON-RPC 2.0 server (for Antigravity, Claude Code, Codex, Gemini CLI).
     Mcp,
     /// Print ready-to-paste MCP server configuration for supported AI agents.
@@ -580,6 +588,7 @@ fn main() -> Result<()> {
 async fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let out = match cli.cmd {
+        Cmd::Editorial {project_dir,request} => editorial::run(&project_dir, serde_json::from_slice(&std::fs::read(request)?)?)?,
         Cmd::Mcp => {
             Box::pin(mcp::serve_stdio()).await?;
             return Ok(());

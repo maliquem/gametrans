@@ -1,4 +1,6 @@
 pub mod compiler;
+mod continuity;
+pub use continuity::*;
 pub mod insert;
 pub mod lint;
 pub mod markdown_sync;

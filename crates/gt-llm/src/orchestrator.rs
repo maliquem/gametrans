@@ -1,11 +1,12 @@
 use crate::backend::{build_batch_jsonl_line, extract_json_payload, invoke_role};
 use crate::config::{ApiProvider, ProvidersConfig, RoleTarget};
 use crate::prompts::{
-    build_step1_prompt, build_step2_prompt, build_step3_prompt, build_step4_vote_prompt,
+    build_revision_prompt, build_step1_prompt, build_step2_prompt, build_step3_prompt,
+    build_step4_vote_prompt,
 };
 use anyhow::{Result, anyhow};
 use chrono::Utc;
-use gt_context::{LintConfig, compile_surgical_context, lint_scene};
+use gt_context::{LintConfig, route_context, lint_scene};
 use gt_core::{
     AuditIssue, BlindVote, CjkLineNote, EmotionalBeat, ProjectDb, SceneState, Step1Fidelity,
     Step2Localization, Step3Audit, Step4Tiebreak, TargetLang,
@@ -41,44 +42,26 @@ pub async fn run_scene_locked(
     let all_scenes = db.list_scenes()?;
     let knowledge = db.merged_knowledge()?;
 
-    let prev_scene = all_scenes
-        .iter()
-        .position(|s| s.id == scene.id)
-        .and_then(|i| i.checked_sub(1))
-        .map(|i| &all_scenes[i]);
-    let prev_s1 = match prev_scene {
-        Some(ps) => db.get_step1(&ps.id)?,
-        None => None,
-    };
-
     // ---- STEP 1: Fidelity & CJK Structural Analysis (shared across EN + PT-BR) ----
     let mut step1_ran = false;
     let step1 = match db.get_step1(&scene.id)? {
         Some(existing) => existing,
         None => {
-            let ctx = compile_surgical_context(
-                &scene,
-                &knowledge,
-                None,
-                prev_scene.map(|ps| (ps, prev_s1.as_ref())),
-            );
+            let ctx = route_context(db, &all_scenes, &scene, &knowledge, None)?;
             let prompt = build_step1_prompt(&scene, &ctx, meta.source_lang);
             let resp = invoke_role(&client, &cfg.writer, &prompt, 4096).await?;
             let val = extract_json_payload(&resp.text)?;
             let s1 = Step1Fidelity {
                 scene_id: scene.id.clone(),
                 source_lang: meta.source_lang,
-                summary: val["summary"].as_str().unwrap_or("Scene analysis").to_string(),
+                summary: val["summary"].as_str().unwrap_or_default().to_string(),
                 tone_profile: val["tone_profile"]
                     .as_str()
-                    .unwrap_or("neutral")
+                    .unwrap_or_default()
                     .to_string(),
-                beats: serde_json::from_value::<Vec<EmotionalBeat>>(val["beats"].clone())
-                    .unwrap_or_default(),
-                invariants: serde_json::from_value::<Vec<String>>(val["invariants"].clone())
-                    .unwrap_or_default(),
-                cjk_notes: serde_json::from_value::<Vec<CjkLineNote>>(val["cjk_notes"].clone())
-                    .unwrap_or_default(),
+                beats: serde_json::from_value::<Vec<EmotionalBeat>>(val["beats"].clone())?,
+                invariants: serde_json::from_value::<Vec<String>>(val["invariants"].clone())?,
+                cjk_notes: serde_json::from_value::<Vec<CjkLineNote>>(val["cjk_notes"].clone())?,
                 model_used: resp.model_used,
                 created_at: Utc::now(),
             };
@@ -88,12 +71,7 @@ pub async fn run_scene_locked(
         }
     };
 
-    let ctx = compile_surgical_context(
-        &scene,
-        &knowledge,
-        Some(&step1),
-        prev_scene.map(|ps| (ps, prev_s1.as_ref())),
-    );
+    let ctx = route_context(db, &all_scenes, &scene, &knowledge, Some(&step1))?;
 
     let mut lang_results = BTreeMap::new();
     let mut lint_retries_used = 0u32;
@@ -105,7 +83,10 @@ pub async fn run_scene_locked(
             .get(&lang)
             .copied()
             .unwrap_or(SceneState::Pending);
-        if cur_state == SceneState::Reviewed || cur_state == SceneState::Audited {
+        if matches!(cur_state, SceneState::Reviewed | SceneState::Audited)
+            || (cur_state == SceneState::Step4Conflict
+                && db.get_step4(&scene.id, lang)?.is_some_and(|vote| vote.needs_user_decision))
+        {
             lang_results.insert(lang.as_str().into(), cur_state.as_str().into());
             continue;
         }
@@ -117,10 +98,18 @@ pub async fn run_scene_locked(
             &cfg.writer
         };
 
-        let mut current_lines = match db.get_step2(&scene.id, lang)? {
-            Some(existing) => existing.lines,
-            None => {
-                let prompt = build_step2_prompt(&scene, &ctx, &step1, lang, None);
+        let previous = db.get_step2(&scene.id, lang)?;
+        let rejection = db.get_step3(&scene.id, lang)?
+            .filter(|a| !a.approved && !a.has_real_conflict);
+        let mut attempt = previous.as_ref().map_or(0, |s| s.attempt);
+        let mut current_lines = match (previous, rejection) {
+            (Some(existing), None) => existing.lines,
+            (draft, feedback) => {
+                let prompt = match (draft, feedback) {
+                    (Some(d), Some(a)) => build_revision_prompt(&scene, &ctx, &step1, &d, &a),
+                    _ => build_step2_prompt(&scene, &ctx, &step1, lang, None),
+                };
+                attempt += 1;
                 let resp = invoke_role(&client, s2_target, &prompt, 6144).await?;
                 let val = extract_json_payload(&resp.text)?;
                 let lines: BTreeMap<String, String> =
@@ -132,7 +121,7 @@ pub async fn run_scene_locked(
                     lines: lines.clone(),
                     translator_notes: val["translator_notes"].as_str().map(|s| s.to_string()),
                     model_used: resp.model_used,
-                    attempt: 1,
+                    attempt,
                     created_at: Utc::now(),
                 };
                 db.submit_step2(s2)?;
@@ -146,17 +135,26 @@ pub async fn run_scene_locked(
             lint_scene(&scene, lang, &current_lines, &knowledge, &recent_crutches, lint_cfg);
         db.record_lint(report.clone())?;
 
-        let mut attempt = 1u32;
-        while !report.passed && attempt <= max_lint_retries {
+        for _ in 0..max_lint_retries {
+            if report.passed {
+                break;
+            }
             attempt += 1;
             lint_retries_used += 1;
-            let prompt = build_step2_prompt(&scene, &ctx, &step1, lang, Some(&report));
+            let mut prompt = build_step2_prompt(&scene, &ctx, &step1, lang, Some(&report));
+            for id in &report.failing_line_ids {
+                if let Some(text) = current_lines.get(id) {
+                    prompt.user_prompt.push_str(&format!("CURRENT {id}: {text:?}\n"));
+                }
+            }
             let resp = invoke_role(&client, s2_target, &prompt, 4096).await?;
             let val = extract_json_payload(&resp.text)?;
             let patched: BTreeMap<String, String> =
-                serde_json::from_value(val["lines"].clone()).unwrap_or_default();
+                serde_json::from_value(val["lines"].clone())?;
             for (k, v) in patched {
-                current_lines.insert(k, v);
+                if report.failing_line_ids.contains(&k) {
+                    current_lines.insert(k, v);
+                }
             }
             db.submit_step2(Step2Localization {
                 scene_id: scene.id.clone(),
@@ -185,29 +183,47 @@ pub async fn run_scene_locked(
 
         // ---- STEP 3: Technical & Fidelity Auditor (role.fast) ----
         let s2_saved = db.get_step2(&scene.id, lang)?.unwrap();
-        let p3 = build_step3_prompt(&scene, &ctx, &step1, &s2_saved, lang);
-        let r3 = invoke_role(&client, &cfg.fast, &p3, 2048).await?;
-        let v3 = extract_json_payload(&r3.text)?;
-        let audit = Step3Audit {
-            scene_id: scene.id.clone(),
-            target_lang: lang,
-            approved: v3["approved"].as_bool().unwrap_or(false),
-            has_real_conflict: v3["has_real_conflict"].as_bool().unwrap_or(false),
-            issues: serde_json::from_value::<Vec<AuditIssue>>(v3["issues"].clone())
-                .unwrap_or_default(),
-            summary: v3["summary"].as_str().unwrap_or("").to_string(),
-            model_used: r3.model_used,
-            created_at: Utc::now(),
+        // A resumed tie-break must not silently replace the previous audit.
+        let audit = if cur_state == SceneState::Step4Conflict
+            && let Some(saved) = db.get_step3(&scene.id, lang)?.filter(|a| a.has_real_conflict)
+        {
+            saved
+        } else {
+            let mut p3 = build_step3_prompt(&scene, &ctx, &step1, &s2_saved, lang)
+                .with_style_warnings(&report);
+            let key = gt_context::blind_key(&s2_saved);
+            let mut feedback = db.editorial::<String>(&key)?;
+            if knowledge.editorial.blind_review && feedback.is_none() {
+                let reading = crate::BuiltPrompt {
+                    system_cacheable: format!("{} Return a JSON object with a feedback string.",gt_context::BLIND_TASK),
+                    user_prompt: gt_context::blind_lines(&scene, &s2_saved).to_string(),
+                };
+                let review = invoke_role(&client, &cfg.fast, &reading, 1536).await?.text;
+                anyhow::ensure!(!review.trim().is_empty(), "empty blind reading");
+                db.save_editorial(&key, &review)?;
+                feedback = Some(review);
+            }
+            if let Some(notes) = feedback {
+                p3.user_prompt.push_str(&format!("\nBlind reader observations to verify against source: {notes:?}"));
+            }
+            let r3 = invoke_role(&client, &cfg.fast, &p3, 2048).await?;
+            let v3 = extract_json_payload(&r3.text)?;
+            let audit = Step3Audit {
+                scene_id: scene.id.clone(),
+                target_lang: lang,
+                approved: serde_json::from_value(v3["approved"].clone())?,
+                has_real_conflict: serde_json::from_value(v3["has_real_conflict"].clone())?,
+                issues: serde_json::from_value::<Vec<AuditIssue>>(v3["issues"].clone())?,
+                summary: v3["summary"].as_str().unwrap_or("").to_string(),
+                model_used: r3.model_used,
+                created_at: Utc::now(),
+            };
+            db.submit_step3(audit.clone())?;
+            audit
         };
-        let sc_after_s3 = db.submit_step3(audit.clone())?;
-        let st_after_s3 = sc_after_s3
-            .state_by_lang
-            .get(&lang)
-            .copied()
-            .unwrap_or(SceneState::Pending);
 
         // ---- STEP 4: Demand-only Blind 3-Vote Tie-Breaker (2x writer + 1x master) ----
-        if st_after_s3 == SceneState::Step4Conflict {
+        if audit.has_real_conflict {
             step4_triggered = true;
             let p4 = build_step4_vote_prompt(&scene, &ctx, &step1, &s2_saved, &audit, lang);
             let (v_w1, v_w2, v_m) = tokio::try_join!(
@@ -220,7 +236,7 @@ pub async fn run_scene_locked(
             for (role_lbl, resp) in [("writer_1", v_w1), ("writer_2", v_w2), ("master", v_m)] {
                 let v = extract_json_payload(&resp.text)?;
                 let chosen: BTreeMap<String, String> =
-                    serde_json::from_value(v["chosen_lines"].clone()).unwrap_or_default();
+                    serde_json::from_value(v["chosen_lines"].clone())?;
                 votes.push(BlindVote {
                     voter_role: role_lbl.into(),
                     model_used: resp.model_used,
@@ -237,6 +253,8 @@ pub async fn run_scene_locked(
                 winning_lines,
                 needs_user_decision: needs_user,
                 created_at: Utc::now(),
+            }, |scene, draft| {
+                lint_scene(scene, lang, &draft.lines, &knowledge, &recent_crutches, lint_cfg)
             })?;
             let final_st = sc_final
                 .state_by_lang
@@ -245,7 +263,8 @@ pub async fn run_scene_locked(
                 .unwrap_or(SceneState::Step4Conflict);
             lang_results.insert(lang.as_str().into(), final_st.as_str().into());
         } else {
-            lang_results.insert(lang.as_str().into(), st_after_s3.as_str().into());
+            let state = if audit.approved { SceneState::Reviewed } else { SceneState::Step1Done };
+            lang_results.insert(lang.as_str().into(), state.as_str().into());
         }
     }
 
@@ -339,24 +358,14 @@ pub fn export_stage_batch_jsonl(
     let mut file = File::create(out_path)?;
     let mut count = 0usize;
 
-    for (idx, sc) in scenes.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| &scenes[i]);
-        let prev_s1 = match prev {
-            Some(ps) => db.get_step1(&ps.id)?,
-            None => None,
-        };
+    for sc in &scenes {
 
         match stage {
             "step1" => {
                 if db.get_step1(&sc.id)?.is_some() {
                     continue;
                 }
-                let ctx = compile_surgical_context(
-                    sc,
-                    &knowledge,
-                    None,
-                    prev.map(|p| (p, prev_s1.as_ref())),
-                );
+                let ctx = route_context(db, &scenes, sc, &knowledge, None)?;
                 let prompt = build_step1_prompt(sc, &ctx, meta.source_lang);
                 let line = build_batch_jsonl_line(&format!("step1|{}", sc.id), provider, model, &prompt, 4096);
                 writeln!(file, "{}", serde_json::to_string(&line)?)?;
@@ -370,17 +379,19 @@ pub fn export_stage_batch_jsonl(
                 let Some(s1) = db.get_step1(&sc.id)? else {
                     continue; // Anti-shortcut: never batch Step 2 without persisted Step 1!
                 };
-                let ctx = compile_surgical_context(
-                    sc,
-                    &knowledge,
-                    Some(&s1),
-                    prev.map(|p| (p, prev_s1.as_ref())),
-                );
+                let ctx = route_context(db, &scenes, sc, &knowledge, Some(&s1))?;
                 for &lang in &meta.target_langs {
-                    if db.get_step2(&sc.id, lang)?.is_some() {
-                        continue;
-                    }
-                    let prompt = build_step2_prompt(sc, &ctx, &s1, lang, None);
+                    let prompt = match db.get_step2(&sc.id, lang)? {
+                        None => build_step2_prompt(sc, &ctx, &s1, lang, None),
+                        Some(draft) => {
+                            let Some(audit) = db.get_step3(&sc.id, lang)?
+                                .filter(|a| !a.approved && !a.has_real_conflict)
+                            else {
+                                continue;
+                            };
+                            build_revision_prompt(sc, &ctx, &s1, &draft, &audit)
+                        }
+                    };
                     let cid = format!("step2|{}|{}", sc.id, lang.as_str());
                     let line = build_batch_jsonl_line(&cid, provider, model, &prompt, 6144);
                     writeln!(file, "{}", serde_json::to_string(&line)?)?;
@@ -391,24 +402,25 @@ pub fn export_stage_batch_jsonl(
                 let Some(s1) = db.get_step1(&sc.id)? else {
                     continue;
                 };
-                let ctx = compile_surgical_context(
-                    sc,
-                    &knowledge,
-                    Some(&s1),
-                    prev.map(|p| (p, prev_s1.as_ref())),
-                );
+                let ctx = route_context(db, &scenes, sc, &knowledge, Some(&s1))?;
                 for &lang in &meta.target_langs {
                     let Some(s2) = db.get_step2(&sc.id, lang)? else {
                         continue;
                     };
                     // Anti-shortcut: only batch Step 3 when deterministic Rust Lint has passed!
-                    if !db.get_lint(&sc.id, lang)?.map(|l| l.passed).unwrap_or(false) {
+                    let Some(lint) = db.get_lint(&sc.id, lang)?.filter(|l| l.passed) else {
                         continue;
-                    }
+                    };
                     if db.get_step3(&sc.id, lang)?.is_some() {
                         continue;
                     }
-                    let prompt = build_step3_prompt(sc, &ctx, &s1, &s2, lang);
+                    let mut prompt = build_step3_prompt(sc, &ctx, &s1, &s2, lang)
+                        .with_style_warnings(&lint);
+                    if let Some(notes) = db.editorial::<String>(&gt_context::blind_key(&s2))? {
+                        prompt.user_prompt.push_str(&format!("\nBlind reader observations to verify against source: {notes:?}"));
+                    } else if knowledge.editorial.blind_review {
+                        continue;
+                    }
                     let cid = format!("step3|{}|{}", sc.id, lang.as_str());
                     let line = build_batch_jsonl_line(&cid, provider, model, &prompt, 2048);
                     writeln!(file, "{}", serde_json::to_string(&line)?)?;
@@ -519,7 +531,7 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
             let patched: BTreeMap<String, String> =
                 serde_json::from_value(val["lines"].clone()).unwrap_or_default();
             for (k, v) in patched {
-                if s2.lines.contains_key(&k) {
+                if overflow_issues.iter().any(|issue| issue.line_id == k) && s2.lines.contains_key(&k) {
                     s2.lines.insert(k, v);
                     lines_shortened += 1;
                 }

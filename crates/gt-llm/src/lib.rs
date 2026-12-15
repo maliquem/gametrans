@@ -147,7 +147,7 @@ mod tests {
                 *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
                 let body = serde_json::json!({
                     "choices": [{
-                        "message": { "content": "{\"lines\": {\"L2\": \"New Quest\"}}" }
+                        "message": { "content": "{\"lines\": {\"L1\": \"Unrequested\", \"L2\": \"New Quest\"}}" }
                     }]
                 })
                 .to_string();

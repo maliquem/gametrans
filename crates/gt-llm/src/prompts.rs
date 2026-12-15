@@ -11,11 +11,28 @@ pub struct BuiltPrompt {
     pub user_prompt: String,
 }
 
+impl BuiltPrompt {
+    pub fn with_style_warnings(mut self, lint: &LintReport) -> Self {
+        if !lint.style_warnings.is_empty() {
+            self.user_prompt.push_str(
+                "\nSTYLE FLAGS: Check in context. A deliberate character tic or inflection may be justified.\n",
+            );
+            for issue in &lint.style_warnings {
+                self.user_prompt.push_str(&format!(
+                    "- [{}] {}: {}\n",
+                    issue.line_id, issue.code, issue.message
+                ));
+            }
+        }
+        self
+    }
+}
+
 fn cjk_playbook(lang: SourceLang) -> &'static str {
     match lang {
         SourceLang::Ja => {
             "JAPANESE (JA) SPECIALIZATION:\n\
-            - Resolve zero-anaphora (omitted subjects, objects, addressees) explicitly per line.\n\
+            - Check omitted subjects, objects and addressees against the surrounding turns.\n\
             - Decode keigo tiers (sonkeigo/kenjougo/teineigo/tameguchi/cold ironic keigo) into emotional distance & syntax — never mechanical sir/ma'am.\n\
             - Track first/second-person pronouns (ore/boku/watashi/atashi/washi/sessha/omae/kisama) and yakuwarigo/dialects (Kansai-ben, archaic).\n\
             - Unpack giongo/gitaigo onomatopoeia, dry nominal fragments, ellipses, aizuchi, furigana/ateji double meanings, and dajare puns."
@@ -37,18 +54,32 @@ fn cjk_playbook(lang: SourceLang) -> &'static str {
     }
 }
 
-fn format_scene_lines(scene: &Scene) -> String {
-    let mut s = String::new();
-    for l in &scene.lines {
-        let sp = l.speaker_id.as_deref().unwrap_or("NARRATOR");
-        let limits = match (l.max_px, l.max_lines) {
-            (Some(px), Some(ml)) => format!(" [box={} max_px={px} max_lines={ml}]", l.box_index),
-            (Some(px), None) => format!(" [box={} max_px={px}]", l.box_index),
-            _ => format!(" [box={}]", l.box_index),
-        };
-        s.push_str(&format!("{} ({sp}){limits}: {}\n", l.line_id, l.source));
+fn source_line(line: &gt_core::SceneLine) -> String {
+    let speaker = line.speaker_id.as_deref().unwrap_or("UNSPECIFIED");
+    let mut info = format!("{} ({speaker}) [box={}", line.line_id, line.box_index);
+    if let Some(px) = line.max_px {
+        info.push_str(&format!(" max_px={px}"));
     }
-    s
+    if let Some(n) = line.max_lines {
+        info.push_str(&format!(" max_lines={n}"));
+    }
+    if let Some(notes) = &line.notes {
+        info.push_str(&format!(" notes={notes:?}"));
+    }
+    format!("{info}]: {}\n", line.source)
+}
+
+fn format_scene_lines(scene: &Scene) -> String {
+    scene.lines.iter().map(source_line).collect()
+}
+
+pub fn analysis_direction(lang: SourceLang) -> String {
+    format!(
+        "{}\nRecord changes in address, intent, register or subtext by line_id in cjk_notes. \
+        Use the exact speaker_id for addressee when known. Leave uncertain subjects or listeners null \
+        and describe the ambiguity in subtext. Preserve deliberate omissions and reveal timing in invariants.",
+        cjk_playbook(lang)
+    )
 }
 
 /// Step 1 — Fidelity, CJK Structural Analysis, Emotional Beats & Invariants (runs once for EN + PT-BR).
@@ -65,7 +96,7 @@ pub fn build_step1_prompt(
         GAME BIBLE CORE:\n{}\n\
         Return ONLY valid JSON matching:\n\
         {{\"summary\":\"...\",\"tone_profile\":\"e.g. dry_comedy -> sudden_dread\",\"beats\":[{{\"start_line_id\":\"L1\",\"end_line_id\":\"L3\",\"mood\":\"...\",\"pacing_hint\":\"...\"}}],\"invariants\":[\"...\"],\"cjk_notes\":[{{\"line_id\":\"L1\",\"resolved_subject\":\"...\",\"addressee\":\"...\",\"register_level\":\"...\",\"register_shift\":null,\"idiom_or_pun\":null,\"subtext\":\"...\"}}]}}",
-        cjk_playbook(source_lang),
+        analysis_direction(source_lang),
         ctx.cacheable_bible_core
     );
 
@@ -88,7 +119,10 @@ pub fn build_step1_prompt(
     if !ctx.matched_glossary.is_empty() {
         user.push_str("MATCHED GLOSSARY:\n");
         for g in &ctx.matched_glossary {
-            user.push_str(&format!("- {} => EN:'{}' | PT-BR:'{}' ({})\n", g.source, g.en, g.pt_br, g.notes));
+            user.push_str(&format!(
+                "- {} => EN:'{}' | PT-BR:'{}' ({})\n",
+                g.source, g.en, g.pt_br, g.notes
+            ));
         }
     }
     if !ctx.active_voices.is_empty() {
@@ -96,7 +130,13 @@ pub fn build_step1_prompt(
         for v in &ctx.active_voices {
             user.push_str(&format!(
                 "- {} (EN:'{}'/PT:'{}'): pronouns={}, formality={}, cadence={}, notes={}\n",
-                v.speaker_id, v.display_name_en, v.display_name_pt, v.pronouns_cjk, v.formality, v.cadence, v.notes
+                v.speaker_id,
+                v.display_name_en,
+                v.display_name_pt,
+                v.pronouns_cjk,
+                v.formality,
+                v.cadence,
+                v.notes
             ));
         }
     }
@@ -135,35 +175,88 @@ pub fn build_step2_prompt(
     lang: TargetLang,
     delta_lint: Option<&LintReport>,
 ) -> BuiltPrompt {
-    let lang_directive = match lang {
-        TargetLang::En => {
-            "TARGET LANGUAGE: ENGLISH (PRIMARY).\n\
-            Write publication-grade, natural, actable English dialogue and prose (think Vagrant Story / Tactics Ogre / 8-4 / XSEED).\n\
-            Elevate dry or telegraphic CJK phrasing into vivid, rhythmically sharp English that sounds natively written, NEVER translated.\n\
-            Vary sentence length and cadence across comedy, tension, intimacy, and tragedy — zero flat AI monotony, zero AI clichés."
-        }
-        TargetLang::PtBr => {
-            "TARGET LANGUAGE: PORTUGUESE (PT-BR — DIRECT FROM ORIGINAL CJK, NOT A CALQUE OF ENGLISH).\n\
-            Write natural, rich, expressive Brazilian Portuguese prose and dialogue with living rhythm and voice contrast.\n\
-            Leverage Portuguese register tools (tu/você/senhor, verbal nuance, rhythm) to mirror CJK register shifts.\n\
-            Zero 'tradutês', zero AI clichés, zero flat monotony across comedy vs. drama."
-        }
-    };
-
+    let direction = editorial_direction(lang);
     let system_cacheable = format!(
-        "You are an Elite Literary Game Localizer (Step 2 — Localization).\n\
-        {lang_directive}\n\n\
-        ELEVATION CONTRACT:\n\
-        1. INVIOLABLE: Never violate Step 1 invariants, facts, foreshadowing, irony direction, or who knows what.\n\
-        2. ELEVATE: Rewrite dry/repetitive CJK lines with natural spoken cadence (table-read quality), strong verbs, distinct character voices, and crisp comedic/dramatic timing.\n\
-        3. PACING: Respect text-box boundaries (`box=N`) — never spoil a punchline or reveal in an earlier box.\n\
-        4. ANTI-MONOTONY: Match every beat shift from Step 1 (`beats`); let comedy snap and tragedy breathe without generic melodrama.\n\
-        5. TECHNICAL: Preserve 100% of tags/placeholders verbatim and honor every locked Glossary/Series term.\n\n\
+        "You are a game script localizer (Step 2). Write in {} directly from the CJK original.\n\
+        {direction}\n\
+        Return every requested line_id exactly once. Preserve tags and placeholders verbatim.\n\
+        Note any unresolved ambiguity or justified glossary variation in translator_notes.\n\n\
         GAME BIBLE CORE:\n{}\n\
         Return ONLY valid JSON: {{\"lines\":{{\"L001\":\"...\"}},\"translator_notes\":\"...\"}}",
+        lang.display_name(),
         ctx.cacheable_bible_core
     );
 
+    let mut user = editorial_context(scene, ctx, step1, lang);
+    if let Some(lint) = delta_lint {
+        user.push_str("\nDELTA REPAIR MODE — FIX ONLY THESE FAILING LINES (KEEP ALL OTHER LINES UNCHANGED):\n");
+        for err in &lint.hard_errors {
+            user.push_str(&format!(
+                "- [{}] {}: {} (hint: {:?})\n",
+                err.line_id, err.code, err.message, err.suggestion
+            ));
+        }
+        user.push_str("\nSOURCE LINES TO REPAIR:\n");
+        for l in &scene.lines {
+            if lint.failing_line_ids.contains(&l.line_id) {
+                user.push_str(&source_line(l));
+            }
+        }
+    } else {
+        user.push_str("\nSOURCE LINES:\n");
+        user.push_str(&format_scene_lines(scene));
+    }
+
+    BuiltPrompt {
+        system_cacheable,
+        user_prompt: user,
+    }
+}
+
+pub fn build_revision_prompt(
+    scene: &Scene,
+    ctx: &SurgicalContextPack,
+    step1: &Step1Fidelity,
+    draft: &Step2Localization,
+    audit: &Step3Audit,
+) -> BuiltPrompt {
+    let mut prompt = build_step2_prompt(scene, ctx, step1, draft.target_lang, None);
+    prompt.user_prompt.push_str(&format!(
+        "\nPREVIOUS DRAFT: {:?}\nTRANSLATOR NOTES: {:?}\nEDITOR: {}\nISSUES: {:?}\n\
+        Revise the rejected draft. Resolve blocking issues in context, preserve unaffected lines \
+        verbatim and return the complete line map.\n",
+        draft.lines, draft.translator_notes, audit.summary, audit.issues
+    ));
+    prompt
+}
+
+/// Shared by MCP agents, writers, auditors and tie-breakers.
+pub fn editorial_direction(lang: TargetLang) -> String {
+    let local = match lang {
+        TargetLang::En => {
+            "Use idiomatic spoken English. Let contractions, syntax and forms of address carry distance or intimacy. Avoid invented accents."
+        }
+        TargetLang::PtBr => {
+            "Write directly in Brazilian Portuguese. Choose forms of address (tu, você, o senhor, a senhora), pronouns and contractions by relationship and setting. Avoid English syntax and indiscriminate slang."
+        }
+    };
+    format!(
+        "{local}\n\
+        Read the exchange aloud in order. Give each speaker a distinct rhythm and vocabulary. \
+        Use signature lines as examples, never as a quota for catchphrases.\n\
+        Keep deliberate dryness, repetition, hesitation, silence and changes in register. \
+        Preserve ambiguity, irony and who knows what. Never add explanations or move a reveal across boxes.\n\
+        Follow the Bible, arc relationships and locked or series terms. Weigh other terms in context. \
+        Keep UI labels concise and functional."
+    )
+}
+
+fn editorial_context(
+    scene: &Scene,
+    ctx: &SurgicalContextPack,
+    step1: &Step1Fidelity,
+    lang: TargetLang,
+) -> String {
     let mut user = format!(
         "SCENE: {} -> TARGET: {}\nSTEP 1 SUMMARY: {}\nTONE PROFILE: {}\n",
         scene.id,
@@ -171,6 +264,26 @@ pub fn build_step2_prompt(
         step1.summary,
         step1.tone_profile
     );
+    user.push_str(&format!(
+        "SOURCE: {} | CATEGORY: {} | ARC: {} | ARC TONE: {}\n",
+        step1.source_lang.as_str(),
+        scene.category.as_str(),
+        ctx.arc_id.as_deref().unwrap_or("default"),
+        ctx.arc_tone.as_deref().unwrap_or("")
+    ));
+    if let Some(prev) = &ctx.prev_scene_tail {
+        user.push_str(&format!(
+            "PRECEDING SCENE (check continuity before relying on it): {:?} {:?}\n",
+            prev.summary, prev.last_lines
+        ));
+    }
+    for turn in ctx.approved_memory.iter().filter(|turn| turn.lang == lang) {
+        user.push_str(&format!("APPROVED EARLIER TURN [{}] {}: {} => {}\n",
+            turn.scene_id, turn.speaker, turn.source, turn.text));
+    }
+    for variant in ctx.variants.iter().filter(|v| v.lang == lang) {
+        user.push_str(&format!("APPROVED ALTERNATIVES for {}: {:?}\n", variant.source, variant.forms));
+    }
     if !step1.beats.is_empty() {
         user.push_str("EMOTIONAL BEATS:\n");
         for b in &step1.beats {
@@ -191,17 +304,26 @@ pub fn build_step2_prompt(
         for n in &step1.cjk_notes {
             user.push_str(&format!(
                 "- {}: subj={:?} to={:?} reg={:?} shift={:?} idiom={:?} subtext={:?}\n",
-                n.line_id, n.resolved_subject, n.addressee, n.register_level, n.register_shift, n.idiom_or_pun, n.subtext
+                n.line_id,
+                n.resolved_subject,
+                n.addressee,
+                n.register_level,
+                n.register_shift,
+                n.idiom_or_pun,
+                n.subtext
             ));
         }
     }
     if !ctx.matched_gold_samples.is_empty() {
-        user.push_str("APPROVED GOLD SAMPLES (THIS GAME'S UNIQUE LITERARY DNA):\n");
+        user.push_str("APPROVED STYLE EXAMPLES:\n");
         for gs in &ctx.matched_gold_samples {
             let gold = match lang {
                 TargetLang::En => &gs.en_gold,
                 TargetLang::PtBr => &gs.pt_br_gold,
             };
+            if gold.trim().is_empty() {
+                continue;
+            }
             user.push_str(&format!(
                 "- [mood={}] SRC: {} => GOLD({}): {} (why: {})\n",
                 gs.mood_tag,
@@ -213,37 +335,43 @@ pub fn build_step2_prompt(
         }
     }
     if !ctx.matched_glossary.is_empty() {
-        user.push_str("MANDATORY GLOSSARY TERMS:\n");
+        user.push_str("GLOSSARY (locked or series = required, others = preferred):\n");
         for g in &ctx.matched_glossary {
             let t = match lang {
                 TargetLang::En => &g.en,
                 TargetLang::PtBr => &g.pt_br,
             };
+            if t.trim().is_empty() {
+                continue;
+            }
             user.push_str(&format!(
-                "- {} => '{}' (locked={}, scope={:?}, notes={})\n",
-                g.source, t, g.locked_by_user, g.scope, g.notes
+                "- {} (aliases={:?}) => '{}' (locked={}, scope={:?}, notes={})\n",
+                g.source, g.aliases, t, g.locked_by_user, g.scope, g.notes
             ));
         }
     }
     if !ctx.active_voices.is_empty() {
         user.push_str("CHARACTER VOICES (MAKE EACH INSTANTLY RECOGNIZABLE):\n");
         for v in &ctx.active_voices {
-            let sigs = match lang {
-                TargetLang::En => &v.signature_lines_en,
-                TargetLang::PtBr => &v.signature_lines_pt,
+            let (name, sigs) = match lang {
+                TargetLang::En => (&v.display_name_en, &v.signature_lines_en),
+                TargetLang::PtBr => (&v.display_name_pt, &v.signature_lines_pt),
             };
             user.push_str(&format!(
-                "- {} ('{}'/'{}'): formality={}, vocab={}, cadence={}, tics={:?}, en_contractions={:?}, signatures={:?}\n",
+                "- {} ('{name}'): formality={}, vocab={}, cadence={}, tics={:?}, pronouns={}, signatures={sigs:?}, notes={}\n",
                 v.speaker_id,
-                v.display_name_en,
-                v.display_name_pt,
                 v.formality,
                 v.vocabulary,
                 v.cadence,
                 v.verbal_tics,
-                v.uses_en_contractions,
-                sigs
+                v.pronouns_cjk,
+                v.notes
             ));
+            if lang == TargetLang::En
+                && let Some(use_them) = v.uses_en_contractions
+            {
+                user.push_str(&format!("  EN contractions: {use_them}\n"));
+            }
         }
     }
     if !ctx.active_relations.is_empty() {
@@ -266,42 +394,17 @@ pub fn build_step2_prompt(
                 TargetLang::En => &cb.canonical_en,
                 TargetLang::PtBr => &cb.canonical_pt_br,
             };
-            user.push_str(&format!(
-                "- [{:?}] echo canonical='{}' ({})\n",
-                cb.kind, canon, cb.notes
-            ));
-        }
-    }
-
-    if let Some(lint) = delta_lint {
-        user.push_str("\nDELTA REPAIR MODE — FIX ONLY THESE FAILING LINES (KEEP ALL OTHER LINES UNCHANGED):\n");
-        for err in &lint.hard_errors {
-            user.push_str(&format!(
-                "- [{}] {}: {} (hint: {:?})\n",
-                err.line_id, err.code, err.message, err.suggestion
-            ));
-        }
-        for warn in &lint.style_warnings {
-            user.push_str(&format!(
-                "- [WARN {}] {}: {}\n",
-                warn.line_id, warn.code, warn.message
-            ));
-        }
-        user.push_str("\nSOURCE LINES TO REPAIR:\n");
-        for l in &scene.lines {
-            if lint.failing_line_ids.contains(&l.line_id) {
-                user.push_str(&format!("{} ({:?}): {}\n", l.line_id, l.speaker_id, l.source));
+            if canon.trim().is_empty() {
+                continue;
             }
+            user.push_str(&format!(
+                "- [{:?}] triggers={:?} echo canonical='{}' ({})\n",
+                cb.kind, cb.trigger_phrases, canon, cb.notes
+            ));
         }
-    } else {
-        user.push_str("\nSOURCE LINES:\n");
-        user.push_str(&format_scene_lines(scene));
     }
 
-    BuiltPrompt {
-        system_cacheable,
-        user_prompt: user,
-    }
+    user
 }
 
 /// Step 3 — Technical & Fidelity Auditor (runs AFTER 0-token Rust Lint passes).
@@ -313,39 +416,21 @@ pub fn build_step3_prompt(
     lang: TargetLang,
 ) -> BuiltPrompt {
     let system_cacheable = format!(
-        "You are a Strict Localization Auditor (Step 3 — Fidelity, Voice & Consistency).\n\
-        Deterministic tags/VWF/glossary checks already passed in Rust. Focus strictly on:\n\
-        1. Semantic fidelity against Step 1 invariants & CJK register shifts.\n\
-        2. Character voice distinction and beat-by-beat emotional accuracy (zero monotony).\n\
-        3. Publication-grade naturalness in {} (zero tradutês, zero generic AI voice).\n\
-        Set `has_real_conflict: true` ONLY if there is an irreconcilable semantic vs. literary conflict requiring Step 4 blind 3-vote tie-breaking.\n\n\
+        "You are the localization editor for {} (Step 3).\n{}\n\
+        Compare the source to the draft independently. Check the whole exchange, then each turn \
+        against the voice profile, relationship, timing, terminology and register shifts.\n\
+        For each issue cite the line_id, the evidence and a concrete revision in the target language. \
+        Mark preferences as nonblocking. Reject if any issue blocks approval. \
+        Flag has_real_conflict only for irreconcilable fidelity vs. style conflicts.\n\n\
         GAME BIBLE CORE:\n{}\n\
         Return ONLY valid JSON: {{\"approved\":true,\"has_real_conflict\":false,\"issues\":[{{\"line_id\":\"L1\",\"kind\":\"fidelity|voice|tone|style\",\"detail\":\"...\",\"blocks_approval\":false}}],\"summary\":\"...\"}}",
         lang.display_name(),
+        editorial_direction(lang),
         ctx.cacheable_bible_core
     );
 
-    let mut user = format!(
-        "SCENE: {} ({})\nTONE: {}\nINVARIANTS: {:?}\n\nSIDE-BY-SIDE:\n",
-        scene.id,
-        lang.as_str(),
-        step1.tone_profile,
-        step1.invariants
-    );
-    for l in &scene.lines {
-        let tr = step2
-            .lines
-            .get(&l.line_id)
-            .map(|s| s.as_str())
-            .unwrap_or("<MISSING>");
-        user.push_str(&format!(
-            "{} ({}):\n  SRC: {}\n  DST: {}\n",
-            l.line_id,
-            l.speaker_id.as_deref().unwrap_or("NARRATOR"),
-            l.source,
-            tr
-        ));
-    }
+    let mut user = editorial_context(scene, ctx, step1, lang);
+    append_draft(&mut user, scene, step2);
 
     BuiltPrompt {
         system_cacheable,
@@ -365,33 +450,40 @@ pub fn build_step4_vote_prompt(
     let system_cacheable = format!(
         "You are an Independent Blind Tie-Breaker (Step 4 — 1 of 3 independent votes).\n\
         A real conflict was flagged between Step 1 Fidelity and Step 2 Localization in {}.\n\
+        {}\n\
         Without seeing other voters, decide the definitive highest-craft lines that satisfy BOTH Step 1 invariants AND natural literary prose.\n\n\
         GAME BIBLE CORE:\n{}\n\
         Return ONLY valid JSON: {{\"chosen_lines\":{{\"L001\":\"...\"}},\"rationale\":\"...\"}}",
         lang.display_name(),
+        editorial_direction(lang),
         ctx.cacheable_bible_core
     );
 
-    let mut user = format!(
-        "SCENE: {} ({})\nINVARIANTS: {:?}\nCONFLICT ISSUES: {:?}\n\nCONFLICTING LINES:\n",
-        scene.id,
-        lang.as_str(),
-        step1.invariants,
+    let mut user = editorial_context(scene, ctx, step1, lang);
+    user.push_str(&format!(
+        "CONFLICT ISSUES: {:?}\nReturn only the cited line IDs. Other turns are context.\n",
         step3.issues
-    );
-    let conflict_ids: Vec<&str> = step3.issues.iter().map(|i| i.line_id.as_str()).collect();
-    for l in &scene.lines {
-        if conflict_ids.is_empty() || conflict_ids.contains(&l.line_id.as_str()) {
-            let tr = step2.lines.get(&l.line_id).map(|s| s.as_str()).unwrap_or("");
-            user.push_str(&format!(
-                "{} ({:?}):\n  SRC: {}\n  CURRENT: {}\n",
-                l.line_id, l.speaker_id, l.source, tr
-            ));
-        }
-    }
+    ));
+    append_draft(&mut user, scene, step2);
 
     BuiltPrompt {
         system_cacheable,
         user_prompt: user,
+    }
+}
+
+fn append_draft(user: &mut String, scene: &Scene, draft: &Step2Localization) {
+    if let Some(notes) = &draft.translator_notes {
+        user.push_str(&format!("TRANSLATOR NOTES: {notes}\n"));
+    }
+    user.push_str("\nSIDE-BY-SIDE:\n");
+    for line in &scene.lines {
+        user.push_str(&source_line(line));
+        let text = draft
+            .lines
+            .get(&line.line_id)
+            .map(String::as_str)
+            .unwrap_or("<MISSING>");
+        user.push_str(&format!("  DST: {text}\n"));
     }
 }

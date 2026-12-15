@@ -513,7 +513,7 @@ pub fn lint_scene(
 
         // 4. Glossary & Series-locked term compliance check.
         let hit_terms = match_glossary(&line.source, &knowledge.glossary);
-        let low_target = target.to_lowercase();
+        let low_target = strip_tags(target).to_lowercase();
         for term in hit_terms {
             let expected = match lang {
                 TargetLang::En => term.en.trim(),
@@ -522,7 +522,14 @@ pub fn lint_scene(
             if expected.is_empty() {
                 continue;
             }
-            if !low_target.contains(&expected.to_lowercase()) {
+            let forms = knowledge.editorial.forms(scene, &term.source, lang).collect::<Vec<_>>();
+            let found = std::iter::once(expected).chain(forms.iter().map(|s| s.as_str())).any(|form| {
+                let canonical = form.trim().to_lowercase();
+                !canonical.is_empty() && low_target.match_indices(&canonical).any(|(start, _)| {
+                    word_boundary_ok(&low_target, start, start + canonical.len(), &canonical)
+                })
+            });
+            if !found {
                 let is_hard = term.locked_by_user || term.scope == gt_core::KnowledgeScope::Series;
                 let issue = LintIssue {
                     line_id: line.line_id.clone(),
@@ -542,7 +549,7 @@ pub fn lint_scene(
                         expected,
                         lang.as_str()
                     ),
-                    suggestion: Some(format!("Use canonical term '{expected}' (notes: {}).", term.notes)),
+                    suggestion: Some(format!("Use '{expected}' or approved forms {forms:?} (notes: {}).", term.notes)),
                 };
                 if is_hard {
                     hard_errors.push(issue);

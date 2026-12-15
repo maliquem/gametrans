@@ -379,7 +379,7 @@ pub struct GlossaryEntry {
 }
 
 /// Character voice profile with verifiable traits and signature lines.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceProfile {
     pub speaker_id: String,
     pub display_name_en: String,
@@ -1182,6 +1182,8 @@ pub struct BackupReceipt {
 /// Merged view of Series + Game knowledge (Series locked terms take precedence on conflicts).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergedKnowledge {
+    #[serde(default)]
+    pub editorial: EditorialSettings,
     pub series_name: Option<String>,
     pub bible: BibleData,
     pub glossary: Vec<GlossaryEntry>,
@@ -1189,6 +1191,35 @@ pub struct MergedKnowledge {
     pub relations: Vec<RelationEdge>,
     pub gold_samples: Vec<GoldSample>,
     pub callbacks: Vec<CallbackEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditorialSettings {
+    #[serde(default)]
+    pub parents: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub variants: Vec<TermVariant>,
+    #[serde(default)]
+    pub blind_review: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TermVariant {
+    pub source: String,
+    pub lang: TargetLang,
+    pub forms: Vec<String>,
+    pub arc_id: Option<String>,
+    pub scene_id: Option<String>,
+}
+
+impl EditorialSettings {
+    pub fn forms<'a>(&'a self, scene: &'a Scene, source: &'a str, lang: TargetLang) -> impl Iterator<Item=&'a String> {
+        self.variants.iter().filter(move |v| {
+            v.source == source && v.lang == lang
+                && v.arc_id.as_deref().is_none_or(|arc| scene.arc_id.as_deref().unwrap_or("default") == arc)
+                && v.scene_id.as_ref().is_none_or(|id| id == &scene.id)
+        }).flat_map(|v| &v.forms)
+    }
 }
 
 /// Sliding-window crutch usage entry stored per scene/lang for cross-scene repetition detection.

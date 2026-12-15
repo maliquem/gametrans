@@ -254,7 +254,50 @@ fn end_to_end_series_mcp_pipeline_html_and_prisma_backup() {
     );
     assert_eq!(s2_pt["lint"]["passed"], true);
 
-    for (id, lang) in [(8u64, "en"), (9u64, "pt-BR")] {
+    // A rejection must reach the next writer with the right draft and language.
+    let mut audit = json!({
+        "scene_id":"op_01", "target_lang":"pt-BR", "approved":false,
+        "has_real_conflict":false, "model_used":"test", "summary":"Tom",
+        "issues":[{"line_id":"L2","kind":"voice","detail":"Preservar a provocação.",
+                   "blocks_approval":true}]
+    });
+    call_tool(&mut rpc, 71, "scene_submit_step",
+        json!({"project_dir":pdir,"step":"step3","payload":audit}));
+    let retry = call_tool(&mut rpc, 72, "scene_next",
+        json!({"project_dir":pdir,"target_lang":"pt-BR"}));
+    assert_eq!(retry["next_step"], "step2");
+    assert_eq!(retry["previous_audit"]["issues"][0]["detail"], "Preservar a provocação.");
+    let mut draft = retry["previous_step2"].clone();
+    assert_eq!(draft["lines"]["L2"], "Calma, %s... não precisa perder a cabeça.");
+    draft["lines"]["L2"] = json!("Que pressa é essa, %s?");
+    call_tool(&mut rpc, 73, "scene_submit_step",
+        json!({"project_dir":pdir,"step":"step2","payload":draft}));
+
+    // A tie-break cannot install a rewrite that loses a placeholder.
+    audit["has_real_conflict"] = json!(true);
+    call_tool(&mut rpc, 74, "scene_submit_step",
+        json!({"project_dir":pdir,"step":"step3","payload":audit}));
+    let vote = |text: &str| {
+        let votes: Vec<_> = ["writer_1","writer_2","master"].iter().map(|role| {
+            json!({"voter_role":role,"model_used":"test","chosen_lines":{"L2":text},"rationale":"tone"})
+        }).collect();
+        json!({"project_dir":pdir,"step":"step4","payload":{
+            "scene_id":"op_01","target_lang":"pt-BR","votes":votes,"winning_lines":{"L2":text}
+        }})
+    };
+    let bad = rpc(json!({"jsonrpc":"2.0","id":75,"method":"tools/call","params":{
+        "name":"scene_submit_step","arguments":vote("Que pressa!")
+    }}));
+    assert!(bad.to_string().contains("TAG_MISMATCH"), "{bad}");
+    let pending = call_tool(&mut rpc, 76, "scene_next",
+        json!({"project_dir":pdir,"target_lang":"pt-BR"}));
+    assert_eq!(pending["next_step"], "step4");
+    assert_eq!(pending["step2"]["lines"]["L2"], draft["lines"]["L2"]);
+    let resolved = call_tool(&mut rpc, 77, "scene_submit_step", vote("Está com pressa, %s?"));
+    assert_eq!(resolved["state"], "reviewed");
+
+    {
+        let (id, lang) = (8u64, "en");
         let s3 = call_tool(
             &mut rpc,
             id,
@@ -1194,13 +1237,15 @@ reserved_ranges = []
     assert_eq!(dv_v["passed"], true, "{dv_v}");
     assert_eq!(dv_v["sectors_checked_ecc"], 22);
 
-    // 9. tools/list reports all 44 tools; unknown target_ids & xdelta self-overwrite rejected.
+    // 9. Check the editorial tool alongside insertion and disc safety.
     let bad_t = rpc(json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR","target_ids":"nope"}}}));
     assert_eq!(bad_t["result"]["isError"], true);
     let bad_xd = rpc(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"disc_pack","arguments":{"action":"xdelta","source_image":disc_p.to_str().unwrap(),"modified_image":disc_p.to_str().unwrap(),"patch_path":disc_p.to_str().unwrap()}}}));
     assert_eq!(bad_xd["result"]["isError"], true);
     let tl = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}));
-    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 44);
+    let tools=tl["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(),45);
+    assert!(tools.iter().any(|t|t["name"]=="editorial"));
 
     drop(stdin);
     let _ = child.wait();
