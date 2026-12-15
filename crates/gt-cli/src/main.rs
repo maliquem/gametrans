@@ -152,6 +152,9 @@ enum Cmd {
         out_dir: Option<PathBuf>,
         #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         auto_backup: bool,
+        /// Also export drafts and rejected scenes (by default only reviewed ones go out).
+        #[arg(long)]
+        include_drafts: bool,
     },
     /// Manually trigger deduplicated BLAKE3 backup pack to Prisma -> Google Drive.
     Backup {
@@ -709,7 +712,8 @@ async fn run_main() -> Result<()> {
             project_dir,
             out_dir,
             auto_backup,
-        } => ops::op_export_translation_pack(&project_dir, out_dir.as_deref(), auto_backup)?,
+            include_drafts,
+        } => ops::op_export_translation_pack(&project_dir, out_dir.as_deref(), auto_backup, include_drafts)?,
         Cmd::Backup {
             project_dir,
             kind,

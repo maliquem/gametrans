@@ -281,7 +281,8 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("auto_backup_prisma")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            ops::op_export_translation_pack(pdir, out, auto_bk)
+            let drafts = args.get("include_drafts").and_then(|v| v.as_bool()).unwrap_or(false);
+            ops::op_export_translation_pack(pdir, out, auto_bk, drafts)
         }
         "backup_sync" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -1102,13 +1103,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_translation_pack",
-            "description": "Export finalized EN & PT-BR translation packs + Markdown docs and automatically trigger Google Drive backup via Prisma.",
+            "description": "Export EN & PT-BR translation packs (reviewed and audited scenes only; the others are listed in left_out) + Markdown docs and automatically trigger Google Drive backup via Prisma.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_dir": {"type":"string"},
                     "out_dir": {"type":"string"},
-                    "auto_backup_prisma": {"type":"boolean"}
+                    "auto_backup_prisma": {"type":"boolean"},
+                    "include_drafts": {"type":"boolean", "description":"Also export drafts and rejected scenes. Default false."}
                 },
                 "required": ["project_dir"]
             }

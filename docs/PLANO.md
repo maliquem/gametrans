@@ -3,7 +3,6 @@
 Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (46 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
 Estado: Fases 0–5 concluídas (incluindo Undub/FMV e inserção ocidental com perfis por jogo, `.tbl`/DTE/MTE, empacotamento de fontes e `disc_pack`).
 Próximo passo: ela testa uma cópia do branch `correcoes-revisao`; com o OK dela, juntar ao `main` e atualizar `~/.cargo/bin/gametrans.exe`.
-Decisão dela pendente: `export_translation_pack` inclui rascunhos e cenas recusadas; recomendado exportar só as revisadas, com opção para rascunhos.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
 
@@ -66,6 +65,7 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 - `vwf_shorten_overflows`: `review_again` lista as cenas aprovadas que mudaram.
 - OCR: layouts já lidos são pulados, mesmo depois de extrair de novo; `force=true` relê e paga de novo.
 - OCR: cada leitura paga é salva na hora.
+- Exportação (decisão dela, 2026-12-15): `export_translation_pack` leva só cenas revisadas ou auditadas; `left_out` lista as outras; `include_drafts=true` (CLI: `--include-drafts`) inclui tudo.
 - Conferência de texturas: o TSV tem a coluna `imagem`; linha sem ela, de imagem que mudou ou de outro idioma vai para `ignored_rows`.
 - Backup `full`: pasta `.gametrans` inteira, documentos, `dist` e série.
 - Backup `textures`: banco e tudo o que foi pago ou traduzido em `.gametrans/textures`; fica fora só o que `tex_extract` recria.

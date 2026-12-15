@@ -752,10 +752,12 @@ pub fn op_review_editorial_html(
 }
 
 /// Export finalized translation packs (EN & PT-BR JSON + Markdown docs) and auto-backup via Prisma!
+/// Only reviewed or audited scenes go out, unless `include_drafts`; the others come back in `left_out`.
 pub fn op_export_translation_pack(
     project_dir: &Path,
     out_dir: Option<&Path>,
     auto_backup_prisma: bool,
+    include_drafts: bool,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let meta = db.get_meta()?;
@@ -766,14 +768,28 @@ pub fn op_export_translation_pack(
 
     let scenes = db.list_scenes()?;
     let mut exported_files = Vec::new();
+    let mut exported_scenes = BTreeMap::new();
+    let mut left_out = BTreeMap::new();
 
     for &lang in &meta.target_langs {
         let mut by_scene = BTreeMap::new();
+        let mut drafts = Vec::new();
         for sc in &scenes {
-            if let Some(s2) = db.get_step2(&sc.id, lang)? {
+            let Some(s2) = db.get_step2(&sc.id, lang)? else {
+                continue;
+            };
+            let reviewed = matches!(
+                sc.state_by_lang.get(&lang),
+                Some(SceneState::Reviewed | SceneState::Audited)
+            );
+            if reviewed || include_drafts {
                 by_scene.insert(sc.id.clone(), s2.lines);
+            } else {
+                drafts.push(sc.id.clone());
             }
         }
+        exported_scenes.insert(lang.as_str(), by_scene.len());
+        left_out.insert(lang.as_str(), drafts);
         let file_path = export_root.join(format!("{}_{}.json", meta.slug, lang.as_str()));
         fs::write(&file_path, serde_json::to_string_pretty(&by_scene)?)?;
         exported_files.push(file_path.to_string_lossy().into_owned());
@@ -826,6 +842,8 @@ pub fn op_export_translation_pack(
     Ok(json!({
         "export_dir": export_root.to_string_lossy(),
         "exported_files": exported_files,
+        "exported_scenes": exported_scenes,
+        "left_out": left_out,
         "docs_synced": docs,
         "prisma_backup": backup
     }))
@@ -1016,6 +1034,24 @@ mod tests {
         assert!(op_batch_run(dir.path(), "run", None, 1).await.is_err());
         let rep = op_batch_run(dir.path(), "run", None, 1).await.unwrap();
         assert_eq!(rep["results"][0]["scene_id"], "s2", "{rep}");
+    }
+
+    #[tokio::test]
+    async fn export_leaves_drafts_out_unless_asked() {
+        const REJECTED: &str =
+            r#"{"approved":false,"has_real_conflict":false,"issues":[],"summary":"tone"}"#;
+        let (url, _) = mock_api(vec![STEP1, STEP2, STEP3, STEP1, STEP2, REJECTED]).await;
+        let dir = project(&url, true);
+        op_batch_run(dir.path(), "run", None, 2).await.unwrap();
+        let export = |drafts| {
+            let rep = op_export_translation_pack(dir.path(), None, false, drafts).unwrap();
+            let pack: BTreeMap<String, Value> =
+                serde_json::from_str(&fs::read_to_string(rep["exported_files"][0].as_str().unwrap()).unwrap())
+                    .unwrap();
+            (pack.into_keys().collect::<Vec<_>>(), rep["left_out"]["en"].clone())
+        };
+        assert_eq!(export(false), (vec!["s1".to_string()], json!(["s2"])));
+        assert_eq!(export(true), (vec!["s1".to_string(), "s2".to_string()], json!([])));
     }
 
     #[tokio::test]

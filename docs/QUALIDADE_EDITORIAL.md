@@ -41,7 +41,7 @@ Reserve cenas inéditas, fora das Cenas-Farol. Compare duas versões anônimas p
 | Continuidade | Nomes, formas de tratamento e ecos narrativos em relação às cenas anteriores. |
 | Ritmo e caixa | Pausas, corte da piada, limite de linhas e espaço para variáveis. |
 
-Conte separadamente erros de sentido, revelações antecipadas e violações de termos obrigatórios. Uma preferência de estilo não compensa esses defeitos. Antes da entrega, confira o estado de todas as cenas e rode `text_lint` nos dois idiomas. A exportação de tradução também inclui rascunhos.
+Conte separadamente erros de sentido, revelações antecipadas e violações de termos obrigatórios. Uma preferência de estilo não compensa esses defeitos. Antes da entrega, confira o estado de todas as cenas e rode `text_lint` nos dois idiomas. A exportação de tradução leva só as cenas revisadas ou auditadas e lista as demais em `left_out`. Para incluir rascunhos, use `include_drafts`.
 
 ## Como usar a ferramenta editorial
 
