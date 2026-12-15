@@ -9,7 +9,7 @@ mod ops;
 mod tex_ops;
 
 use anyhow::{Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use gt_core::{BackupKind, SourceLang, TargetLang};
 use serde_json::json;
 use std::path::PathBuf;
@@ -94,6 +94,9 @@ enum Cmd {
     Estimate {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
+        /// Approve spending API credit on this project. Paid commands refuse to run without it.
+        #[arg(long)]
+        approve: bool,
     },
     /// Compile surgical context pack for one scene and print token savings.
     Context {
@@ -146,7 +149,7 @@ enum Cmd {
         project_dir: PathBuf,
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         auto_backup: bool,
     },
     /// Manually trigger deduplicated BLAKE3 backup pack to Prisma -> Google Drive.
@@ -174,7 +177,7 @@ enum Cmd {
         project_dir: PathBuf,
         #[arg(long)]
         source: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         carve: bool,
         #[arg(long)]
         container_profile: Option<PathBuf>,
@@ -187,14 +190,17 @@ enum Cmd {
     TexOcr {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         stage2_vision: bool,
         #[arg(long, default_value_t = 0.82)]
         min_confidence: f32,
         #[arg(long, default_value_t = 200)]
         max_stage2: usize,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         ingest_scenes: bool,
+        /// Read again what was already read (pays for Stage 2 again).
+        #[arg(long)]
+        force: bool,
     },
     /// Recreate texture layouts via 3-tier hybrid engine (tier1_rust | tier2_aistudio | tier3_next_job | tier3_submit).
     TexRecreate {
@@ -270,9 +276,9 @@ enum Cmd {
         lang: Option<String>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         require_approved: bool,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         auto_backup: bool,
         #[arg(long, default_value = "emulator")]
         target_runtime: String,
@@ -368,7 +374,7 @@ enum Cmd {
         wave_index: u32,
         #[arg(long, default_value = "antigravity_workflow")]
         provider: String,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         auto_ingest: bool,
         #[arg(long, default_value_t = 800)]
         delay_ms: u64,
@@ -665,7 +671,7 @@ async fn run_main() -> Result<()> {
             max_excerpts,
         } => serde_json::to_value(ops::op_project_sample(&project_dir, max_excerpts)?)?,
         Cmd::Status { project_dir } => ops::op_project_status(&project_dir)?,
-        Cmd::Estimate { project_dir } => ops::op_cost_estimate(&project_dir)?,
+        Cmd::Estimate { project_dir, approve } => ops::op_cost_estimate(&project_dir, approve)?,
         Cmd::Context {
             project_dir,
             scene_id,
@@ -737,6 +743,7 @@ async fn run_main() -> Result<()> {
             min_confidence,
             max_stage2,
             ingest_scenes,
+            force,
         } => {
             tex_ops::op_tex_ocr_run(
                 &project_dir,
@@ -744,6 +751,7 @@ async fn run_main() -> Result<()> {
                 min_confidence,
                 max_stage2,
                 ingest_scenes,
+                force,
             )
             .await?
         }
@@ -1199,4 +1207,30 @@ async fn run_main() -> Result<()> {
 
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_that_start_on_can_be_turned_off() {
+        for (cmd, flag) in [
+            ("export", "--auto-backup"),
+            ("tex-extract", "--carve"),
+            ("tex-ocr", "--stage2-vision"),
+            ("tex-ocr", "--ingest-scenes"),
+            ("tex-export", "--require-approved"),
+            ("tex-export", "--auto-backup"),
+            ("tex-upscale-run-wave", "--auto-ingest"),
+        ] {
+            let off = format!("{flag}=false");
+            let matches = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(["gametrans", cmd, off.as_str()])
+                .unwrap_or_else(|e| panic!("{cmd} {off}: {e}"));
+            let id = flag.trim_start_matches('-').replace('-', "_");
+            assert!(!matches.subcommand().unwrap().1.get_one::<bool>(&id).unwrap());
+            Cli::try_parse_from(["gametrans", cmd, flag]).unwrap_or_else(|e| panic!("{cmd} {flag}: {e}"));
+        }
+    }
 }

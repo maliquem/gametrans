@@ -1,4 +1,4 @@
-use crate::ops::{load_lint_config, project_db_path, providers_cfg_path};
+use crate::ops::{ensure_cost_approved, load_lint_config, project_db_path, providers_cfg_path};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use gt_core::{
@@ -7,7 +7,7 @@ use gt_core::{
     TileReusePolicy, UpscaleEngine,
 };
 use gt_llm::{
-    ProvidersConfig, invoke_image_edit, invoke_image_edit_with_opts, shorten_vwf_overflows,
+    ProvidersConfig, http_client, invoke_image_edit, invoke_image_edit_with_opts, shorten_vwf_overflows,
 };
 use gt_ocr::{OcrRunOptions, run_ocr_pipeline};
 use gt_prisma::{BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root};
@@ -22,7 +22,7 @@ use gt_tex::{
     render_truetype_font_grid, render_typography_tier1, unpack_and_qa_atlas_with_opts,
     upscale_bitmap_font_sdf, validate_rgba_hygiene, write_assembly_grid_preview, write_qa_report,
 };
-use reqwest::Client;
+
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,10 +106,15 @@ pub async fn op_tex_ocr_run(
     min_stage1_confidence: f32,
     max_stage2_calls: usize,
     ingest_to_scenes: bool,
+    force: bool,
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let meta = db.get_meta()?;
     let providers = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+    if enable_stage2_vision {
+        ensure_cost_approved(&meta, &[&providers.vision_ocr])
+            .context("OCR Stage 2 (turn it off with stage2_vision=false to read only with the local OCR)")?;
+    }
     let ocr_dir = textures_work_dir(project_dir).join("ocr");
 
     let opts = OcrRunOptions {
@@ -118,6 +123,7 @@ pub async fn op_tex_ocr_run(
         min_stage1_confidence,
         max_stage2_calls,
         ingest_to_scenes,
+        force,
     };
     let report = run_ocr_pipeline(&db, &providers, &ocr_dir, &opts).await?;
     Ok(serde_json::to_value(report)?)
@@ -267,9 +273,11 @@ pub async fn op_tex_recreate_ext(
             );
 
             let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-            let client = Client::new();
+            ensure_cost_approved(&meta, &[&cfg.image_edit])?;
+            let client = http_client()?;
             let resp = invoke_image_edit(&client, &cfg.image_edit, &orig_bytes, &edit_prompt).await?;
-            let raw_edited = image::load_from_memory(&resp.image_bytes)?.to_rgba8();
+            let raw_path = trans_dir.join(format!("{}_r{}_raw.png", lyt.key, lyt.round_for(target_lang)));
+            let raw_edited = decode_paid_image(&resp.image_bytes, &raw_path)?;
 
             // Mandatory 0-token Rust post-processing: RGBA recovery + ATST cutoff + anti-halo bleed + UV QA!
             let cleaned = recover_rgba_from_reference(&raw_edited, &orig_img);
@@ -743,6 +751,7 @@ pub async fn op_vwf_shorten(
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
+    ensure_cost_approved(&db.get_meta()?, &[&cfg.writer])?;
     let lint_cfg = load_lint_config(project_dir, false);
     let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, target_lang, max_rounds).await?;
     Ok(serde_json::to_value(rep)?)
@@ -1029,7 +1038,8 @@ pub async fn op_tex_upscale_run_wave(
         }
         "aistudio_api" => {
             let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-            let client = Client::new();
+            ensure_cost_approved(&db.get_meta()?, &[&cfg.image_edit])?;
+            let client = http_client()?;
             let mut completed_pairs: Vec<(String, String)> = Vec::new();
             let mut cache_hits = 0usize;
             let mut api_calls = 0usize;
@@ -1061,30 +1071,16 @@ pub async fn op_tex_upscale_run_wave(
                     .and_then(|p| fs::read(p).ok());
                 let extra_refs: Vec<&[u8]> = anchor_bytes.as_deref().into_iter().collect();
 
-                // Exponential backoff (up to 3 attempts) for transient rate limits / 5xx
-                let mut attempt = 0u32;
-                let resp = loop {
-                    attempt += 1;
-                    match invoke_image_edit_with_opts(
-                        &client,
-                        &cfg.image_edit,
-                        &input_bytes,
-                        &extra_refs,
-                        &job.prompt,
-                        job.aspect_ratio.as_deref(),
-                        job.image_size.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(r) => break r,
-                        Err(err) if attempt < 3 => {
-                            let backoff = (delay_ms.max(500)) * (1u64 << attempt);
-                            tokio::time::sleep(Duration::from_millis(backoff)).await;
-                            let _ = err;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                };
+                let resp = invoke_image_edit_with_opts(
+                    &client,
+                    &cfg.image_edit,
+                    &input_bytes,
+                    &extra_refs,
+                    &job.prompt,
+                    job.aspect_ratio.as_deref(),
+                    job.image_size.as_deref(),
+                )
+                .await?;
                 api_calls += 1;
                 last_model = resp.model_used.clone();
 
@@ -1093,8 +1089,7 @@ pub async fn op_tex_upscale_run_wave(
                     fs::create_dir_all(parent)?;
                 }
                 // Decode & save as lossless PNG so cache is immune to JPEG re-compression artifacts.
-                let img = image::load_from_memory(&resp.image_bytes)?.to_rgba8();
-                img.save(&raw_path)?;
+                decode_paid_image(&resp.image_bytes, &raw_path)?.save(&raw_path)?;
 
                 let raw_str = raw_path.to_string_lossy().into_owned();
                 db.put_nb3_cache(&Nb3CacheEntry {
@@ -1224,14 +1219,14 @@ pub fn op_tex_upscale_ingest(
             color_lock_override,
         )?;
 
+        // Before the job counts as ingested: a failure in the next one must not lose this one.
+        db.upsert_layouts(&layouts)?;
         job.expected_raw_output = cached_str;
         job.status = "ingested".into();
         job.updated_at = Utc::now();
         db.upsert_atlas_job(&job)?;
         ingested_cells.extend(cells);
     }
-
-    db.upsert_layouts(&layouts)?;
 
     // Refresh `cache_index.json` and write `qa_report.json` per touched language.
     let cache_map: BTreeMap<String, Nb3CacheEntry> = db
@@ -1273,6 +1268,18 @@ pub fn op_tex_upscale_ingest(
 }
 
 // ---- Helpers ----
+
+/// Decode an image the API already charged for; bytes that do not decode are kept beside `raw_path`.
+fn decode_paid_image(bytes: &[u8], raw_path: &Path) -> Result<image::RgbaImage> {
+    image::load_from_memory(bytes).map(|img| img.to_rgba8()).or_else(|err| {
+        let kept = raw_path.with_extension("recebido.bin");
+        if let Some(parent) = kept.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&kept, bytes)?;
+        Err(anyhow!("the API returned an image that cannot be decoded ({err}); it was kept in {}", kept.display()))
+    })
+}
 
 fn layout_orig_path(lyt: &TextureLayout) -> &str {
     lyt.tile_assembly

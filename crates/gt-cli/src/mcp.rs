@@ -158,7 +158,10 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             Ok(serde_json::to_value(ops::op_project_sample(pdir, max)?)?)
         }
         "project_status" => ops::op_project_status(Path::new(req_str(&args, "project_dir")?)),
-        "cost_estimate" => ops::op_cost_estimate(Path::new(req_str(&args, "project_dir")?)),
+        "cost_estimate" => ops::op_cost_estimate(
+            Path::new(req_str(&args, "project_dir")?),
+            args.get("approve").and_then(|v| v.as_bool()).unwrap_or(false),
+        ),
         "providers_config" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
             let patch = args.get("patch").cloned();
@@ -340,7 +343,8 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .get("ingest_to_scenes")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            tex_ops::op_tex_ocr_run(pdir, s2, min_c, max_s2, ingest).await
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            tex_ops::op_tex_ocr_run(pdir, s2, min_c, max_s2, ingest, force).await
         }
         "tex_recreate" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -943,10 +947,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "cost_estimate",
-            "description": "Compute exact US$/R$ Standard vs Batch estimate (and US$ 0.00 for CLI/local roles) before running batch translation.",
+            "description": "Estimate US$/R$ Standard vs Batch (US$ 0.00 for CLI/local roles) before running batch translation. Tools that spend API credit refuse to run until the user approves the cost.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "project_dir": {"type":"string"} },
+                "properties": {
+                    "project_dir": {"type":"string"},
+                    "approve": {"type":"boolean", "description":"Record the user's approval to spend API credit. Only after the user said yes to the estimate."}
+                },
                 "required": ["project_dir"]
             }
         },
@@ -1068,7 +1075,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "batch_run",
-            "description": "Run locked translation pipeline via configured API/CLI backends (mode='run') or export 50%-off Batch API JSONL (mode='export_jsonl').",
+            "description": "Run locked translation pipeline via configured API/CLI backends (mode='run') or export 50%-off Batch API JSONL (mode='export_jsonl'). A scene that fails is reported in failed_scenes and goes to the end of the queue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1151,7 +1158,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tex_ocr_run",
-            "description": "2-stage CJK OCR on unique representative layouts: Stage 0 0-token pre-filter -> Stage 1 local PaddleOCR -> Stage 2 surgical crops to Qwen VL / Gemini Vision; ingests confirmed texts into redb scenes.",
+            "description": "2-stage CJK OCR on unique representative layouts: Stage 0 0-token pre-filter -> Stage 1 local PaddleOCR -> Stage 2 surgical crops to Qwen VL / Gemini Vision; ingests confirmed texts into redb scenes. Layouts already read are skipped unless force=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1159,7 +1166,8 @@ fn tool_definitions() -> Value {
                     "enable_stage2_vision": {"type":"boolean"},
                     "min_stage1_confidence": {"type":"number"},
                     "max_stage2_calls": {"type":"integer"},
-                    "ingest_to_scenes": {"type":"boolean"}
+                    "ingest_to_scenes": {"type":"boolean"},
+                    "force": {"type":"boolean", "description":"Read again what was already read; pays for Stage 2 again."}
                 },
                 "required": ["project_dir"]
             }

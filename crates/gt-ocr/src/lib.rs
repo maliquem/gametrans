@@ -6,14 +6,13 @@ use gt_core::{
     OcrStage, ProjectDb, Scene, SceneCategory, SceneLine, SceneState, SourceLang, TargetLang,
     TextBBox, TextureLayout, TextureRecord, blake3_hex,
 };
-use gt_llm::{ProvidersConfig, extract_json_payload, invoke_vision_ocr};
+use gt_llm::{ProvidersConfig, extract_json_payload, http_client, invoke_vision_ocr};
 use paddle_onnx::{
     PaddleOcrConfig, PaddleOnnxEngine, PaddleRuntimeStatus, probe_paddle_runtime,
     try_stage1_external_paddle,
 };
 use prefilter::{crop_region_for_vision, encode_png_bytes, prefilter_text_texture};
 use rayon::prelude::*;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -32,6 +31,8 @@ pub struct OcrRunOptions {
     pub min_stage1_confidence: f32,
     pub max_stage2_calls: usize,
     pub ingest_to_scenes: bool,
+    /// Read again textures that already have a reading (pays for Stage 2 again).
+    pub force: bool,
 }
 
 impl Default for OcrRunOptions {
@@ -42,6 +43,7 @@ impl Default for OcrRunOptions {
             min_stage1_confidence: 0.82,
             max_stage2_calls: 200,
             ingest_to_scenes: true,
+            force: false,
         }
     }
 }
@@ -50,6 +52,7 @@ impl Default for OcrRunOptions {
 pub struct OcrRunReport {
     pub paddle_runtime: PaddleRuntimeStatus,
     pub total_layouts_evaluated: usize,
+    pub already_read: usize,
     pub prefilter_skipped_no_text: usize,
     pub stage1_accepted: usize,
     pub stage2_escalated: usize,
@@ -94,10 +97,23 @@ pub async fn run_ocr_pipeline(
     let meta = db.get_meta()?;
     let mut layouts = db.list_layouts()?;
     let mut textures = db.list_textures()?;
-    let mut tex_by_id: HashMap<String, usize> = textures
+    let tex_by_id: HashMap<String, usize> = textures
         .iter()
         .enumerate()
         .map(|(i, t)| (t.id.clone(), i))
+        .collect();
+
+    let known: Vec<bool> = layouts
+        .iter()
+        .map(|lyt| {
+            !opts.force
+                && tex_by_id.get(&lyt.rep_texture_id).is_some_and(|&i| {
+                    matches!(
+                        textures[i].ocr_stage,
+                        OcrStage::Stage1Paddle | OcrStage::Stage2Vision | OcrStage::Manual
+                    )
+                })
+        })
         .collect();
 
     // Stage 0: parallel 0-token pre-filter across unique representative layouts only!
@@ -105,13 +121,16 @@ pub async fn run_ocr_pipeline(
         .par_iter()
         .enumerate()
         .map(|(idx, lyt)| {
+            if known[idx] {
+                return (idx, None);
+            }
             let p = Path::new(&lyt.arquivo_rep);
             let dec = image::open(p).ok().map(|im| prefilter_text_texture(&im.to_rgba8()));
             (idx, dec)
         })
         .collect();
 
-    let client = Client::builder().build()?;
+    let client = http_client()?;
     let mut prefilter_skipped = 0usize;
     let mut stage1_accepted = 0usize;
     let mut stage2_escalated = 0usize;
@@ -124,6 +143,18 @@ pub async fn run_ocr_pipeline(
         let lyt = &mut layouts[idx];
         let rep_path_buf = std::path::PathBuf::from(&lyt.arquivo_rep);
         let rep_path = rep_path_buf.as_path();
+        if known[idx] {
+            // A reading made without `ingest_to_scenes` can still become a scene, for free.
+            let rep = &textures[tex_by_id[&lyt.rep_texture_id]];
+            if opts.ingest_to_scenes && rep.ocr_has_text == Some(true) && rep.scene_id.is_none() {
+                let sid = build_graphic_scene_id(lyt);
+                graphic_scenes.push(make_graphic_scene(&sid, lyt, &rep.ocr_boxes, &meta.target_langs));
+                for t in textures.iter_mut().filter(|t| is_layout_member(lyt, t)) {
+                    t.scene_id = Some(sid.clone());
+                }
+            }
+            continue;
+        }
         let Some(decision) = decision_opt else {
             continue;
         };
@@ -135,7 +166,6 @@ pub async fn run_ocr_pipeline(
             apply_ocr_to_layout_members(
                 lyt,
                 &mut textures,
-                &mut tex_by_id,
                 false,
                 OcrStage::PrefilterSkipped,
                 0.0,
@@ -184,7 +214,6 @@ pub async fn run_ocr_pipeline(
                 apply_ocr_to_layout_members(
                     lyt,
                     &mut textures,
-                    &mut tex_by_id,
                     true,
                     OcrStage::Stage1Paddle,
                     mean_conf,
@@ -243,7 +272,6 @@ pub async fn run_ocr_pipeline(
                         apply_ocr_to_layout_members(
                             lyt,
                             &mut textures,
-                            &mut tex_by_id,
                             true,
                             OcrStage::Stage2Vision,
                             mean_conf,
@@ -251,13 +279,14 @@ pub async fn run_ocr_pipeline(
                             full_text,
                             opts.ingest_to_scenes.then_some(sid),
                         );
+                        let scene = if opts.ingest_to_scenes { graphic_scenes.last() } else { None };
+                        save_paid_reading(db, lyt, &textures, scene)?;
                     } else {
                         confirmed_no_text += 1;
                         copy_into_bucket(rep_path, &nao_dir, &lyt.key);
                         apply_ocr_to_layout_members(
                             lyt,
                             &mut textures,
-                            &mut tex_by_id,
                             false,
                             OcrStage::Stage2Vision,
                             mean_conf,
@@ -265,6 +294,7 @@ pub async fn run_ocr_pipeline(
                             String::new(),
                             None,
                         );
+                        save_paid_reading(db, lyt, &textures, None)?;
                     }
                 }
                 Err(e) => {
@@ -289,6 +319,7 @@ pub async fn run_ocr_pipeline(
     Ok(OcrRunReport {
         paddle_runtime: runtime,
         total_layouts_evaluated: layouts.len(),
+        already_read: known.iter().filter(|k| **k).count(),
         prefilter_skipped_no_text: prefilter_skipped,
         stage1_accepted,
         stage2_escalated,
@@ -448,7 +479,6 @@ fn make_graphic_scene(
 fn apply_ocr_to_layout_members(
     lyt: &mut TextureLayout,
     textures: &mut [TextureRecord],
-    tex_by_id: &mut HashMap<String, usize>,
     has_text: bool,
     stage: OcrStage,
     confidence: f32,
@@ -457,8 +487,8 @@ fn apply_ocr_to_layout_members(
     scene_id: Option<String>,
 ) {
     lyt.source_text = full_text.clone();
-    if let Some(&ti) = tex_by_id.get(&lyt.rep_texture_id) {
-        let t = &mut textures[ti];
+    // Propagate OCR reading to all CLUT variants sharing this layout.
+    for t in textures.iter_mut().filter(|t| is_layout_member(lyt, t)) {
         t.ocr_has_text = Some(has_text);
         t.ocr_stage = stage;
         t.ocr_confidence = confidence;
@@ -466,22 +496,32 @@ fn apply_ocr_to_layout_members(
         t.ocr_full_text = full_text.clone();
         t.scene_id = scene_id.clone();
     }
-    // Propagate OCR reading to all CLUT variants sharing this layout.
-    for t in textures.iter_mut() {
-        if t.layout_key == lyt.key
-            || lyt
-                .tile_assembly
-                .as_ref()
-                .is_some_and(|ts| ts.slices.iter().any(|s| s.texture_id == t.id))
-        {
-            t.ocr_has_text = Some(has_text);
-            t.ocr_stage = stage;
-            t.ocr_confidence = confidence;
-            t.ocr_boxes = boxes.clone();
-            t.ocr_full_text = full_text.clone();
-            t.scene_id = scene_id.clone();
-        }
+}
+
+fn is_layout_member(lyt: &TextureLayout, t: &TextureRecord) -> bool {
+    t.id == lyt.rep_texture_id
+        || t.layout_key == lyt.key
+        || lyt
+            .tile_assembly
+            .as_ref()
+            .is_some_and(|ts| ts.slices.iter().any(|s| s.texture_id == t.id))
+}
+
+/// Saved right after the call, so an interrupted run does not pay for the same reading twice.
+/// Textures go last: their `ocr_stage` is what marks the layout as read.
+fn save_paid_reading(
+    db: &ProjectDb,
+    lyt: &TextureLayout,
+    textures: &[TextureRecord],
+    scene: Option<&Scene>,
+) -> Result<()> {
+    if let Some(scene) = scene {
+        db.upsert_scenes(std::slice::from_ref(scene))?;
     }
+    db.upsert_layouts(std::slice::from_ref(lyt))?;
+    let members: Vec<_> = textures.iter().filter(|t| is_layout_member(lyt, t)).cloned().collect();
+    db.upsert_textures(&members)?;
+    Ok(())
 }
 
 fn copy_into_bucket(src: &Path, bucket_dir: &Path, key: &str) {

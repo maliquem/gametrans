@@ -8,11 +8,11 @@ use gt_context::{
 };
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, GlossaryEntry, GoldSample, KnowledgeScope, ProjectDb,
-    ProjectMeta, RelationEdge, SceneState, SeriesDb, SeriesMeta, SourceLang, Step1Fidelity,
+    ProjectMeta, RelationEdge, RoleExecutionMode, SceneState, SeriesDb, SeriesMeta, SourceLang, Step1Fidelity,
     Step2Localization, Step3Audit, Step4Tiebreak, TargetLang, VoiceProfile, estimate_project_cost,
 };
 use gt_llm::{
-    ProvidersConfig, RoleTarget, export_stage_batch_jsonl, run_scene_locked,
+    ProvidersConfig, RoleTarget, export_stage_batch_jsonl, is_provider_unavailable, run_scene_locked,
 };
 use gt_prisma::{
     BackupSyncResult, create_and_deliver_backup_pack, default_prisma_backup_root, restore_backup_pack,
@@ -183,14 +183,37 @@ pub fn op_project_status(project_dir: &Path) -> Result<Value> {
     Ok(serde_json::to_value(db.status_summary()?)?)
 }
 
-pub fn op_cost_estimate(project_dir: &Path) -> Result<Value> {
+/// Refuse to spend API credit before the user approved the cost. CLI and local roles are free.
+pub fn ensure_cost_approved(meta: &ProjectMeta, roles: &[&RoleTarget]) -> Result<()> {
+    let paid: Vec<_> = roles
+        .iter()
+        .filter(|r| r.execution_mode() == RoleExecutionMode::ApiCredit)
+        .map(|r| r.display_model())
+        .collect();
+    if meta.cost_approved || paid.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "this spends API credit ({}) and the cost was not approved yet: check `gametrans estimate`, then run `gametrans estimate --approve` (MCP: cost_estimate with approve=true)",
+        paid.join(", ")
+    ))
+}
+
+pub fn op_cost_estimate(project_dir: &Path, approve: bool) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
-    let meta = db.get_meta()?;
+    let mut meta = db.get_meta()?;
+    if approve && !meta.cost_approved {
+        meta.cost_approved = true;
+        meta.updated_at = Utc::now();
+        db.save_meta(&meta)?;
+    }
     let scenes = db.list_scenes()?;
     let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
     let pricing = cfg.to_pricing_table();
     let est = estimate_project_cost(&scenes, meta.source_lang, &meta.target_langs, &pricing);
-    Ok(serde_json::to_value(est)?)
+    let mut out = serde_json::to_value(est)?;
+    out["cost_approved"] = json!(meta.cost_approved);
+    Ok(out)
 }
 
 pub fn op_providers_config(project_dir: &Path, patch: Option<Value>) -> Result<Value> {
@@ -639,27 +662,66 @@ pub async fn op_batch_run(
         return Ok(serde_json::to_value(summary)?);
     }
 
+    ensure_cost_approved(&meta, &[&cfg.fast, &cfg.writer, &cfg.master])?;
+
     let lint_cfg = load_lint_config(project_dir, false);
-    let scenes = db.list_scenes()?;
+    let mut queue = Vec::new();
+    let mut awaiting_user = Vec::new();
+    for sc in db.list_scenes()? {
+        let mut open = false;
+        let mut waiting = false;
+        for &lang in &meta.target_langs {
+            match sc.state_by_lang.get(&lang) {
+                Some(SceneState::Reviewed | SceneState::Audited) => {}
+                Some(SceneState::Step4Conflict)
+                    if db.get_step4(&sc.id, lang)?.is_some_and(|v| v.needs_user_decision) =>
+                {
+                    waiting = true;
+                }
+                _ => open = true,
+            }
+        }
+        if open {
+            let last_attempt: i64 = db.editorial(&batch_attempt_key(&sc.id))?.unwrap_or(0);
+            queue.push((last_attempt, sc.id));
+        } else if waiting {
+            awaiting_user.push(sc.id);
+        }
+    }
+    // Story order, but scenes an earlier run could not finish go last, so they never hold the rest.
+    queue.sort_by_key(|(last_attempt, _)| *last_attempt);
+
     let mut results = Vec::new();
-    for sc in scenes {
-        if results.len() >= limit_scenes.max(1) {
-            break;
+    let mut failed = Vec::new();
+    let mut stopped_early = false;
+    for (_, id) in queue.into_iter().take(limit_scenes.max(1)) {
+        db.save_editorial(&batch_attempt_key(&id), &Utc::now().timestamp_millis())?;
+        match run_scene_locked(&db, &cfg, &lint_cfg, &id, &meta.target_langs, 2).await {
+            Ok(r) => results.push(r),
+            Err(err) => {
+                failed.push(json!({ "scene_id": id, "error": format!("{err:#}") }));
+                if is_provider_unavailable(&err) {
+                    stopped_early = true;
+                    break;
+                }
+            }
         }
-        let done_all = meta.target_langs.iter().all(|l| {
-            matches!(
-                sc.state_by_lang.get(l),
-                Some(SceneState::Reviewed | SceneState::Audited)
-            )
-        });
-        if done_all {
-            continue;
-        }
-        let r = run_scene_locked(&db, &cfg, &lint_cfg, &sc.id, &meta.target_langs, 2).await?;
-        results.push(r);
     }
     let _ = sync_project_markdown(&db, Path::new(&meta.docs_dir));
-    Ok(json!({ "processed_scenes": results.len(), "results": results }))
+    if results.is_empty() && !failed.is_empty() {
+        return Err(anyhow!("no scene could be processed: {}", serde_json::to_string(&failed)?));
+    }
+    Ok(json!({
+        "processed_scenes": results.len(),
+        "results": results,
+        "failed_scenes": failed,
+        "stopped_early": stopped_early,
+        "awaiting_user_decision": awaiting_user
+    }))
+}
+
+fn batch_attempt_key(scene_id: &str) -> String {
+    format!("batch_attempt/{scene_id}")
 }
 
 pub fn op_review_editorial_html(
@@ -825,4 +887,169 @@ pub fn op_backup_restore(pack: &Path, out_dir: &Path) -> Result<Value> {
         out["warning"] = json!("pack without .gametrans/project.redb (older format): put each file back by hand");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gt_core::{Scene, SceneCategory, SceneLine};
+    use gt_llm::ApiProvider;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::{TempDir, tempdir};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// OpenAI-compatible server that answers with `replies` in order, then repeats the last one.
+    async fn mock_api(replies: Vec<&'static str>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let len = head.split("content-length: ").nth(1).and_then(|v| v.lines().next()?.parse().ok());
+                        body.len() >= len.unwrap_or(0usize)
+                    });
+                    if n == 0 || done {
+                        break;
+                    }
+                }
+                let i = seen.fetch_add(1, Ordering::SeqCst).min(replies.len() - 1);
+                let body = json!({ "choices": [{ "message": { "content": replies[i] } }] }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, calls)
+    }
+
+    fn project(url: &str, is_local: bool) -> TempDir {
+        let dir = tempdir().unwrap();
+        let p = dir.path();
+        op_project_init(p, "t", "T", SourceLang::Ja, vec![TargetLang::En], &p.join("src"), None, None).unwrap();
+        let role = RoleTarget::Api {
+            provider: ApiProvider::OpenAiCompat,
+            model: "mock".into(),
+            api_key_env: "GAMETRANS_TEST_KEY_NOT_SET".into(),
+            base_url: Some(url.into()),
+            use_batch: false,
+            use_context_cache: false,
+            temperature: None,
+            is_local,
+        };
+        let mut cfg = ProvidersConfig::default();
+        cfg.fast = role.clone();
+        cfg.writer = role.clone();
+        cfg.master = role.clone();
+        cfg.vision_ocr = role;
+        cfg.save(&providers_cfg_path(p)).unwrap();
+        let scenes: Vec<Scene> = ["s1", "s2"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Scene {
+                id: id.to_string(),
+                file_path: "a.txt".into(),
+                order_index: i as u32,
+                arc_id: None,
+                category: SceneCategory::Ui,
+                is_key_scene: false,
+                lines: vec![SceneLine {
+                    line_id: "L1".into(),
+                    speaker_id: None,
+                    source: "開始".into(),
+                    box_index: 0,
+                    max_px: None,
+                    max_lines: None,
+                    tags: vec![],
+                    notes: None,
+                    locked_by_user: false,
+                }],
+                source_blake3: id.to_string(),
+                state_by_lang: BTreeMap::from([(TargetLang::En, SceneState::Pending)]),
+            })
+            .collect();
+        ProjectDb::open(project_db_path(p)).unwrap().upsert_scenes(&scenes).unwrap();
+        dir
+    }
+
+    const STEP1: &str = r#"{"summary":"Menu","tone_profile":"ui","beats":[],"invariants":[],"cjk_notes":[]}"#;
+    const STEP2: &str = r#"{"lines":{"L1":"Start"}}"#;
+    const STEP3: &str = r#"{"approved":true,"has_real_conflict":false,"issues":[],"summary":"ok"}"#;
+
+    #[tokio::test]
+    async fn batch_goes_on_after_a_scene_that_fails() {
+        let (url, _) = mock_api(vec!["not json", STEP1, STEP2, STEP3]).await;
+        let dir = project(&url, true);
+        let rep = op_batch_run(dir.path(), "run", None, 5).await.unwrap();
+        assert_eq!(rep["failed_scenes"][0]["scene_id"], "s1", "{rep}");
+        assert_eq!(rep["results"][0]["scene_id"], "s2", "{rep}");
+        assert_eq!(rep["stopped_early"], false);
+
+        // Even one scene at a time, the one that fails does not hold the next.
+        let (url, _) = mock_api(vec!["not json", STEP1, STEP2, STEP3]).await;
+        let dir = project(&url, true);
+        assert!(op_batch_run(dir.path(), "run", None, 1).await.is_err());
+        let rep = op_batch_run(dir.path(), "run", None, 1).await.unwrap();
+        assert_eq!(rep["results"][0]["scene_id"], "s2", "{rep}");
+    }
+
+    #[tokio::test]
+    async fn paid_api_needs_the_cost_approval() {
+        let (url, calls) = mock_api(vec![STEP1]).await;
+        let dir = project(&url, false);
+        let err = op_batch_run(dir.path(), "run", None, 5).await.unwrap_err();
+        assert!(err.to_string().contains("estimate --approve"), "{err}");
+
+        assert_eq!(op_cost_estimate(dir.path(), false).unwrap()["cost_approved"], false);
+        assert_eq!(op_cost_estimate(dir.path(), true).unwrap()["cost_approved"], true);
+        // Now it gets as far as the missing key, which stops the batch at the first scene.
+        let err = op_batch_run(dir.path(), "run", None, 5).await.unwrap_err().to_string();
+        assert!(err.contains("missing environment variable"), "{err}");
+        assert!(!err.contains("s2"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ocr_does_not_pay_twice_for_the_same_texture() {
+        let (url, calls) = mock_api(vec![r#"{"has_text":true,"lines":[{"text":"開始","confidence":0.9}]}"#]).await;
+        let dir = project(&url, true);
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let spec = gt_tex::TypographySpec {
+            text: "NEW GAME".into(),
+            clear_mode: gt_tex::ClearMode::Transparent,
+            ..Default::default()
+        };
+        gt_tex::render_typography_tier1(&image::RgbaImage::new(160, 48), &spec)
+            .unwrap()
+            .save(src.join("title.png"))
+            .unwrap();
+        let extract = || crate::tex_ops::op_tex_extract(dir.path(), Some(&src), false, None, None, None).unwrap();
+        // A confidence above 1 sends everything to Stage 2, whether or not the local OCR is installed.
+        let ocr = |ingest, force| crate::tex_ops::op_tex_ocr_run(dir.path(), true, 2.0, 10, ingest, force);
+        extract();
+        let first = ocr(false, false).await.unwrap();
+        assert_eq!(first["confirmed_with_text"], 1, "{first}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Extracting again keeps the reading, and it can still become a scene for free.
+        extract();
+        let again = ocr(true, false).await.unwrap();
+        assert_eq!(again["already_read"], 1, "{again}");
+        assert_eq!(again["scenes_ingested"], 1, "{again}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        ocr(true, true).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
