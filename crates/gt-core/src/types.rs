@@ -358,6 +358,8 @@ pub struct BibleData {
     pub custom_slop_blacklist_en: Vec<String>,
     pub custom_slop_blacklist_pt: Vec<String>,
     pub en_contractions_policy: String,
+    #[serde(default)]
+    pub pt_register_policy: String,
     pub cjk_honorifics_policy: String,
     pub technical_rules: String,
 }
@@ -379,7 +381,7 @@ pub struct GlossaryEntry {
 }
 
 /// Character voice profile with verifiable traits and signature lines.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceProfile {
     pub speaker_id: String,
     pub display_name_en: String,
@@ -400,10 +402,16 @@ pub struct VoiceProfile {
     pub locked_by_user: bool,
     #[serde(default)]
     pub scope: KnowledgeScope,
+    /// Grammatical gender for Romance agreement in PT-BR (`"masculine"`, `"feminine"`, `"neutral"`, `"unknown"`).
+    #[serde(default)]
+    pub grammatical_gender: Option<String>,
+    /// Whether colloquial PT-BR oral reductions (`pra`, `tá`, `né`) are natural for this voice.
+    #[serde(default)]
+    pub uses_pt_oral_reductions: Option<bool>,
 }
 
 /// Dynamic speaker-to-speaker relationship edge versioned by story arc.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationEdge {
     pub from_speaker: String,
     pub to_speaker: String,
@@ -413,6 +421,20 @@ pub struct RelationEdge {
     pub address_en: String,
     pub address_pt: String,
     pub notes: String,
+    /// Structured 2nd-person pronoun regime in PT-BR (`"tu_strict"`, `"tu_colloquial_3p"`, `"voce"`, `"senhor_a"`, `"vossa_merce"`).
+    #[serde(default)]
+    pub pt_address_pronoun: Option<String>,
+}
+
+/// Multi-agent claim lease preventing parallel subagents from pulling the exact same scene step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneLease {
+    pub task_key: String,
+    pub scene_id: String,
+    pub step: String,
+    pub target_lang: Option<TargetLang>,
+    pub agent_id: String,
+    pub expires_at_ms: i64,
 }
 
 /// User-approved Gold Standard calibration scene ("Cena-Farol").

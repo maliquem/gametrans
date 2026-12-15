@@ -1299,3 +1299,153 @@ regions = [{{ start = 8, end = 80 }}]
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn multi_agent_leases_mcp_profiles_selective_impact_tsv_import_and_batch_jsonl() {
+    let tmp = tempdir().unwrap();
+    let pdir_p = tmp.path().join("proj");
+    let src_dir = tmp.path().join("scripts");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("ch1.json"),
+        serde_json::to_string_pretty(&json!({
+            "scenes": [
+                {"id": "s_a", "arc_id": "a1", "lines": [{"line_id": "L1", "speaker_id": "rei", "source": "遺物を守れ。"}]},
+                {"id": "s_b", "arc_id": "a1", "lines": [{"line_id": "L1", "speaker_id": "rei", "source": "急げ。"}]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pdir = pdir_p.to_str().unwrap();
+    run_cli(&[
+        "init", "--project-dir", pdir, "--slug", "ag", "--name", "Agentic",
+        "--source-lang", "ja", "--source-dir", src_dir.to_str().unwrap(),
+    ]);
+    run_cli(&["scan", "--project-dir", pdir]);
+
+    // Start MCP server with --profile editorial (focused agent tool surface).
+    let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .args(["mcp", "--profile", "editorial"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Editorial profile exposes compact toolset (22 tools instead of 46).
+    let tl = rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+    let tools = tl["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() >= 18 && tools.len() <= 24, "got {} tools", tools.len());
+    assert!(!tools.iter().any(|t| t["name"] == "disc_pack"));
+
+    // 2. Parallel subagent lease: subagent_1 claims s_a step1, so subagent_2 automatically gets s_b step1!
+    let c1 = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene_next","arguments":{"project_dir":pdir,"agent_id":"subagent_1","lease_secs":120}}}));
+    let v1: Value = serde_json::from_str(c1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v1["scene"]["id"], "s_a");
+    assert_eq!(v1["lease"]["agent_id"], "subagent_1");
+
+    let c2 = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene_next","arguments":{"project_dir":pdir,"agent_id":"subagent_2","lease_secs":120}}}));
+    let v2: Value = serde_json::from_str(c2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v2["scene"]["id"], "s_b");
+
+    // 3. Batch JSONL import brings s_a and s_b through Steps 1-3 cleanly.
+    rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"glossary_upsert","arguments":{"project_dir":pdir,"entries":[{"source":"遺物","en":"Relic","pt_br":"Relíquia","category":"item","notes":"","locked_by_user":true}]}}}));
+    let batch_out = tmp.path().join("batch_done.jsonl");
+    let rows = [
+        json!({"key":"step1|s_a","text": json!({"summary":"Guard the relic.","tone_profile":"urgent"}).to_string()}),
+        json!({"key":"step1|s_b","text": json!({"summary":"Hurry.","tone_profile":"urgent"}).to_string()}),
+        json!({"key":"step2|s_a|en","text": json!({"lines":{"L1":"Protect the Relic."}}).to_string()}),
+        json!({"key":"step2|s_a|pt-BR","text": json!({"lines":{"L1":"Proteja a Relíquia."}}).to_string()}),
+        json!({"key":"step2|s_b|en","text": json!({"lines":{"L1":"Hurry up."}}).to_string()}),
+        json!({"key":"step2|s_b|pt-BR","text": json!({"lines":{"L1":"Depressa."}}).to_string()}),
+        json!({"key":"step3|s_a|en","text": json!({"approved":true,"has_real_conflict":false,"summary":"ok"}).to_string()}),
+        json!({"key":"step3|s_a|pt-BR","text": json!({"approved":true,"has_real_conflict":false,"summary":"ok"}).to_string()}),
+        json!({"key":"step3|s_b|en","text": json!({"approved":true,"has_real_conflict":false,"summary":"ok"}).to_string()}),
+        json!({"key":"step3|s_b|pt-BR","text": json!({"approved":true,"has_real_conflict":false,"summary":"ok"}).to_string()}),
+    ];
+    let body: String = rows.iter().map(|r| format!("{r}
+")).collect();
+    fs::write(&batch_out, body).unwrap();
+
+    let bi = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"batch_run","arguments":{"project_dir":pdir,"mode":"import_jsonl","jsonl_path":batch_out.to_str().unwrap()}}}));
+    assert_ne!(bi["result"]["isError"], true, "{bi}");
+    let biv: Value = serde_json::from_str(bi["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(biv["imported_step3"], 4);
+
+    // 4. Selective impact: adding a PT-BR-only variant reopens ONLY s_a PT-BR (Step 1 and s_a EN stay Reviewed!).
+    rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"editorial","arguments":{"project_dir":pdir,"action":"impact"}}}));
+    let cfg_ed = rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"editorial","arguments":{"project_dir":pdir,"action":"configure","variants":[{"source":"遺物","lang":"pt-BR","forms":["Relíquias"]}]}}}));
+    let cfg_v: Value = serde_json::from_str(cfg_ed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cfg_v["reopened"], json!(["s_a"]));
+
+    let nxt = rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"scene_next","arguments":{"project_dir":pdir}}}));
+    let nxt_v: Value = serde_json::from_str(nxt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nxt_v["next_step"], "step2", "Step 1 must NOT be discarded by PT-BR-only variant change!");
+    assert_eq!(nxt_v["target_lang"], "pt-BR");
+
+    // Put s_a PT-BR back to Reviewed using the new approved variant "Relíquias".
+    rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step2","payload":{"scene_id":"s_a","target_lang":"pt-BR","lines":{"L1":"Proteja as Relíquias."},"model_used":"t"}}}}));
+    rpc(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step3","payload":{"scene_id":"s_a","target_lang":"pt-BR","approved":true,"has_real_conflict":false,"summary":"ok","model_used":"t"}}}}));
+
+    // 5. Editorial HTML + TSV import: approve s_a EN to Audited, reject s_a PT-BR for revision, ignore stale s_b hash!
+    let html = rpc(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir}}}));
+    let hv: Value = serde_json::from_str(html["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let html_body = fs::read_to_string(hv["html_path"].as_str().unwrap()).unwrap();
+    assert!(html_body.contains("data-hash-en="));
+    assert!(html_body.contains("data-hash-pt="));
+
+    let tsv_p = tmp.path().join("revisao.tsv");
+    fs::write(
+        &tsv_p,
+        "scene_id	target_lang	status	draft_hash	justificativa
+s_a	en	aprovado		Perfeito
+s_a	pt-BR	recusado		Usar imperativo na 2a pessoa: Protege as Relíquias.
+s_b	en	aprovado	deadbeef_stale_hash	Mudou
+",
+    )
+    .unwrap();
+
+    let imp = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_p.to_str().unwrap()}}}));
+    assert_ne!(imp["result"]["isError"], true, "{imp}");
+    let imp_v: Value = serde_json::from_str(imp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(imp_v["approved_count"], 1);
+    assert_eq!(imp_v["rejected_count"], 1);
+    assert_eq!(imp_v["ignored_rows"].as_array().unwrap().len(), 1);
+
+    // s_a PT-BR is now queued for Step 2 with the human TSV feedback attached in previous_audit!
+    let rev_next = rpc(json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"scene_next","arguments":{"project_dir":pdir}}}));
+    let rev_v: Value = serde_json::from_str(rev_next["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rev_v["scene"]["id"], "s_a");
+    assert_eq!(rev_v["target_lang"], "pt-BR");
+    assert!(rev_v["previous_audit"]["summary"].as_str().unwrap().contains("Protege as Relíquias"));
+
+    // 6. Approving a Step1Done (previously rejected) draft via TSV must transition cleanly to Audited!
+    let tsv_reapprove = tmp.path().join("reapprove.tsv");
+    fs::write(
+        &tsv_reapprove,
+        "scene_id\ttarget_lang\tstatus\tdraft_hash\tjustificativa\ns_a\tpt-BR\taprovado\t\tAprovado direto\n",
+    )
+    .unwrap();
+    let imp2 = rpc(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_reapprove.to_str().unwrap()}}}));
+    assert_ne!(imp2["result"]["isError"], true, "{imp2}");
+    let imp2_v: Value = serde_json::from_str(imp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(imp2_v["approved_count"], 1);
+
+    // 7. Invalid target_lang in import_tsv_path must return an explicit error (not silently apply to all langs).
+    let bad_lang = rpc(json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_reapprove.to_str().unwrap(),"target_lang":"ptbr"}}}));
+    assert_eq!(bad_lang["result"]["isError"], true, "{bad_lang}");
+
+    drop(stdin);
+    let _ = child.wait();
+}

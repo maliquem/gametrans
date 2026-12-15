@@ -214,6 +214,84 @@ fn parse_text_file(
     }
 }
 
+const MAX_FLAT_SCENE_LINES: usize = 40;
+const MIN_FLAT_CHUNK_LINES: usize = 28;
+
+/// Split oversized flat files (PO, plain TXT, flat JSON array/map, ungrouped CSV/TSV) into natural
+/// sub-scenes (`{stem}_p001`, `{stem}_p002`, ...) so LLM JSON responses never truncate on huge files.
+/// Files with `<= MAX_FLAT_SCENE_LINES` lines remain a single scene named `stem`.
+fn make_chunked_flat_scenes(
+    stem: &str,
+    file_path: &str,
+    base_order: u32,
+    arc_id: Option<String>,
+    category: SceneCategory,
+    is_key_scene: bool,
+    lines: Vec<SceneLine>,
+    target_langs: &[TargetLang],
+) -> Vec<Scene> {
+    if lines.len() <= MAX_FLAT_SCENE_LINES {
+        return vec![make_scene(
+            stem.to_string(),
+            file_path.to_string(),
+            base_order,
+            arc_id,
+            category,
+            is_key_scene,
+            lines,
+            target_langs,
+        )];
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut part = 1usize;
+    while start < lines.len() {
+        let remaining = lines.len() - start;
+        let end = if remaining <= MAX_FLAT_SCENE_LINES {
+            lines.len()
+        } else {
+            let hard_end = start + MAX_FLAT_SCENE_LINES;
+            let soft_start = start + MIN_FLAT_CHUNK_LINES;
+            // Prefer cutting on speaker change or terminal sentence punctuation in [soft_start..=hard_end].
+            let mut best = hard_end;
+            for cut in (soft_start..=hard_end).rev() {
+                let prev = &lines[cut - 1];
+                let next = &lines[cut];
+                let speaker_changed = prev.speaker_id != next.speaker_id;
+                let sentence_end = prev
+                    .source
+                    .trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '。' | '！' | '？' | '.' | '!' | '?'));
+                if speaker_changed && sentence_end {
+                    best = cut;
+                    break;
+                }
+                if speaker_changed && best == hard_end {
+                    best = cut;
+                }
+            }
+            best
+        };
+        let chunk = lines[start..end].to_vec();
+        let sid = format!("{stem}_p{part:03}");
+        out.push(make_scene(
+            sid,
+            file_path.to_string(),
+            base_order + (part as u32 - 1),
+            arc_id.clone(),
+            category,
+            is_key_scene,
+            chunk,
+            target_langs,
+        ));
+        start = end;
+        part += 1;
+    }
+    out
+}
+
 fn make_scene(
     id: String,
     file_path: String,
@@ -296,16 +374,16 @@ fn parse_json(
         if lines.is_empty() {
             return Ok(vec![]);
         }
-        return Ok(vec![make_scene(
-            stem.to_string(),
-            rel_path.into(),
+        return Ok(make_chunked_flat_scenes(
+            stem,
+            rel_path,
             base_order,
             None,
             category,
             is_key_scene,
             lines,
             target_langs,
-        )]);
+        ));
     }
 
     // Shape C: { "KEY_1": "テキスト", "KEY_2": "..." }
@@ -329,16 +407,16 @@ fn parse_json(
             }
         }
         if !lines.is_empty() {
-            return Ok(vec![make_scene(
-                stem.to_string(),
-                rel_path.into(),
+            return Ok(make_chunked_flat_scenes(
+                stem,
+                rel_path,
                 base_order,
                 None,
                 category,
                 is_key_scene,
                 lines,
                 target_langs,
-            )]);
+            ));
         }
     }
 
@@ -490,18 +568,36 @@ fn parse_delimited(
         });
     }
 
+    let has_explicit_scene_col = idx_scene.is_some();
     let mut out = Vec::new();
-    for (idx, (sid, lines)) in by_scene.into_iter().enumerate() {
-        out.push(make_scene(
-            sid,
-            rel_path.into(),
-            base_order + idx as u32,
-            None,
-            category,
-            is_key_scene,
-            lines,
-            target_langs,
-        ));
+    let mut cur_order = base_order;
+    for (sid, lines) in by_scene {
+        if has_explicit_scene_col {
+            out.push(make_scene(
+                sid,
+                rel_path.into(),
+                cur_order,
+                None,
+                category,
+                is_key_scene,
+                lines,
+                target_langs,
+            ));
+            cur_order += 1;
+        } else {
+            let chunks = make_chunked_flat_scenes(
+                &sid,
+                rel_path,
+                cur_order,
+                None,
+                category,
+                is_key_scene,
+                lines,
+                target_langs,
+            );
+            cur_order += chunks.len() as u32;
+            out.extend(chunks);
+        }
     }
     Ok(out)
 }
@@ -583,16 +679,16 @@ fn parse_po(
     if lines.is_empty() {
         return Ok(vec![]);
     }
-    Ok(vec![make_scene(
-        stem.to_string(),
-        rel_path.into(),
+    Ok(make_chunked_flat_scenes(
+        stem,
+        rel_path,
         base_order,
         None,
         category,
         is_key_scene,
         lines,
         target_langs,
-    )])
+    ))
 }
 
 fn unquote_po(s: &str) -> String {
@@ -644,16 +740,16 @@ fn parse_plain_txt(
     if lines.is_empty() {
         return Ok(vec![]);
     }
-    Ok(vec![make_scene(
-        stem.to_string(),
-        rel_path.into(),
+    Ok(make_chunked_flat_scenes(
+        stem,
+        rel_path,
         base_order,
         None,
         category,
         is_key_scene,
         lines,
         target_langs,
-    )])
+    ))
 }
 
 /// Extract byte spans `(start, end)` of control codes / placeholders in `text`.

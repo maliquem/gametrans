@@ -206,7 +206,21 @@ pub async fn run_scene_locked(
             if let Some(notes) = feedback {
                 p3.user_prompt.push_str(&format!("\nBlind reader observations to verify against source: {notes:?}"));
             }
-            let r3 = invoke_role(&client, &cfg.fast, &p3, 2048).await?;
+            if scene.is_key_scene {
+                let other_lang = match lang {
+                    TargetLang::En => TargetLang::PtBr,
+                    TargetLang::PtBr => TargetLang::En,
+                };
+                if let Some(sib_s2) = db.get_step2(&scene.id, other_lang)? {
+                    p3 = p3.with_sibling_parity_reference(&scene, other_lang, &sib_s2);
+                }
+            }
+            let s3_target = if scene.is_key_scene {
+                &cfg.writer
+            } else {
+                &cfg.fast
+            };
+            let r3 = invoke_role(&client, s3_target, &p3, 2048).await?;
             let v3 = extract_json_payload(&r3.text)?;
             let audit = Step3Audit {
                 scene_id: scene.id.clone(),
@@ -345,8 +359,9 @@ pub fn export_stage_batch_jsonl(
         "step1" => &cfg.writer,
         "step2_general" => &cfg.writer,
         "step2_key" => &cfg.master,
-        "step3" => &cfg.fast,
-        other => return Err(anyhow!("unknown batch stage '{other}'; use step1|step2_general|step2_key|step3")),
+        "step3" | "step3_general" => &cfg.fast,
+        "step3_key" => &cfg.writer,
+        other => return Err(anyhow!("unknown batch stage '{other}'; use step1|step2_general|step2_key|step3|step3_general|step3_key")),
     };
     let (provider, model) = match role {
         RoleTarget::Api {
@@ -398,7 +413,13 @@ pub fn export_stage_batch_jsonl(
                     count += 1;
                 }
             }
-            "step3" => {
+            "step3" | "step3_general" | "step3_key" => {
+                if stage == "step3_general" && sc.is_key_scene {
+                    continue;
+                }
+                if stage == "step3_key" && !sc.is_key_scene {
+                    continue;
+                }
                 let Some(s1) = db.get_step1(&sc.id)? else {
                     continue;
                 };
@@ -416,6 +437,15 @@ pub fn export_stage_batch_jsonl(
                     }
                     let mut prompt = build_step3_prompt(sc, &ctx, &s1, &s2, lang)
                         .with_style_warnings(&lint);
+                    if sc.is_key_scene {
+                        let other_lang = match lang {
+                            TargetLang::En => TargetLang::PtBr,
+                            TargetLang::PtBr => TargetLang::En,
+                        };
+                        if let Some(sib) = db.get_step2(&sc.id, other_lang)? {
+                            prompt = prompt.with_sibling_parity_reference(sc, other_lang, &sib);
+                        }
+                    }
                     if let Some(notes) = db.editorial::<String>(&gt_context::blind_key(&s2))? {
                         prompt.user_prompt.push_str(&format!("\nBlind reader observations to verify against source: {notes:?}"));
                     } else if knowledge.editorial.blind_review {
@@ -440,6 +470,212 @@ pub fn export_stage_batch_jsonl(
     })
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BatchImportSummary {
+    pub jsonl_path: String,
+    pub total_lines_read: usize,
+    pub imported_step1: usize,
+    pub imported_step2: usize,
+    pub imported_step3: usize,
+    pub lint_passed: usize,
+    pub lint_failed: usize,
+    pub skipped_or_failed: usize,
+    pub errors: Vec<String>,
+}
+
+fn parse_batch_response_line(line: &str) -> Result<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim())?;
+    let custom_id = v
+        .get("custom_id")
+        .or_else(|| v.get("key"))
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("batch JSONL row missing 'custom_id' or 'key'"))?
+        .to_string();
+
+    // 1. Gemini Batch output: {"key":"...", "response": {"candidates":[{"content":{"parts":[{"text":"..."}]}}], "modelVersion":"..."}}
+    if let Some(resp) = v.get("response") {
+        if let Some(txt) = resp
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|x| x.as_str())
+        {
+            let model = resp
+                .get("modelVersion")
+                .and_then(|x| x.as_str())
+                .unwrap_or("batch_gemini")
+                .to_string();
+            return Ok((custom_id, txt.to_string(), model));
+        }
+        // 2. OpenAI Batch output: {"custom_id":"...", "response": {"status_code": 200, "body": {"model":"...", "choices":[{"message":{"content":"..."}}]}}}
+        if let Some(txt) = resp
+            .pointer("/body/choices/0/message/content")
+            .and_then(|x| x.as_str())
+        {
+            let model = resp
+                .pointer("/body/model")
+                .and_then(|x| x.as_str())
+                .unwrap_or("batch_openai")
+                .to_string();
+            return Ok((custom_id, txt.to_string(), model));
+        }
+    }
+
+    // 3. Anthropic Message Batches output: {"custom_id":"...", "result": {"type":"succeeded", "message":{"model":"...", "content":[{"text":"..."}]}}}
+    if let Some(txt) = v
+        .pointer("/result/message/content/0/text")
+        .and_then(|x| x.as_str())
+    {
+        let model = v
+            .pointer("/result/message/model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("batch_anthropic")
+            .to_string();
+        return Ok((custom_id, txt.to_string(), model));
+    }
+
+    // 4. Direct unwrapped response fallback: {"custom_id":"...", "text":"..."}
+    if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+        let model = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("batch_import")
+            .to_string();
+        return Ok((custom_id, txt.to_string(), model));
+    }
+
+    Err(anyhow!("unrecognized or failed Batch API response envelope for '{custom_id}'"))
+}
+
+/// Ingest a completed Batch API response JSONL (Gemini, Anthropic, or OpenAI) through the strict
+/// anti-shortcut state machine (`Step 1`, `Step 2 + 0-token Rust Lint`, `Step 3`).
+pub fn import_stage_batch_jsonl(
+    db: &ProjectDb,
+    lint_cfg: &LintConfig,
+    jsonl_path: &Path,
+) -> Result<BatchImportSummary> {
+    let raw = fs::read_to_string(jsonl_path)
+        .map_err(|e| anyhow!("reading batch JSONL {}: {e}", jsonl_path.display()))?;
+    let meta = db.get_meta()?;
+    let knowledge = db.merged_knowledge()?;
+    let mut summary = BatchImportSummary {
+        jsonl_path: jsonl_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        summary.total_lines_read += 1;
+        let row_res = (|| -> Result<()> {
+            let (cid, text, model_used) = parse_batch_response_line(trimmed)?;
+            let parts: Vec<&str> = cid.split('|').collect();
+            let val = extract_json_payload(&text)?;
+            match parts.as_slice() {
+                ["step1", scene_id] => {
+                    let s1 = Step1Fidelity {
+                        scene_id: (*scene_id).to_string(),
+                        source_lang: meta.source_lang,
+                        summary: val["summary"].as_str().unwrap_or_default().to_string(),
+                        tone_profile: val["tone_profile"].as_str().unwrap_or_default().to_string(),
+                        beats: serde_json::from_value(
+                            val.get("beats").cloned().unwrap_or_else(|| serde_json::json!([])),
+                        )?,
+                        invariants: serde_json::from_value(
+                            val.get("invariants")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        )?,
+                        cjk_notes: serde_json::from_value(
+                            val.get("cjk_notes")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        )?,
+                        model_used,
+                        created_at: Utc::now(),
+                    };
+                    db.submit_step1(s1)?;
+                    summary.imported_step1 += 1;
+                }
+                ["step2", scene_id, lang_str] => {
+                    let lang = TargetLang::parse(lang_str)
+                        .ok_or_else(|| anyhow!("invalid target_lang '{lang_str}' in '{cid}'"))?;
+                    let prev_attempt = db
+                        .get_step2(scene_id, lang)?
+                        .map_or(0, |d| d.attempt);
+                    let lines: BTreeMap<String, String> =
+                        serde_json::from_value(val["lines"].clone())
+                            .map_err(|e| anyhow!("Step 2 missing `lines` map in '{cid}': {e}"))?;
+                    let s2 = Step2Localization {
+                        scene_id: (*scene_id).to_string(),
+                        target_lang: lang,
+                        lines: lines.clone(),
+                        translator_notes: val["translator_notes"].as_str().map(str::to_string),
+                        model_used,
+                        attempt: prev_attempt + 1,
+                        created_at: Utc::now(),
+                    };
+                    let sc = db.submit_step2(s2)?;
+                    let recent = db.recent_crutch_counts(lang, sc.order_index, 12)?;
+                    let (rep, clog) =
+                        lint_scene(&sc, lang, &lines, &knowledge, &recent, lint_cfg);
+                    let passed = rep.passed;
+                    db.record_lint(rep)?;
+                    db.record_crutch_hits(&clog)?;
+                    summary.imported_step2 += 1;
+                    if passed {
+                        summary.lint_passed += 1;
+                    } else {
+                        summary.lint_failed += 1;
+                    }
+                }
+                ["step3", scene_id, lang_str] => {
+                    let lang = TargetLang::parse(lang_str)
+                        .ok_or_else(|| anyhow!("invalid target_lang '{lang_str}' in '{cid}'"))?;
+                    if knowledge.editorial.blind_review {
+                        let draft = db
+                            .get_step2(scene_id, lang)?
+                            .ok_or_else(|| anyhow!("missing Step 2 for '{cid}'"))?;
+                        anyhow::ensure!(
+                            db.editorial::<String>(&gt_context::blind_key(&draft))?.is_some(),
+                            "blind_review feedback missing for '{cid}'"
+                        );
+                    }
+                    let audit = Step3Audit {
+                        scene_id: (*scene_id).to_string(),
+                        target_lang: lang,
+                        approved: serde_json::from_value(val["approved"].clone())?,
+                        has_real_conflict: serde_json::from_value(
+                            val.get("has_real_conflict")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Bool(false)),
+                        )?,
+                        issues: serde_json::from_value(
+                            val.get("issues")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        )?,
+                        summary: val["summary"].as_str().unwrap_or("").to_string(),
+                        model_used,
+                        created_at: Utc::now(),
+                    };
+                    db.submit_step3(audit)?;
+                    summary.imported_step3 += 1;
+                }
+                _ => return Err(anyhow!("unsupported custom_id format '{cid}'")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = row_res {
+            summary.skipped_or_failed += 1;
+            if summary.errors.len() < 50 {
+                summary.errors.push(format!("row {}: {e:#}", idx + 1));
+            }
+        }
+    }
+    Ok(summary)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VwfShortenReport {
     pub target_lang: TargetLang,
@@ -455,7 +691,14 @@ pub struct VwfShortenReport {
 fn is_vwf_overflow_code(code: &str) -> bool {
     matches!(
         code,
-        "VWF_WIDTH_OVERFLOW" | "VWF_LINE_OVERFLOW" | "LINE_COUNT_OVERFLOW"
+        "VWF_WIDTH_OVERFLOW"
+            | "VWF_LINE_OVERFLOW"
+            | "LINE_COUNT_OVERFLOW"
+            | "WIDTH_OVERFLOW"
+            | "LINE_OVERFLOW"
+            | "PAGE_OVERFLOW"
+            | "BYTE_OVERFLOW"
+            | "CODE_UNIT_OVERFLOW"
     )
 }
 
@@ -503,32 +746,84 @@ pub async fn shorten_vwf_overflows(
             }
             iterations_used += 1;
 
-            // Collect ONLY the overflowing lines so compliant lines spend 0 tokens!
+            let s1 = db.get_step1(&sc.id)?;
+            let ctx = route_context(db, &scenes, sc, &knowledge, s1.as_ref())?;
+
+            // Collect ONLY the overflowing lines + their scoped voice/glossary/note metadata so compliant lines spend 0 tokens!
             let mut prompt_lines = Vec::new();
+            let mut speakers_hit = std::collections::BTreeSet::new();
+            let mut joined_src = String::new();
             for iss in &overflow_issues {
                 let src_line = sc.lines.iter().find(|l| l.line_id == iss.line_id);
+                if let Some(sl) = src_line {
+                    joined_src.push_str(&sl.source);
+                    joined_src.push('\n');
+                    if let Some(ref sp) = sl.speaker_id {
+                        speakers_hit.insert(sp.clone());
+                    }
+                }
+                let cjk_note = s1.as_ref().and_then(|st| {
+                    st.cjk_notes
+                        .iter()
+                        .find(|n| n.line_id == iss.line_id)
+                });
                 let cur_txt = s2.lines.get(&iss.line_id).cloned().unwrap_or_default();
                 prompt_lines.push(serde_json::json!({
                     "line_id": iss.line_id,
+                    "speaker_id": src_line.and_then(|l| l.speaker_id.as_deref()),
                     "source": src_line.map(|l| l.source.as_str()).unwrap_or(""),
                     "current_translation": cur_txt,
                     "max_px": src_line.and_then(|l| l.max_px),
                     "max_lines": src_line.and_then(|l| l.max_lines),
                     "required_tags": src_line.map(|l| l.tags.clone()).unwrap_or_default(),
+                    "cjk_note": cjk_note,
                     "issue": iss.message,
                 }));
             }
 
+            let mut guardrails = String::new();
+            if let Some(ref st) = s1
+                && !st.invariants.is_empty()
+            {
+                guardrails.push_str(&format!("SCENE INVARIANTS: {:?}\n", st.invariants));
+            }
+            let scoped_glossary = gt_context::match_glossary(&joined_src, &knowledge.glossary);
+            if !scoped_glossary.is_empty() {
+                guardrails.push_str("REQUIRED GLOSSARY FOR THESE LINES:\n");
+                for g in &scoped_glossary {
+                    let term = match lang {
+                        TargetLang::En => &g.en,
+                        TargetLang::PtBr => &g.pt_br,
+                    };
+                    if !term.trim().is_empty() {
+                        guardrails.push_str(&format!(
+                            "- {} => '{}' (locked={})\n",
+                            g.source, term, g.locked_by_user
+                        ));
+                    }
+                }
+            }
+            for v in ctx.active_voices.iter().filter(|v| speakers_hit.contains(&v.speaker_id)) {
+                guardrails.push_str(&format!(
+                    "VOICE {}: formality={}, cadence={}, gender={:?}, notes={}\n",
+                    v.speaker_id, v.formality, v.cadence, v.grammatical_gender, v.notes
+                ));
+            }
+
             let prompt = crate::prompts::BuiltPrompt {
                 system_cacheable: format!(
-                    "You are a precision game localization editor for {}. Tighten ONLY the overflowing text lines below \
-so they fit inside their exact pixel/line budget without losing meaning, character voice, glossary terms, or control tags. \
+                    "GAME BIBLE CORE:\n{}\n\n\
+ROLE — Precision Game Localization Editor for {}:\n\
+Tighten ONLY the overflowing text lines below so they fit inside their exact pixel/line/byte budget \
+without losing meaning, character voice, grammatical gender, glossary terms, or control tags.\n\
 Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<shorter line>\"}}}}.",
+                    ctx.cacheable_bible_core,
                     lang.display_name()
                 ),
                 user_prompt: format!(
-                    "Round {round} VWF overflow tightening for scene '{}'. Shorten each line crisply:\n{}",
+                    "Round {round} VWF overflow tightening for scene '{}'.\n{}Shorten each line crisply:\n{}",
                     sc.id,
+                    guardrails,
                     serde_json::to_string_pretty(&prompt_lines)?
                 ),
             };
@@ -584,4 +879,17 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
         iterations_used,
         review_again,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vwf_overflow_code;
+
+    #[test]
+    fn vwf_overflow_codes_include_byte_and_code_unit_overflow() {
+        assert!(is_vwf_overflow_code("BYTE_OVERFLOW"));
+        assert!(is_vwf_overflow_code("CODE_UNIT_OVERFLOW"));
+        assert!(is_vwf_overflow_code("VWF_WIDTH_OVERFLOW"));
+        assert!(!is_vwf_overflow_code("TAG_ORDER_CHANGED"));
+    }
 }

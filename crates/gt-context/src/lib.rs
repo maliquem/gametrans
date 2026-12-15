@@ -63,6 +63,7 @@ mod tests {
                     notes: "filler".into(),
                     locked_by_user: false,
                     scope: KnowledgeScope::Game,
+                    ..Default::default()
                 },
             );
         }
@@ -427,5 +428,273 @@ mod tests {
             "Prefix pair should still match 'okay': {:?}",
             rep_sl.style_warnings
         );
+    }
+
+    #[test]
+    fn default_continuity_unicode_slop_profile_lint_flat_chunking_and_mattr_work() {
+        use chrono::Utc;
+        use tempfile::tempdir;
+
+        // 1. Default linear continuity without explicit editorial.parents populates approved_memory & translated_last_lines!
+        let dir = tempdir().unwrap();
+        let db = ProjectDb::open(dir.path().join("project.redb")).unwrap();
+        db.save_meta(&ProjectMeta {
+            slug: "cont".into(),
+            name: "Continuity".into(),
+            series_slug: None,
+            series_db_path: None,
+            source_lang: SourceLang::Ja,
+            target_langs: vec![TargetLang::En, TargetLang::PtBr],
+            source_dir: "src".into(),
+            docs_dir: "docs".into(),
+            backup_dir: None,
+            creative_direction_approved: true,
+            cost_approved: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+
+        let s1 = Scene {
+            id: "ch1_01".into(),
+            file_path: "ch1.json".into(),
+            order_index: 0,
+            arc_id: Some("intro".into()),
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: vec![SceneLine {
+                line_id: "L1".into(),
+                speaker_id: Some("lin".into()),
+                source: "待て。".into(),
+                box_index: 0,
+                max_px: None,
+                max_lines: None,
+                tags: vec![],
+                notes: None,
+                locked_by_user: false,
+            }],
+            source_blake3: blake3_hex("1"),
+            state_by_lang: BTreeMap::from([(TargetLang::PtBr, SceneState::Reviewed)]),
+        };
+        let s2 = Scene {
+            id: "ch1_02".into(),
+            file_path: "ch1.json".into(),
+            order_index: 1,
+            arc_id: Some("intro".into()),
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: vec![SceneLine {
+                line_id: "L1".into(),
+                speaker_id: Some("lin".into()),
+                source: "行くぞ。".into(),
+                box_index: 0,
+                max_px: None,
+                max_lines: None,
+                tags: vec![],
+                notes: None,
+                locked_by_user: false,
+            }],
+            source_blake3: blake3_hex("2"),
+            state_by_lang: BTreeMap::new(),
+        };
+        db.upsert_scenes(&[s1.clone(), s2.clone()]).unwrap();
+        db.submit_step1(Step1Fidelity {
+            scene_id: "ch1_01".into(),
+            source_lang: SourceLang::Ja,
+            summary: "Lin stops.".into(),
+            tone_profile: "tense".into(),
+            beats: vec![],
+            invariants: vec![],
+            cjk_notes: vec![],
+            model_used: "m".into(),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+        db.submit_step2(Step2Localization {
+            scene_id: "ch1_01".into(),
+            target_lang: TargetLang::PtBr,
+            lines: BTreeMap::from([("L1".into(), "Espera aí, tu.".into())]),
+            translator_notes: None,
+            model_used: "m".into(),
+            attempt: 1,
+            created_at: Utc::now(),
+        })
+        .unwrap();
+        db.record_lint(LintReport {
+            scene_id: "ch1_01".into(),
+            target_lang: TargetLang::PtBr,
+            passed: true,
+            hard_errors: vec![],
+            style_warnings: vec![],
+            failing_line_ids: vec![],
+            checked_at: Utc::now(),
+        })
+        .unwrap();
+        db.submit_step3(Step3Audit {
+            scene_id: "ch1_01".into(),
+            target_lang: TargetLang::PtBr,
+            approved: true,
+            has_real_conflict: false,
+            issues: vec![],
+            summary: "ok".into(),
+            model_used: "m".into(),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        let all = db.list_scenes().unwrap();
+        let k = db.merged_knowledge().unwrap();
+        assert!(k.editorial.parents.is_empty());
+        let pack = route_context(&db, &all, &all[1], &k, None).unwrap();
+        assert_eq!(pack.approved_memory.len(), 1);
+        assert_eq!(pack.approved_memory[0].text, "Espera aí, tu.");
+        assert_eq!(
+            pack.prev_scene_tail.unwrap().translated_last_lines[&TargetLang::PtBr][0],
+            "[lin] Espera aí, tu."
+        );
+
+        // 2. Accented uppercase PT-BR slop + Callback echo + Unified InsertionProfile TAG_ORDER_CHANGED in lint_scene!
+        let mut kg = MergedKnowledge::default();
+        kg.bible.custom_slop_blacklist_pt = vec!["é um espetáculo".into(), "à deriva".into()];
+        kg.callbacks.push(CallbackEntry {
+            id: "cb1".into(),
+            kind: CallbackKind::Foreshadowing,
+            trigger_phrases: vec!["約束の鐘".into()],
+            origin_scene_id: "ch0_00".into(),
+            canonical_en: "the promised bell".into(),
+            canonical_pt_br: "o sino prometido".into(),
+            notes: "exact phrase".into(),
+            scope: KnowledgeScope::Series,
+        });
+        let mut prof = crate::insert::InsertionProfile::from_preset("pc_utf8", "demo", "Demo", "ja").unwrap();
+        prof.tags.ordered_tags = vec!["%s".into(), "%d".into()];
+
+        let sc_lint = Scene {
+            id: "ch2_01".into(),
+            file_path: "ch2.json".into(),
+            order_index: 2,
+            arc_id: None,
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: vec![SceneLine {
+                line_id: "L1".into(),
+                speaker_id: Some("lin".into()),
+                source: "約束の鐘を%sに%d回鳴らせ。".into(),
+                box_index: 0,
+                max_px: None,
+                max_lines: None,
+                tags: vec!["%s".into(), "%d".into()],
+                notes: None,
+                locked_by_user: false,
+            }],
+            source_blake3: blake3_hex("3"),
+            state_by_lang: BTreeMap::new(),
+        };
+        let tr_pt = BTreeMap::from([(
+            "L1".into(),
+            "É um espetáculo tocar o sino %d vezes para %s.".into(),
+        )]);
+        let lcfg = LintConfig {
+            insertion_profile: Some((prof, dir.path().to_path_buf())),
+            ..Default::default()
+        };
+        let (rep, _) = lint_scene(&sc_lint, TargetLang::PtBr, &tr_pt, &kg, &BTreeMap::new(), &lcfg);
+        assert!(
+            rep.hard_errors.iter().any(|e| e.code == "TAG_ORDER_CHANGED"),
+            "expected TAG_ORDER_CHANGED from unified profile lint, got {:?}",
+            rep.hard_errors
+        );
+        assert!(
+            rep.style_warnings.iter().any(|w| w.code == "AI_SLOP_OR_ANACHRONISM"),
+            "expected accented uppercase É um espetáculo match, got {:?}",
+            rep.style_warnings
+        );
+        assert!(
+            rep.style_warnings.iter().any(|w| w.code == "CALLBACK_ECHO_DIVERGENCE"),
+            "expected CALLBACK_ECHO_DIVERGENCE when canonical phrase missing, got {:?}",
+            rep.style_warnings
+        );
+
+        // 3. Flat file > 40 lines splits cleanly into sub-scenes
+        let src_dir = dir.path().join("flat_src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let big_txt: String = (1..=95).map(|i| format!("リン：テスト行{i}です。\n")).collect();
+        std::fs::write(src_dir.join("big.txt"), big_txt).unwrap();
+        let scan = scan_directory(&src_dir, &[TargetLang::En]).unwrap();
+        assert_eq!(scan.total_lines, 95);
+        assert!(scan.scenes.len() >= 3, "expected >=3 chunked scenes, got {}", scan.scenes.len());
+        assert!(scan.scenes.iter().all(|s| s.lines.len() <= 40));
+
+        // 4. Vitality strips control tags from trigrams and computes MATTR-100
+        let vit_sc = Scene {
+            id: "v1".into(),
+            file_path: "v.json".into(),
+            order_index: 0,
+            arc_id: None,
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: (1..=6)
+                .map(|i| SceneLine {
+                    line_id: format!("L{i}"),
+                    speaker_id: Some("hero".into()),
+                    source: "x".into(),
+                    box_index: i,
+                    max_px: None,
+                    max_lines: None,
+                    tags: vec!["{COLOR:01}".into()],
+                    notes: None,
+                    locked_by_user: false,
+                })
+                .collect(),
+            source_blake3: blake3_hex("v"),
+            state_by_lang: BTreeMap::new(),
+        };
+        let vit_s2 = BTreeMap::from([(
+            "v1".to_string(),
+            Step2Localization {
+                scene_id: "v1".into(),
+                target_lang: TargetLang::En,
+                lines: (1..=6)
+                    .map(|i| (format!("L{i}"), format!("{{COLOR:01}} Word{i} unique{i} fresh{i}")))
+                    .collect(),
+                translator_notes: None,
+                model_used: "m".into(),
+                attempt: 1,
+                created_at: Utc::now(),
+            },
+        )]);
+        let vrep = compute_vitality_report(&[vit_sc], &BTreeMap::new(), &vit_s2, TargetLang::En);
+        assert!(
+            !vrep.top_repeated_trigrams.iter().any(|(t, _)| t.contains("color")),
+            "control tags should not enter trigrams: {:?}",
+            vrep.top_repeated_trigrams
+        );
+        assert!(vrep.speaker_stats[0].mattr_100 > 0.9);
+
+        // 5. Unrelated file with arc_id=None must NOT inherit continuity from another file
+        let mut s_other_file = s2.clone();
+        s_other_file.id = "ch2_other".into();
+        s_other_file.file_path = "ch2.json".into();
+        s_other_file.order_index = 2;
+        s_other_file.arc_id = None;
+        let mut s1_no_arc = s1.clone();
+        s1_no_arc.arc_id = None;
+        db.upsert_scenes(&[s1_no_arc, s_other_file.clone()]).unwrap();
+        let all2 = db.list_scenes().unwrap();
+        let pack_iso = route_context(&db, &all2, &all2[2], &k, None).unwrap();
+        assert!(pack_iso.prev_scene_tail.is_none());
+        assert!(pack_iso.approved_memory.is_empty());
+
+        // 6. Broken InsertionProfile (missing .tbl) must emit PROFILE_LOAD_ERROR instead of silently passing
+        let mut bad_prof = crate::insert::InsertionProfile::from_preset("pc_utf8", "bad", "Bad", "ja").unwrap();
+        bad_prof.encoding.kind = "tbl".into();
+        bad_prof.encoding.tbl_path = Some("does_not_exist.tbl".into());
+        let bad_cfg = LintConfig {
+            insertion_profile: Some((bad_prof, dir.path().to_path_buf())),
+            ..Default::default()
+        };
+        let (bad_rep, _) = lint_scene(&sc_lint, TargetLang::PtBr, &tr_pt, &kg, &BTreeMap::new(), &bad_cfg);
+        assert!(!bad_rep.passed);
+        assert!(bad_rep.hard_errors.iter().any(|e| e.code == "PROFILE_LOAD_ERROR"));
     }
 }

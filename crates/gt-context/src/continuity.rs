@@ -19,10 +19,17 @@ pub fn route_context(
     s1: Option<&Step1Fidelity>,
 ) -> CoreResult<SurgicalContextPack> {
     let mut pos = scenes.iter().position(|s| s.id == sc.id).unwrap_or(0);
+    let explicit_routes = !k.editorial.parents.is_empty();
     let mut chain = Vec::new();
     for _ in 0..16 {
-        let prev = if k.editorial.parents.is_empty() {
-            pos.checked_sub(1)
+        let prev = if !explicit_routes {
+            pos.checked_sub(1).filter(|&p| {
+                let cand = &scenes[p];
+                cand.file_path == sc.file_path
+                    || (sc.arc_id.is_some()
+                        && cand.arc_id == sc.arc_id
+                        && cand.category == sc.category)
+            })
         } else {
             k.editorial
                 .parents
@@ -37,9 +44,30 @@ pub fn route_context(
     let first = chain.first().copied();
     let analysis = first.map(|s| db.get_step1(&s.id)).transpose()?.flatten();
     let mut pack = compile_surgical_context(sc, k, s1, first.map(|s| (s, analysis.as_ref())));
-    if k.editorial.parents.is_empty() {
-        return Ok(pack);
+
+    // Attach already-translated tail lines from the immediate predecessor scene for seamless turn handoff.
+    if let (Some(prev_sc), Some(tail)) = (first, pack.prev_scene_tail.as_mut()) {
+        let tail_ids: Vec<&gt_core::SceneLine> =
+            prev_sc.lines.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+        for lang in [TargetLang::En, TargetLang::PtBr] {
+            if let Some(draft) = db.get_step2(&prev_sc.id, lang)? {
+                let mut tr_lines = Vec::new();
+                for l in &tail_ids {
+                    if let Some(txt) = draft.lines.get(&l.line_id) {
+                        let formatted = match &l.speaker_id {
+                            Some(sp) => format!("[{sp}] {txt}"),
+                            None => txt.clone(),
+                        };
+                        tr_lines.push(formatted);
+                    }
+                }
+                if !tr_lines.is_empty() {
+                    tail.translated_last_lines.insert(lang, tr_lines);
+                }
+            }
+        }
     }
+
     let speakers = sc.unique_speakers();
     for lang in [TargetLang::En, TargetLang::PtBr] {
         let mut turns = Vec::new();

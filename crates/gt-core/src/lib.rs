@@ -226,6 +226,8 @@ mod tests {
             notes: String::new(),
             locked_by_user: true,
             scope: KnowledgeScope::Series,
+            grammatical_gender: Some("masculine".into()),
+            uses_pt_oral_reductions: Some(true),
         };
         series.upsert_voice(voice.clone()).unwrap();
         voice.cadence = "florid".into();
@@ -234,5 +236,100 @@ mod tests {
         assert!(pdb.upsert_voice(voice.clone(), false).is_err());
         pdb.upsert_voice(voice, true).unwrap();
         assert_eq!(pdb.merged_knowledge().unwrap().voices["jack"].cadence, "clipped");
+    }
+
+    #[test]
+    fn leases_prevent_parallel_collisions_and_selective_reopen_preserves_sibling_lang() {
+        let dir = tempdir().unwrap();
+        let db = ProjectDb::open(dir.path().join("project.redb")).unwrap();
+        db.save_meta(&ProjectMeta {
+            slug: "lease_test".into(),
+            name: "Lease Test".into(),
+            series_slug: None,
+            series_db_path: None,
+            source_lang: SourceLang::Ja,
+            target_langs: vec![TargetLang::En, TargetLang::PtBr],
+            source_dir: "src".into(),
+            docs_dir: "docs".into(),
+            backup_dir: None,
+            creative_direction_approved: true,
+            cost_approved: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+        db.upsert_scenes(&[sample_scene()]).unwrap();
+
+        // Agent A claims Step 1; Agent B cannot claim it while unexpired.
+        let l_a = db
+            .try_claim_lease("ch01_s01|step1", "ch01_s01", "step1", None, "agent_a", 120)
+            .unwrap();
+        assert!(l_a.is_some());
+        assert!(db.is_leased_by_other("ch01_s01|step1", Some("agent_b")).unwrap());
+        assert!(!db.is_leased_by_other("ch01_s01|step1", Some("agent_a")).unwrap());
+        let l_b = db
+            .try_claim_lease("ch01_s01|step1", "ch01_s01", "step1", None, "agent_b", 120)
+            .unwrap();
+        assert!(l_b.is_none());
+
+        // Submitting Step 1 automatically clears the Step 1 lease.
+        db.submit_step1(Step1Fidelity {
+            scene_id: "ch01_s01".into(),
+            source_lang: SourceLang::Ja,
+            summary: "Jack calls out.".into(),
+            tone_profile: "urgent".into(),
+            beats: vec![],
+            invariants: vec![],
+            cjk_notes: vec![],
+            model_used: "test".into(),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+        assert!(!db.is_leased_by_other("ch01_s01|step1", Some("agent_b")).unwrap());
+
+        // Advance both EN and PT-BR to Reviewed.
+        for (lang, txt) in [(TargetLang::En, "Hey, wait."), (TargetLang::PtBr, "Ei, espera.")] {
+            db.submit_step2(Step2Localization {
+                scene_id: "ch01_s01".into(),
+                target_lang: lang,
+                lines: BTreeMap::from([("L001".into(), txt.into())]),
+                translator_notes: None,
+                model_used: "test".into(),
+                attempt: 1,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+            db.record_lint(LintReport {
+                scene_id: "ch01_s01".into(),
+                target_lang: lang,
+                passed: true,
+                hard_errors: vec![],
+                style_warnings: vec![],
+                failing_line_ids: vec![],
+                checked_at: Utc::now(),
+            })
+            .unwrap();
+            db.submit_step3(Step3Audit {
+                scene_id: "ch01_s01".into(),
+                target_lang: lang,
+                approved: true,
+                has_real_conflict: false,
+                issues: vec![],
+                summary: "ok".into(),
+                model_used: "test".into(),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        }
+
+        // Selective reopen on PT-BR only MUST keep Step 1 and EN Reviewed!
+        db.reopen_editorial_selective(&[], &[("ch01_s01".into(), TargetLang::PtBr)])
+            .unwrap();
+        let sc = db.get_scene("ch01_s01").unwrap();
+        assert!(db.get_step1("ch01_s01").unwrap().is_some());
+        assert_eq!(sc.state_by_lang.get(&TargetLang::En), Some(&SceneState::Reviewed));
+        assert_eq!(sc.state_by_lang.get(&TargetLang::PtBr), Some(&SceneState::Step1Done));
+        let prev_pt: Step2Localization = db.editorial("previous/ch01_s01|pt-BR").unwrap().unwrap();
+        assert_eq!(prev_pt.lines["L001"], "Ei, espera.");
     }
 }

@@ -267,4 +267,131 @@ mod tests {
         let err = invoke_role(&client, &role(addr), &prompt, 10).await.unwrap_err();
         assert!(!is_provider_unavailable(&err), "{err:#}");
     }
+
+    #[test]
+    fn batch_jsonl_export_and_import_roundtrip_enforces_lint_and_fsm() {
+        use chrono::Utc;
+        use gt_context::LintConfig;
+        use gt_core::*;
+        use std::collections::BTreeMap;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let db = ProjectDb::open(dir.path().join("project.redb")).unwrap();
+        db.save_meta(&ProjectMeta {
+            slug: "batch_rt".into(),
+            name: "Batch RT".into(),
+            series_slug: None,
+            series_db_path: None,
+            source_lang: SourceLang::Ja,
+            target_langs: vec![TargetLang::En, TargetLang::PtBr],
+            source_dir: "src".into(),
+            docs_dir: "docs".into(),
+            backup_dir: None,
+            creative_direction_approved: true,
+            cost_approved: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+        db.upsert_scenes(&[Scene {
+            id: "s1".into(),
+            file_path: "a.json".into(),
+            order_index: 0,
+            arc_id: None,
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: vec![SceneLine {
+                line_id: "L1".into(),
+                speaker_id: Some("rei".into()),
+                source: "待て。".into(),
+                box_index: 0,
+                max_px: None,
+                max_lines: None,
+                tags: vec![],
+                notes: None,
+                locked_by_user: false,
+            }],
+            source_blake3: blake3_hex("x"),
+            state_by_lang: BTreeMap::new(),
+        }])
+        .unwrap();
+
+        let cfg = ProvidersConfig::default();
+        let req_path = dir.path().join("req_s1.jsonl");
+        let exp1 = export_stage_batch_jsonl(&db, &cfg, "step1", &req_path).unwrap();
+        assert_eq!(exp1.request_count, 1);
+
+        // Simulate Gemini, OpenAI, and Anthropic Batch API responses across Steps 1, 2, and 3!
+        let resp_path = dir.path().join("responses.jsonl");
+        let s1_txt = serde_json::json!({
+            "summary": "Rei stops them.",
+            "tone_profile": "tense",
+            "beats": [],
+            "invariants": ["short command"],
+            "cjk_notes": []
+        }).to_string();
+        let s2_en_txt = serde_json::json!({ "lines": { "L1": "Hold it." } }).to_string();
+        let s2_pt_txt = serde_json::json!({ "lines": { "L1": "Espera." } }).to_string();
+        let s3_ok_txt = serde_json::json!({
+            "approved": true,
+            "has_real_conflict": false,
+            "issues": [],
+            "summary": "Crisp."
+        }).to_string();
+        let rows = [
+            serde_json::json!({
+                "key": "step1|s1",
+                "response": {
+                    "modelVersion": "gemini-4-neon",
+                    "candidates": [{"content": {"parts": [{"text": s1_txt}]}}]
+                }
+            }),
+            serde_json::json!({
+                "custom_id": "step2|s1|en",
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "model": "gpt-batch",
+                        "choices": [{"message": {"content": s2_en_txt}}]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "custom_id": "step2|s1|pt-BR",
+                "result": {
+                    "type": "succeeded",
+                    "message": {
+                        "model": "claude-batch",
+                        "content": [{"text": s2_pt_txt}]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "key": "step3|s1|en",
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": s3_ok_txt}]}}]
+                }
+            }),
+            serde_json::json!({
+                "key": "step3|s1|pt-BR",
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": s3_ok_txt}]}}]
+                }
+            }),
+        ];
+        let body: String = rows.iter().map(|r| format!("{}\n", r)).collect();
+        std::fs::write(&resp_path, body).unwrap();
+
+        let imp = import_stage_batch_jsonl(&db, &LintConfig::default(), &resp_path).unwrap();
+        assert_eq!(imp.imported_step1, 1);
+        assert_eq!(imp.imported_step2, 2);
+        assert_eq!(imp.lint_passed, 2);
+        assert_eq!(imp.imported_step3, 2);
+        assert_eq!(imp.skipped_or_failed, 0, "errors: {:?}", imp.errors);
+
+        let sc = db.get_scene("s1").unwrap();
+        assert_eq!(sc.state_by_lang.get(&TargetLang::En), Some(&SceneState::Reviewed));
+        assert_eq!(sc.state_by_lang.get(&TargetLang::PtBr), Some(&SceneState::Reviewed));
+    }
 }

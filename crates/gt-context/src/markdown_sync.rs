@@ -40,6 +40,20 @@ pub fn sync_project_markdown(db: &ProjectDb, docs_dir: &Path) -> Result<Vec<Stri
     Ok(written)
 }
 
+/// Lightweight sync updating ONLY `inventario.md` (avoids rewriting Bible & Glossary on every step submission).
+pub fn sync_inventory_markdown_only(db: &ProjectDb, docs_dir: &Path) -> Result<String> {
+    fs::create_dir_all(docs_dir)?;
+    let meta = db.get_meta()?;
+    let scenes = db.list_scenes()?;
+    let graphics = db.list_graphic_assets()?;
+    let inv_path = docs_dir.join("inventario.md");
+    fs::write(
+        &inv_path,
+        render_inventory_md(&meta.name, &scenes, &graphics, &meta.target_langs),
+    )?;
+    Ok(inv_path.to_string_lossy().into_owned())
+}
+
 /// Sync shared series Markdown mirrors (`biblia_serie.md`, `glossario_serie.md`).
 pub fn sync_series_markdown(sdb: &SeriesDb, docs_dir: &Path) -> Result<Vec<String>> {
     fs::create_dir_all(docs_dir)?;
@@ -141,6 +155,9 @@ fn render_bible_md(
     out.push_str(&format!("- **Âncoras estilísticas:** {}\n", b.style_anchors.join("; ")));
     out.push_str(&format!("- **Leitmotifs:** {}\n", b.leitmotifs.join("; ")));
     out.push_str(&format!("- **Contrações (EN):** {}\n", b.en_contractions_policy));
+    if !b.pt_register_policy.is_empty() {
+        out.push_str(&format!("- **Registro / Tratamento (PT-BR):** {}\n", b.pt_register_policy));
+    }
     out.push_str(&format!("- **Honoríficos CJK:** {}\n", b.cjk_honorifics_policy));
     out.push_str(&format!("\n## Guia de Prosa\n\n{}\n", b.prose_guidelines));
     out.push_str(&format!("\n## Regras Técnicas\n\n{}\n", b.technical_rules));
@@ -153,19 +170,21 @@ fn render_bible_md(
     }
     if !voices.is_empty() {
         out.push_str("\n## Perfis de Voz por Personagem\n\n");
-        out.push_str("| Speaker ID | EN | PT-BR | Escopo | Formalidade | Pronomes CJK | Vocabulário & Cadência |\n");
-        out.push_str("| :--- | :--- | :--- | :---: | :--- | :--- | :--- |\n");
+        out.push_str("| Speaker ID | EN | PT-BR | Gênero | Escopo | Formalidade | Pronomes CJK | Vocabulário & Cadência |\n");
+        out.push_str("| :--- | :--- | :--- | :---: | :---: | :--- | :--- | :--- |\n");
         for v in voices {
             let scope = if v.scope == KnowledgeScope::Series {
                 "série"
             } else {
                 "jogo"
             };
+            let gender = v.grammatical_gender.as_deref().unwrap_or("-");
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} / {} |\n",
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} / {} |\n",
                 v.speaker_id,
                 v.display_name_en,
                 v.display_name_pt,
+                gender,
                 scope,
                 v.formality,
                 v.pronouns_cjk,

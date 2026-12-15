@@ -75,7 +75,7 @@ O passo 3 recebe o parecer para conferir com o original. A execução automátic
 
 ### Impacto das mudanças
 
-Ao editar a bíblia, termos, exemplos, perfis ou rotas, ou repetir a varredura, confira `reopened`. Uma alteração nas referências da cena reabre a análise compartilhada e os dois idiomas. Uma regra global pode afetar todas as cenas. O texto anterior deixa a tradução ativa e fica disponível em `{"action":"previous","scene_id":"farol","target_lang":"pt-BR"}`. Revise as cenas reabertas antes de exportar.
+Ao editar a bíblia, termos, exemplos, perfis ou rotas, ou repetir a varredura, confira `reopened`. Mudanças compartilhadas (fala original, arco, bíblia base ou glossário) reabrem a análise compartilhada e os dois idiomas; ajustes específicos de um idioma (`variants`, `gold_samples`, listas de slop/anacronismos, `pt_address_pronoun`, `uses_pt_oral_reductions`) reabrem apenas o idioma afetado, preservando o Passo 1 e o idioma irmão. Uma regra global pode afetar todas as cenas. O texto anterior deixa a tradução ativa e fica disponível em `{"action":"previous","scene_id":"farol","target_lang":"pt-BR"}`. Revise as cenas reabertas antes de exportar.
 
 Para detectar edições feitas em outro projeto da série, execute `{"action":"impact"}` em cada projeto vinculado antes e depois da edição. A primeira execução registra a referência das cenas já analisadas. As próximas reabrem as cenas alteradas. O campo `last_affected` guarda a última lista não vazia.
 
@@ -92,3 +92,9 @@ Inclua todos os IDs da cena. Omita `first` para usar a tradução salva. Entregu
 ```
 
 Cada ID aceita uma avaliação. Use outro ID para um novo leitor. Após a pontuação, `{"action":"result","id":"farol-01"}` revela a ordem, a soma com pesos iguais, o vencedor de estilo ou empate, o original e os erros técnicos de cada versão. Confira a fidelidade antes de adotar a vencedora. A comparação não altera a tradução.
+
+### Revisão humana por HTML/TSV e subagentes paralelos
+
+- Em `bible_sync`, preencha `pt_register_policy` na Bíblia, `grammatical_gender` e `uses_pt_oral_reductions` em cada `VoiceProfile`, e `pt_address_pronoun` em `RelationEdge` para travar concordância de gênero e regime de 2ª pessoa em PT-BR.
+- Ao rodar subagentes paralelos no MCP, inicie o servidor com `gametrans mcp --profile editorial` e passe `agent_id` (e opcionalmente `lease_secs` e `limit`) em `scene_next` para que cada agente reserve cenas distintas sem colisão.
+- Após revisar `revisao_editorial_<slug>.html` e exportar o TSV, reimporte as decisões por idioma com `review_editorial_html` (`import_tsv_path`), `editorial` (`{"action":"import_tsv","tsv_path":"..."}`) ou `gametrans review-import-tsv --tsv ...`: cenas aprovadas sobem para `auditado`, cenas recusadas voltam para reescrita no Passo 2 com o parecer em `previous_audit`, e linhas cujo rascunho mudou após gerar o HTML vão para `ignored_rows`.
