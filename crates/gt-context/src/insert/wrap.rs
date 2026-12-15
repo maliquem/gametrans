@@ -86,7 +86,7 @@ pub fn wrap_and_measure(
     for (pi, raw_page) in raw_pages.iter().enumerate() {
         let mut page_lines: Vec<String> = Vec::new();
         for (para_idx, para) in split_paragraphs(raw_page, nl).into_iter().enumerate() {
-            let indent = if para_idx == 0 {
+            let first_indent = if pi == 0 && para_idx == 0 {
                 limits.first_line_indent_px
             } else {
                 0
@@ -94,8 +94,7 @@ pub fn wrap_and_measure(
             let lines = match mode {
                 "auto_px" => match (font, limits.max_px) {
                     (Some(fm), Some(mp)) => {
-                        let budget = mp.saturating_sub(indent).max(1);
-                        wrap_paragraph_px(para, budget, fm, wrap_cfg, &nb_set)
+                        wrap_paragraph_px(para, mp.max(1), first_indent, fm, wrap_cfg, &nb_set)
                     }
                     _ => vec![para.to_string()],
                 },
@@ -141,7 +140,11 @@ pub fn wrap_and_measure(
                 };
             max_lines_in_page = max_lines_in_page.max(effective_lines);
             for (li, ln) in chunk.iter().enumerate() {
-                let extra_px = if li == 0 { limits.first_line_indent_px } else { 0 };
+                let extra_px = if out_pages.is_empty() && li == 0 {
+                    limits.first_line_indent_px
+                } else {
+                    0
+                };
                 let ch_w = measure_line_chars(ln, tags);
                 max_line_chars = max_line_chars.max(ch_w);
                 if let Some(mc) = limits.max_chars
@@ -239,6 +242,7 @@ fn glue_non_breaking(words: Vec<&str>, nb: &BTreeSet<&str>) -> Vec<String> {
 fn wrap_paragraph_px(
     para: &str,
     max_px: u32,
+    first_line_indent_px: u32,
     font: &FontMetrics,
     cfg: &WrapProfile,
     nb: &BTreeSet<&str>,
@@ -252,10 +256,10 @@ fn wrap_paragraph_px(
     } else {
         raw_words
     };
-    if cfg.prefer_balanced && words.len() <= 80 {
+    if cfg.prefer_balanced && words.len() <= 80 && first_line_indent_px == 0 {
         return wrap_balanced(&words, max_px, |s| font.measure_line_px(s));
     }
-    wrap_greedy(&words, max_px, |s| font.measure_line_px(s))
+    wrap_greedy_indent(&words, max_px, first_line_indent_px, |s| font.measure_line_px(s))
 }
 
 fn wrap_paragraph_chars(
@@ -281,6 +285,15 @@ fn wrap_paragraph_chars(
 }
 
 fn wrap_greedy<F: Fn(&str) -> u32>(words: &[String], max_w: u32, measure: F) -> Vec<String> {
+    wrap_greedy_indent(words, max_w, 0, measure)
+}
+
+fn wrap_greedy_indent<F: Fn(&str) -> u32>(
+    words: &[String],
+    max_w: u32,
+    first_indent: u32,
+    measure: F,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for w in words {
@@ -288,8 +301,13 @@ fn wrap_greedy<F: Fn(&str) -> u32>(words: &[String], max_w: u32, measure: F) -> 
             cur.push_str(w);
             continue;
         }
+        let line_max = if out.is_empty() {
+            max_w.saturating_sub(first_indent).max(1)
+        } else {
+            max_w
+        };
         let cand = format!("{cur} {w}");
-        if measure(&cand) > max_w {
+        if measure(&cand) > line_max {
             out.push(std::mem::take(&mut cur));
             cur.push_str(w);
         } else {

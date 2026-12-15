@@ -72,9 +72,6 @@ fn default_ellipsis() -> String {
 fn default_font_mode() -> String {
     "vwf".into()
 }
-fn default_missing_policy() -> String {
-    "error".into()
-}
 fn default_wrap_mode() -> String {
     "preserve_manual".into()
 }
@@ -408,8 +405,6 @@ pub struct FontProfile {
     pub has_diacritics_es: bool,
     #[serde(default)]
     pub needs_vwf_hack: bool,
-    #[serde(default = "default_missing_policy")]
-    pub missing_glyph_policy: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -526,8 +521,6 @@ pub struct BoxProfile {
     pub speaker_line_cost: u32,
     #[serde(default)]
     pub quote_indent_px: u32,
-    #[serde(default)]
-    pub dynamic_size: bool,
     #[serde(default = "default_expansion_warn")]
     pub expansion_warn_ratio: f64,
     #[serde(default)]
@@ -681,10 +674,6 @@ pub struct TargetSpec {
     pub length_kind: Option<String>,
     #[serde(default)]
     pub length_includes_terminator: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub box_override: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding_override: Option<String>,
     /// For `json_map`: `flat` (`{line_id: text}`) or `nested` (`{scene_id: {line_id: text}}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_layout: Option<String>,
@@ -695,8 +684,6 @@ pub struct DiscProfile {
     /// `ps1_mode2_2352` | `iso_2048`
     #[serde(default = "default_disc_format")]
     pub format: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub clean_images: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_lba_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -721,6 +708,8 @@ pub struct HookMetadata {
 /// Per-line override loaded from `slot_map.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SlotOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_id: Option<String>,
     #[serde(default)]
     pub line_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1203,6 +1192,12 @@ impl InsertionProfile {
                 errors.push(format!(
                     "target '{}' align must be a power of two (got {})",
                     t.id, t.align
+                ));
+            }
+            if t.shift > 31 {
+                errors.push(format!(
+                    "target '{}' shift must be <= 31 (got {})",
+                    t.id, t.shift
                 ));
             }
             for r in &t.regions {

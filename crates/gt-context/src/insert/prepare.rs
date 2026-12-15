@@ -1,6 +1,6 @@
 use super::codec::{
-    DteCandidate, LATIN_ASCII, LATIN_ES_FR, LATIN_PT_BR, TextCodec, format_hex, is_latin_diacritic,
-    normalize_text, parse_hex, suggest_dte_entries,
+    DteCandidate, LATIN_ASCII, LATIN_ES_FR, LATIN_PT_BR, TextCodec, apply_line_endings,
+    format_hex, is_latin_diacritic, normalize_text, parse_hex, suggest_dte_entries,
 };
 use super::profile::{BoxProfile, CustomRuleCheck, InsertionProfile, SlotOverride, TagProfile};
 use super::wrap::{WrapLimits, wrap_and_measure};
@@ -87,6 +87,33 @@ pub struct PrepareReport {
     pub top_expansions: Vec<ExpansionSample>,
     pub issues: Vec<InsertIssue>,
     pub issues_truncated: usize,
+}
+
+/// Scene-scoped translation lookup avoiding collisions when multiple scenes share `L0001..` IDs.
+#[derive(Clone, Debug, Default)]
+pub struct TranslationLookup {
+    pub by_scene: BTreeMap<(String, String), String>,
+    pub flat: BTreeMap<String, String>,
+}
+
+impl TranslationLookup {
+    pub fn insert_scoped(&mut self, scene_id: String, line_id: String, text: String) {
+        self.by_scene.insert((scene_id, line_id), text);
+    }
+
+    pub fn insert_flat(&mut self, line_id: String, text: String) {
+        self.flat.insert(line_id, text);
+    }
+
+    pub fn get(&self, scene_id: &str, line_id: &str) -> Option<&String> {
+        self.by_scene
+            .get(&(scene_id.to_string(), line_id.to_string()))
+            .or_else(|| self.flat.get(line_id))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_scene.is_empty() && self.flat.is_empty()
+    }
 }
 
 /// External global gate signals passed by the CLI/MCP caller.
@@ -195,10 +222,23 @@ impl PreparedRuntime {
         line_id: &str,
         explicit: Option<&str>,
     ) -> (&'a str, &'a BoxProfile) {
-        if let Some(name) = explicit
-            && let Some(cb) = self.compiled_boxes.iter().find(|b| b.name == name)
-        {
-            return (&cb.name, &cb.profile);
+        static FALLBACK: std::sync::OnceLock<BoxProfile> = std::sync::OnceLock::new();
+        let default_box = || {
+            (
+                "default",
+                profile
+                    .boxes
+                    .get("default")
+                    .unwrap_or_else(|| FALLBACK.get_or_init(BoxProfile::default)),
+            )
+        };
+        if let Some(name) = explicit {
+            if name == "default" {
+                return default_box();
+            }
+            if let Some(cb) = self.compiled_boxes.iter().find(|b| b.name == name) {
+                return (&cb.name, &cb.profile);
+            }
         }
         let (cat_en, cat_pt) = cat_names(category);
         for cb in &self.compiled_boxes {
@@ -219,14 +259,7 @@ impl PreparedRuntime {
                 return (&cb.name, &cb.profile);
             }
         }
-        static FALLBACK: std::sync::OnceLock<BoxProfile> = std::sync::OnceLock::new();
-        (
-            "default",
-            profile
-                .boxes
-                .get("default")
-                .unwrap_or_else(|| FALLBACK.get_or_init(BoxProfile::default)),
-        )
+        default_box()
     }
 
     fn codec_for(&mut self, profile: &InsertionProfile, kind: &str) -> Result<&TextCodec> {
@@ -305,8 +338,8 @@ pub fn prepare_insertion(
     base_dir: &Path,
     lang: TargetLang,
     scenes: &[Scene],
-    translations: &BTreeMap<String, String>,
-    slots: &BTreeMap<String, SlotOverride>,
+    translations: &TranslationLookup,
+    slots: &[SlotOverride],
     font_override: Option<FontMetrics>,
     gate_ctx: &GlobalGateContext,
 ) -> Result<(PrepareReport, Vec<PreparedEntry>)> {
@@ -356,10 +389,13 @@ pub fn prepare_insertion(
         }
         for line in &sc.lines {
             report.total_lines += 1;
-            let slot = slots.get(&line.line_id);
+            let slot = slots
+                .iter()
+                .find(|s| s.scene_id.as_deref() == Some(sc.id.as_str()) && s.line_id == line.line_id)
+                .or_else(|| slots.iter().find(|s| s.scene_id.is_none() && s.line_id == line.line_id));
             let is_protected = slot.is_some_and(|s| s.protected)
                 || rt.protected_res.iter().any(|r| r.is_match(&line.line_id));
-            let Some(raw_tr) = translations.get(&line.line_id) else {
+            let Some(raw_tr) = translations.get(&sc.id, &line.line_id) else {
                 if is_protected {
                     report.protected_lines += 1;
                     continue;
@@ -570,7 +606,9 @@ fn process_single_line(
         } else {
             0
         },
-        speaker_line_cost: if slot.is_some_and(|s| s.speaker_line) {
+        speaker_line_cost: if slot.is_some_and(|s| s.speaker_line)
+            || line.speaker_id.as_deref().is_some_and(|s| !s.is_empty())
+        {
             box_cfg.speaker_line_cost
         } else {
             0
@@ -656,7 +694,15 @@ fn process_single_line(
         Some(h) if !h.is_empty() => parse_hex(h)?,
         _ => vec![],
     };
-    let enc_res = rt.codec_for(profile, &enc_kind)?.encode_and_verify(&wrapped.text)?;
+    let text_to_encode = if norm_cfg.line_endings == "crlf"
+        && enc_kind == "tbl"
+        && profile.encoding.newline_token == "\n"
+    {
+        wrapped.text.clone()
+    } else {
+        apply_line_endings(&wrapped.text, &norm_cfg.line_endings)
+    };
+    let enc_res = rt.codec_for(profile, &enc_kind)?.encode_and_verify(&text_to_encode)?;
     let mut full_bytes = Vec::with_capacity(prefix.len() + enc_res.bytes.len() + suffix.len());
     full_bytes.extend_from_slice(&prefix);
     full_bytes.extend_from_slice(&enc_res.bytes);

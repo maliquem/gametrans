@@ -3,11 +3,11 @@ use crate::ops::{font_metrics_path, project_db_path};
 use anyhow::{Context, Result, anyhow, bail};
 use gt_context::FontMetrics;
 use gt_context::insert::{
-    GlobalGateContext, InsertionProfile, PRESET_NAMES, PreparedEntry, SlotOverride, TextCodec,
-    apply_binary_target, apply_json_map, audit_corpus_glyphs, build_effective_font,
-    build_glyph_remap, evaluate_project_risks, expand_hex_slot_range, insertion_dir,
-    insertion_profile_path, is_safe_id, load_profile_merged, load_slot_map, prepare_insertion,
-    resolve_rel_path, serialize_profile_toml,
+    GlobalGateContext, InsertionProfile, PRESET_NAMES, PreparedEntry, PreparedIndex, SlotOverride,
+    TextCodec, TranslationLookup, apply_binary_target, apply_json_map, audit_corpus_glyphs,
+    build_effective_font, build_glyph_remap, evaluate_project_risks, expand_hex_slot_range,
+    insertion_dir, insertion_profile_path, is_safe_id, load_profile_merged, load_slot_list,
+    prepare_insertion, resolve_rel_path, serialize_profile_toml,
 };
 use gt_core::{ProjectDb, Scene, SceneCategory, SceneLine, SceneState, TargetLang, blake3_hex};
 use gt_tex::disc_write::{RebuildOptions, VerifyOptions, inspect_disc, rebuild_iso9660, verify_disc};
@@ -45,7 +45,15 @@ fn load_font_for_profile(project_dir: &Path, profile: &InsertionProfile) -> Opti
             return Some(fm);
         }
     }
-    fs::read_to_string(font_metrics_path(project_dir))
+    if let Ok(raw) = fs::read_to_string(font_metrics_path(project_dir))
+        && let Ok(fm) = serde_json::from_str::<FontMetrics>(&raw)
+    {
+        return Some(fm);
+    }
+    let planned = insertion_dir(project_dir)
+        .join("font_plan")
+        .join("font_widths.json");
+    fs::read_to_string(&planned)
         .ok()
         .and_then(|s| serde_json::from_str::<FontMetrics>(&s).ok())
 }
@@ -279,8 +287,8 @@ fn load_scenes_and_translations(
     project_dir: &Path,
     lang: TargetLang,
     translations_path: Option<&Path>,
-) -> Result<(Vec<Scene>, BTreeMap<String, String>, bool)> {
-    let mut tr_map = BTreeMap::new();
+) -> Result<(Vec<Scene>, TranslationLookup, bool)> {
+    let mut tr_map = TranslationLookup::default();
     let has_db = project_db_path(project_dir).is_file();
     let scenes = if has_db {
         let db = ProjectDb::open(project_db_path(project_dir))?;
@@ -288,7 +296,7 @@ fn load_scenes_and_translations(
         for sc in &list {
             if let Some(s2) = db.get_step2(&sc.id, lang)? {
                 for (lid, txt) in s2.lines {
-                    tr_map.insert(lid, txt);
+                    tr_map.insert_scoped(sc.id.clone(), lid, txt);
                 }
             }
         }
@@ -301,13 +309,50 @@ fn load_scenes_and_translations(
         let raw = fs::read_to_string(tp)
             .with_context(|| format!("reading translations JSON {}", tp.display()))?;
         let val: Value = serde_json::from_str(&raw)?;
-        flatten_translations_json(&val, &mut tr_map);
+        load_translations_json(&val, &mut tr_map);
     }
 
     if scenes.is_empty() && !tr_map.is_empty() {
         let mut st = BTreeMap::new();
         st.insert(lang, SceneState::Reviewed);
+        if !tr_map.by_scene.is_empty() {
+            let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (sid, lid) in tr_map.by_scene.keys() {
+                grouped.entry(sid.clone()).or_default().push(lid.clone());
+            }
+            let built: Vec<Scene> = grouped
+                .into_iter()
+                .enumerate()
+                .map(|(oi, (sid, lids))| Scene {
+                    id: sid.clone(),
+                    file_path: "external.json".into(),
+                    order_index: oi as u32,
+                    arc_id: None,
+                    category: SceneCategory::Dialogue,
+                    is_key_scene: false,
+                    lines: lids
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, lid)| SceneLine {
+                            line_id: lid,
+                            speaker_id: None,
+                            source: String::new(),
+                            box_index: i as u32,
+                            max_px: None,
+                            max_lines: None,
+                            tags: vec![],
+                            notes: None,
+                            locked_by_user: false,
+                        })
+                        .collect(),
+                    source_blake3: blake3_hex(&sid),
+                    state_by_lang: st.clone(),
+                })
+                .collect();
+            return Ok((built, tr_map, false));
+        }
         let lines = tr_map
+            .flat
             .keys()
             .enumerate()
             .map(|(i, lid)| SceneLine {
@@ -341,15 +386,15 @@ fn load_scenes_and_translations(
     Ok((scenes, tr_map, has_db && translations_path.is_none()))
 }
 
-fn flatten_translations_json(val: &Value, out: &mut BTreeMap<String, String>) {
+fn load_translations_json(val: &Value, out: &mut TranslationLookup) {
     let Some(obj) = val.as_object() else { return };
     for (k, v) in obj {
         if let Some(s) = v.as_str() {
-            out.insert(k.clone(), s.to_string());
+            out.insert_flat(k.clone(), s.to_string());
         } else if let Some(inner) = v.as_object() {
             for (lid, lv) in inner {
                 if let Some(s) = lv.as_str() {
-                    out.insert(lid.clone(), s.to_string());
+                    out.insert_scoped(k.clone(), lid.clone(), s.to_string());
                 }
             }
         }
@@ -373,8 +418,8 @@ pub fn op_insert_prepare(
         bail!("invalid insertion profile: {}", perrs.join("; "));
     }
     let slots = match slot_map_path {
-        Some(p) => load_slot_map(p)?,
-        None => BTreeMap::new(),
+        Some(p) => load_slot_list(p)?,
+        None => Vec::new(),
     };
     let (scenes, tr_map, check_review) =
         load_scenes_and_translations(project_dir, lang, translations_path)?;
@@ -455,6 +500,7 @@ pub fn op_insert_font_plan(
     generate_remap: bool,
     start_hex: Option<&str>,
     end_hex: Option<&str>,
+    hex_little_endian: bool,
     render_atlas: bool,
     font_path: Option<&Path>,
     cell_w: u32,
@@ -513,8 +559,8 @@ pub fn op_insert_font_plan(
             }
         }
         let spare: Vec<(Vec<u8>, Option<String>)> = if let (Some(sh), Some(eh)) = (start_hex, end_hex) {
-            let be = profile.game.endianness == "big";
-            expand_hex_slot_range(sh, eh, be, missing.len().max(1024))?
+            // `.tbl` / Shift-JIS hex ranges (e.g. 889F..88FC) are written big-endian by convention.
+            expand_hex_slot_range(sh, eh, !hex_little_endian, missing.len().max(1024))?
                 .into_iter()
                 .map(|b| (b, None))
                 .collect()
@@ -692,8 +738,7 @@ pub fn op_insert_apply(
             .cloned()
             .ok_or_else(|| anyhow!("prepared JSON missing 'entries'"))?,
     )?;
-    let by_id: BTreeMap<String, &PreparedEntry> =
-        entries.iter().map(|e| (e.line_id.clone(), e)).collect();
+    let by_id = PreparedIndex::build(&entries);
 
     let filter: Option<BTreeSet<String>> = target_ids.map(|s| {
         s.split(',')
@@ -701,6 +746,17 @@ pub fn op_insert_apply(
             .filter(|x| !x.is_empty())
             .collect()
     });
+    if let Some(ref flt) = filter {
+        let known: BTreeSet<&str> = profile.targets.iter().map(|t| t.id.as_str()).collect();
+        let missing: Vec<&str> = flt
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !known.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            bail!("unknown target_id(s): {}", missing.join(", "));
+        }
+    }
 
     let mut results = Vec::new();
     for target in &profile.targets {
@@ -744,7 +800,7 @@ pub fn op_insert_apply(
             .slot_map_path
             .as_deref()
             .ok_or_else(|| anyhow!("binary target '{}' requires slot_map_path", target.id))?;
-        let slots: BTreeMap<String, SlotOverride> = load_slot_map(&resolve_rel_path(project_dir, slot_p))?;
+        let slots: Vec<SlotOverride> = load_slot_list(&resolve_rel_path(project_dir, slot_p))?;
         let raw_src = fs::read(&src)
             .with_context(|| format!("target '{}': reading {}", target.id, src.display()))?;
         let work_src = decompress_by_name(&target.compression, &raw_src)
@@ -895,6 +951,12 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
                 .patch_path
                 .as_deref()
                 .ok_or_else(|| anyhow!("disc_pack xdelta requires patch_path"))?;
+            if same_canonical_path(patch, orig) || same_canonical_path(patch, modified) {
+                bail!(
+                    "refusing to overwrite source or modified image with patch {}",
+                    patch.display()
+                );
+            }
             let exe = resolve_xdelta3(args.xdelta3_bin.as_deref(), disc_prof.as_ref())?;
             if let Some(parent) = patch.parent()
                 && !parent.as_os_str().is_empty()
@@ -954,14 +1016,43 @@ fn resolve_xdelta3(
 }
 
 fn run_quiet(exe: &Path, args: &[&str]) -> Result<()> {
-    let out = Command::new(exe)
+    use std::time::{Duration, Instant};
+    const TIMEOUT: Duration = Duration::from_secs(600);
+    let mut child = Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to launch {} (pass xdelta3_bin or set XDELTA3_BIN)", exe.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{} exited with {}: {}", exe.display(), out.status, err.trim());
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            bail!("{} timed out after {}s", exe.display(), TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let err_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err_bytes);
+        bail!("{} exited with {}: {}", exe.display(), status, err.trim());
     }
     Ok(())
 }

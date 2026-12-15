@@ -127,13 +127,14 @@ pub fn serialize_profile_toml(profile: &InsertionProfile) -> Result<String> {
     toml::to_string_pretty(profile).context("serializing insertion profile to TOML")
 }
 
-/// Load a per-line slot map JSON (`{ "slots": [...] }`, `[...]`, or `{ "L1": { ... } }`).
-pub fn load_slot_map(path: &Path) -> Result<BTreeMap<String, SlotOverride>> {
+/// Load a per-line slot list JSON (`{ "slots": [...] }`, `[...]`, or `{ "L1": { ... } }`),
+/// preserving exact array order for sequential `table_start + idx * stride` pointer tables.
+pub fn load_slot_list(path: &Path) -> Result<Vec<SlotOverride>> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("reading slot map {}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&raw)
         .with_context(|| format!("parsing JSON slot map {}", path.display()))?;
-    let mut out = BTreeMap::new();
+    let mut out = Vec::new();
     let arr = val
         .get("slots")
         .and_then(|v| v.as_array())
@@ -147,7 +148,7 @@ pub fn load_slot_map(path: &Path) -> Result<BTreeMap<String, SlotOverride>> {
                 slot.line_id = id.to_string();
             }
             if !slot.line_id.is_empty() {
-                out.insert(slot.line_id.clone(), slot);
+                out.push(slot);
             }
         }
         return Ok(out);
@@ -158,7 +159,7 @@ pub fn load_slot_map(path: &Path) -> Result<BTreeMap<String, SlotOverride>> {
             if slot.line_id.is_empty() {
                 slot.line_id = k.clone();
             }
-            out.insert(k.clone(), slot);
+            out.push(slot);
         }
     }
     Ok(out)

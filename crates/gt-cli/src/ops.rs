@@ -365,6 +365,15 @@ pub fn op_scene_context(project_dir: &Path, scene_id: &str) -> Result<Value> {
 }
 
 /// Pull the next scene needing work along with its exact required step and surgical context.
+fn with_insertion_hints(project_dir: &Path, sc: &gt_core::Scene, mut val: Value) -> Value {
+    if let Some(hints) = crate::insert_ops::scene_insertion_hints(project_dir, sc)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("insertion_hints".into(), hints);
+    }
+    val
+}
+
 pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let meta = db.get_meta()?;
@@ -388,12 +397,16 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
                 None,
                 prev.map(|ps| (ps, prev_s1.as_ref())),
             );
-            return Ok(json!({
-                "next_step": "step1",
-                "recommended_role": "writer",
-                "scene": sc,
-                "context": ctx
-            }));
+            return Ok(with_insertion_hints(
+                project_dir,
+                sc,
+                json!({
+                    "next_step": "step1",
+                    "recommended_role": "writer",
+                    "scene": sc,
+                    "context": ctx
+                }),
+            ));
         }
         let s1 = db.get_step1(&sc.id)?.unwrap();
         let ctx = compile_surgical_context(
@@ -411,41 +424,53 @@ pub fn op_scene_next(project_dir: &Path, lang_filter: Option<TargetLang>) -> Res
             match st {
                 SceneState::Pending | SceneState::Step1Done | SceneState::LintFailed => {
                     let lint = db.get_lint(&sc.id, lang)?;
-                    return Ok(json!({
-                        "next_step": "step2",
-                        "target_lang": lang,
-                        "recommended_role": if sc.is_key_scene { "master" } else { "writer" },
-                        "scene": sc,
-                        "step1": s1,
-                        "previous_lint": lint,
-                        "context": ctx
-                    }));
+                    return Ok(with_insertion_hints(
+                        project_dir,
+                        sc,
+                        json!({
+                            "next_step": "step2",
+                            "target_lang": lang,
+                            "recommended_role": if sc.is_key_scene { "master" } else { "writer" },
+                            "scene": sc,
+                            "step1": s1,
+                            "previous_lint": lint,
+                            "context": ctx
+                        }),
+                    ));
                 }
                 SceneState::Step2Done | SceneState::LintPassed => {
                     let s2 = db.get_step2(&sc.id, lang)?;
-                    return Ok(json!({
-                        "next_step": "step3",
-                        "target_lang": lang,
-                        "recommended_role": "fast",
-                        "scene": sc,
-                        "step1": s1,
-                        "step2": s2,
-                        "context": ctx
-                    }));
+                    return Ok(with_insertion_hints(
+                        project_dir,
+                        sc,
+                        json!({
+                            "next_step": "step3",
+                            "target_lang": lang,
+                            "recommended_role": "fast",
+                            "scene": sc,
+                            "step1": s1,
+                            "step2": s2,
+                            "context": ctx
+                        }),
+                    ));
                 }
                 SceneState::Step4Conflict => {
                     let s2 = db.get_step2(&sc.id, lang)?;
                     let s3 = db.get_step3(&sc.id, lang)?;
-                    return Ok(json!({
-                        "next_step": "step4",
-                        "target_lang": lang,
-                        "recommended_role": "2x_writer_1x_master",
-                        "scene": sc,
-                        "step1": s1,
-                        "step2": s2,
-                        "step3": s3,
-                        "context": ctx
-                    }));
+                    return Ok(with_insertion_hints(
+                        project_dir,
+                        sc,
+                        json!({
+                            "next_step": "step4",
+                            "target_lang": lang,
+                            "recommended_role": "2x_writer_1x_master",
+                            "scene": sc,
+                            "step1": s1,
+                            "step2": s2,
+                            "step3": s3,
+                            "context": ctx
+                        }),
+                    ));
                 }
                 SceneState::Step3Done | SceneState::Reviewed | SceneState::Audited => {}
             }

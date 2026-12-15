@@ -3,7 +3,7 @@ use super::prepare::PreparedEntry;
 use super::profile::{ByteRange, SizeFieldSpec, SlotOverride, TargetSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TargetApplyReport {
@@ -202,12 +202,53 @@ fn check_not_reserved(start: usize, len: usize, reserved: &[ByteRange], label: &
     Ok(())
 }
 
+/// Lookup table of `PreparedEntry` keyed by `(scene_id, line_id)` with unambiguous `line_id` fallback.
+#[derive(Default)]
+pub struct PreparedIndex<'a> {
+    by_scene: BTreeMap<(&'a str, &'a str), &'a PreparedEntry>,
+    unique_by_id: BTreeMap<&'a str, &'a PreparedEntry>,
+    ambiguous_ids: BTreeSet<&'a str>,
+}
+
+impl<'a> PreparedIndex<'a> {
+    pub fn build(entries: &'a [PreparedEntry]) -> Self {
+        let mut idx = Self::default();
+        for e in entries {
+            idx.by_scene.insert((&e.scene_id, &e.line_id), e);
+            if idx.ambiguous_ids.contains(e.line_id.as_str()) {
+                continue;
+            }
+            if idx.unique_by_id.contains_key(e.line_id.as_str()) {
+                idx.unique_by_id.remove(e.line_id.as_str());
+                idx.ambiguous_ids.insert(&e.line_id);
+            } else {
+                idx.unique_by_id.insert(&e.line_id, e);
+            }
+        }
+        idx
+    }
+
+    pub fn resolve(&self, slot: &SlotOverride, target_id: &str) -> Result<Option<&'a PreparedEntry>> {
+        if let Some(ref sid) = slot.scene_id {
+            return Ok(self.by_scene.get(&(sid.as_str(), slot.line_id.as_str())).copied());
+        }
+        if self.ambiguous_ids.contains(slot.line_id.as_str()) {
+            bail!(
+                "target '{}' slot '{}' matches multiple scenes; specify 'scene_id' in slot_map.json",
+                target_id, slot.line_id
+            );
+        }
+        Ok(self.unique_by_id.get(slot.line_id.as_str()).copied())
+    }
+}
+
 /// Apply one declarative binary `TargetSpec` to `source_bytes` and verify every written entry on read-back.
+/// `slots` order is preserved for sequential `table_start + idx * stride` pointer tables.
 pub fn apply_binary_target(
     target: &TargetSpec,
     source_bytes: &[u8],
-    slots: &BTreeMap<String, SlotOverride>,
-    prepared: &BTreeMap<String, &PreparedEntry>,
+    slots: &[SlotOverride],
+    prepared: &PreparedIndex<'_>,
 ) -> Result<(Vec<u8>, TargetApplyReport)> {
     let mut out = source_bytes.to_vec();
     let orig_size = source_bytes.len();
@@ -224,14 +265,15 @@ fn apply_fixed_slots(
     target: &TargetSpec,
     out: &mut [u8],
     orig_size: usize,
-    slots: &BTreeMap<String, SlotOverride>,
-    prepared: &BTreeMap<String, &PreparedEntry>,
+    slots: &[SlotOverride],
+    prepared: &PreparedIndex<'_>,
 ) -> Result<(Vec<u8>, TargetApplyReport)> {
     let mut written = 0usize;
     let mut bytes_written = 0usize;
     let mut checks: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (lid, slot) in slots {
-        let Some(entry) = prepared.get(lid) else {
+    for slot in slots {
+        let lid = &slot.line_id;
+        let Some(entry) = prepared.resolve(slot, &target.id)? else {
             continue;
         };
         let off = slot
@@ -297,9 +339,12 @@ fn apply_relocatable(
     target: &TargetSpec,
     out: &mut Vec<u8>,
     orig_size: usize,
-    slots: &BTreeMap<String, SlotOverride>,
-    prepared: &BTreeMap<String, &PreparedEntry>,
+    slots: &[SlotOverride],
+    prepared: &PreparedIndex<'_>,
 ) -> Result<(Vec<u8>, TargetApplyReport)> {
+    if target.shift > 31 {
+        bail!("target '{}' shift {} exceeds max 31", target.id, target.shift);
+    }
     let is_lp = target.kind == "length_prefixed";
     let ptr_kind = IntKind::parse(&target.pointer_kind)?;
     let lp_kind = if is_lp {
@@ -311,7 +356,7 @@ fn apply_relocatable(
     };
 
     if let Some(fill) = target.clear_old_byte {
-        for slot in slots.values() {
+        for slot in slots {
             if let (Some(oo), Some(ol)) = (slot.orig_offset, slot.orig_len)
                 && let Some(end) = oo.checked_add(ol)
                 && end <= out.len()
@@ -335,8 +380,9 @@ fn apply_relocatable(
     let mut bytes_saved = 0usize;
     let mut checks: Vec<ReadbackExpect> = Vec::new();
 
-    for (idx, (lid, slot)) in slots.iter().enumerate() {
-        let Some(entry) = prepared.get(lid) else {
+    for (idx, slot) in slots.iter().enumerate() {
+        let lid = &slot.line_id;
+        let Some(entry) = prepared.resolve(slot, &target.id)? else {
             continue;
         };
         let raw_bytes = parse_hex(&entry.hex_bytes)?;

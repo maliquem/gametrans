@@ -1666,6 +1666,10 @@ mod tests {
         assert_eq!(rep.dirs_relocated, 1);
         assert_eq!(rep.files_relocated, 1);
         assert!(out_bin.with_extension("cue").is_file());
+        // Verify both Path Table L (LE) and Path Table M (BE) updated SUB 22 -> 23.
+        let mut out_reader = DiscImageReader::open(&out_bin).unwrap();
+        assert_eq!(&out_reader.read_sector(18).unwrap()[12..16], &23u32.to_le_bytes());
+        assert_eq!(&out_reader.read_sector(19).unwrap()[12..16], &23u32.to_be_bytes());
 
         // Verify passes 100% EDC/ECC/MSF + fixed LBA A.BIN + raw B.XA bit-for-bit against orig!
         let vrep = verify_disc(

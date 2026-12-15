@@ -2,7 +2,7 @@
 
 Serve: binário único puro Rust (`gametrans.exe`, release) com servidor MCP (44 ferramentas) + CLI para tradução literária CJK->EN/PT-BR, extração nativa de texturas (substituindo ETE + montagem VRAM 2D/TSV/JSON/probe + desmontagem verificada), classificação com isolamento de sprites (`tex_classify`), OCR 2 estágios (`ort load-dynamic`), upscale econômico Nano Banana 3 (`/upscale-nanobanana`), alinhamento/Undub de FMVs (`fmv_*`), inserção completa de texto ocidental em jogos orientais + empacotamento/verificação ISO9660/Mode 2/2352 (`insert_*`, `disc_pack`, `docs/REGRAS_INSERCAO_OCIDENTAL.md`), exportação em 3 trilhas (`1×` / `4×` / `16:9` Recomp) e backup automático no Google Drive via Prisma.
 Estado: Fases 0–5 concluídas (incluindo Undub/FMV e inserção ocidental com perfis por jogo, `.tbl`/DTE/MTE, empacotamento de fontes e `disc_pack`).
-Próximo passo: rodar `analise` pós-commit da Fase 5 e, com OK da usuária, atualizar `gametrans.exe` em `~/.cargo/bin/gametrans.exe` e subir para `origin/main`.
+Próximo passo: com OK da usuária, compilar/atualizar `gametrans.exe` release em `~/.cargo/bin/gametrans.exe` e subir para `origin/main`.
 
 ## 1. Decidido (decisão dela, 2026-12-13)
 

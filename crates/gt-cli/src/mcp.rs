@@ -764,6 +764,7 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
             let generate_remap = args.get("generate_remap").and_then(|v| v.as_bool()).unwrap_or(false);
             let start_hex = args.get("start_hex").and_then(|v| v.as_str());
             let end_hex = args.get("end_hex").and_then(|v| v.as_str());
+            let hex_le = args.get("hex_little_endian").and_then(|v| v.as_bool()).unwrap_or(false);
             let render_atlas = args.get("render_atlas").and_then(|v| v.as_bool()).unwrap_or(false);
             let font_path = args.get("font_path").and_then(|v| v.as_str()).map(Path::new);
             let cell_w = args.get("cell_w").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -780,6 +781,7 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 generate_remap,
                 start_hex,
                 end_hex,
+                hex_le,
                 render_atlas,
                 font_path,
                 cell_w,
@@ -1457,6 +1459,7 @@ fn tool_definitions() -> Value {
                     "generate_remap": {"type":"boolean"},
                     "start_hex": {"type":"string"},
                     "end_hex": {"type":"string"},
+                    "hex_little_endian": {"type":"boolean"},
                     "render_atlas": {"type":"boolean"},
                     "font_path": {"type":"string"},
                     "cell_w": {"type":"integer"},

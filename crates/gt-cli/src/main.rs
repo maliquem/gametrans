@@ -471,6 +471,8 @@ enum Cmd {
         #[arg(long)]
         end_hex: Option<String>,
         #[arg(long)]
+        hex_little_endian: bool,
+        #[arg(long)]
         render_atlas: bool,
         #[arg(long)]
         font_path: Option<PathBuf>,
@@ -1053,6 +1055,7 @@ async fn run_main() -> Result<()> {
             generate_remap,
             start_hex,
             end_hex,
+            hex_little_endian,
             render_atlas,
             font_path,
             cell_w,
@@ -1074,6 +1077,7 @@ async fn run_main() -> Result<()> {
                 generate_remap,
                 start_hex.as_deref(),
                 end_hex.as_deref(),
+                hex_little_endian,
                 render_atlas,
                 font_path.as_deref(),
                 cell_w,

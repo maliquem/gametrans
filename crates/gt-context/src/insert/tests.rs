@@ -170,19 +170,18 @@ fn prepare_checks_tag_order_pairs_diacritics_expansion_wrap_and_gates() {
             ("L2", "回復薬"),
         ],
     );
-    let tr = BTreeMap::from([
-        // Reordered %d/%s (SOV->SVO bug) + unclosed COLOR + missing trailing <END>!
-        ("L1".into(), "<S0>{COLOR:01}Got %d of %s".into()),
-        // PT-BR diacritic in Shift-JIS + overflows 100px x 2 lines without can_add_pages.
-        ("L2".into(), "Poção de Cura Extraordinariamente Longa".into()),
-    ]);
+    let mut tr = TranslationLookup::default();
+    // Reordered %d/%s (SOV->SVO bug) + unclosed COLOR + missing trailing <END>!
+    tr.insert_scoped("s1".into(), "L1".into(), "<S0>{COLOR:01}Got %d of %s".into());
+    // PT-BR diacritic in Shift-JIS + overflows 100px x 2 lines without can_add_pages.
+    tr.insert_scoped("s1".into(), "L2".into(), "Poção de Cura Extraordinariamente Longa".into());
     let (rep, _) = prepare_insertion(
         &prof,
         tmp.path(),
         TargetLang::PtBr,
         &[sc],
         &tr,
-        &BTreeMap::new(),
+        &[],
         None,
         &GlobalGateContext {
             fmv_manifest_present: true,
@@ -250,13 +249,12 @@ fn binary_patch_pointer_table_dedup_reserved_and_fixed_slots() {
         max_bytes: None,
         ok: true,
     };
-    let e1 = make_entry("L1", b"Hello\0");
-    let e2 = make_entry("L2", b"Hello\0"); // duplicate of L1
-    let e3 = make_entry("L3", b"World!\0");
-    let mut prepared = BTreeMap::new();
-    prepared.insert("L1".into(), &e1);
-    prepared.insert("L2".into(), &e2);
-    prepared.insert("L3".into(), &e3);
+    let entries = vec![
+        make_entry("L1", b"Hello\0"),
+        make_entry("L2", b"Hello\0"), // duplicate of L1
+        make_entry("L3", b"World!\0"),
+    ];
+    let prepared = PreparedIndex::build(&entries);
 
     // Pointer table at 0x00 (3 x u32_le, stride 4), reserved code island at 0x10..0x20, region 0x0C..0x40.
     let mut target = TargetSpec {
@@ -274,10 +272,11 @@ fn binary_patch_pointer_table_dedup_reserved_and_fixed_slots() {
         reserved_ranges: vec![ByteRange { start: 0x10, end: 0x20 }],
         ..Default::default()
     };
-    let mut slots = BTreeMap::new();
-    slots.insert("L1".into(), SlotOverride { line_id: "L1".into(), pointer_offset: Some(0), ..Default::default() });
-    slots.insert("L2".into(), SlotOverride { line_id: "L2".into(), pointer_offset: Some(4), ..Default::default() });
-    slots.insert("L3".into(), SlotOverride { line_id: "L3".into(), pointer_offset: Some(8), ..Default::default() });
+    let slots = vec![
+        SlotOverride { line_id: "L1".into(), pointer_offset: Some(0), ..Default::default() },
+        SlotOverride { line_id: "L2".into(), pointer_offset: Some(4), ..Default::default() },
+        SlotOverride { line_id: "L3".into(), pointer_offset: Some(8), ..Default::default() },
+    ];
     let src = vec![0xAAu8; 0x40];
     let (patched, rep) = apply_binary_target(&target, &src, &slots, &prepared).unwrap();
     assert_eq!(rep.lines_written, 3);
@@ -292,11 +291,136 @@ fn binary_patch_pointer_table_dedup_reserved_and_fixed_slots() {
     assert_eq!(p2, 0x8000_0020);
     assert_eq!(p3, 0x8000_0028);
 
+    // Regression (#4): shift >= 32 returns Err without panicking.
+    let mut bad_shift = target.clone();
+    bad_shift.shift = 64;
+    assert!(apply_binary_target(&bad_shift, &src, &slots, &prepared).is_err());
+
+    // Regression (#5): array order preserved when using sequential table_start + idx * stride.
+    let seq_entries = vec![
+        make_entry("L1", b"1\0"),
+        make_entry("L2", b"2\0"),
+        make_entry("L10", b"10\0"),
+    ];
+    let seq_idx = PreparedIndex::build(&seq_entries);
+    let seq_slots = vec![
+        SlotOverride { line_id: "L1".into(), ..Default::default() },
+        SlotOverride { line_id: "L2".into(), ..Default::default() },
+        SlotOverride { line_id: "L10".into(), ..Default::default() },
+    ];
+    let seq_target = TargetSpec {
+        id: "seq".into(),
+        kind: "pointer_table".into(),
+        pointer_kind: "u32_le".into(),
+        table_start: 0,
+        table_end: 12,
+        stride: 4,
+        align: 1,
+        regions: vec![ByteRange { start: 12, end: 64 }],
+        ..Default::default()
+    };
+    let (seq_out, _) = apply_binary_target(&seq_target, &src, &seq_slots, &seq_idx).unwrap();
+    let sp1 = u32::from_le_bytes(seq_out[4..8].try_into().unwrap()) as usize;
+    assert_eq!(&seq_out[sp1..sp1 + 2], b"2\0", "slot 1 must be L2, not L10");
+
     // Fixed slot overflow fails loudly.
     target.kind = "fixed_slots".into();
-    let bad_slots = BTreeMap::from([(
-        "L1".into(),
-        SlotOverride { line_id: "L1".into(), offset: Some(0x20), max_bytes: Some(4), ..Default::default() },
-    )]);
+    let bad_slots = vec![SlotOverride {
+        line_id: "L1".into(),
+        offset: Some(0x20),
+        max_bytes: Some(4),
+        ..Default::default()
+    }];
     assert!(apply_binary_target(&target, &src, &bad_slots, &prepared).is_err());
+}
+
+#[test]
+fn regressions_scene_collision_crlf_tbl_override_dte_tags_and_default_box() {
+    let tmp = tempdir().unwrap();
+    // #3: same-length extra_entries override updates both encode and decode maps.
+    fs::write(tmp.path().join("t.tbl"), "0100=A\n0200=B\n0300=h\n0400=e\n0500=r\n0600=o\n0700=<\n0800=>\n0900= \n").unwrap();
+    let mut enc = EncodingProfile {
+        kind: "tbl".into(),
+        tbl_path: Some("t.tbl".into()),
+        unit_bytes: 2,
+        ..Default::default()
+    };
+    enc.extra_entries.insert("0100".into(), "Á".into());
+    enc.dte_table.insert("8000".into(), "he".into());
+    let codec = TextCodec::from_profile(&enc, tmp.path()).unwrap();
+    let r_ov = codec.encode_and_verify("ÁB").unwrap();
+    assert!(r_ov.roundtrip_ok, "{:?}", r_ov.roundtrip_diff);
+    assert_eq!(&r_ov.bytes[0..2], &[0x01, 0x00]);
+    // #12: DTE "he" must NOT match inside unmapped tag <hero>, only outside it.
+    let r_tag = codec.encode_and_verify("he <hero>").unwrap();
+    assert_eq!(&r_tag.bytes[0..2], &[0x80, 0x00]); // outside uses DTE
+    assert_ne!(&r_tag.bytes[6..8], &[0x80, 0x00]); // inside <hero> stays literal 'h' (0300)
+    assert_eq!(&r_tag.bytes[6..8], &[0x03, 0x00]);
+
+    // #1, #2, #9: identical L0001 across 2 scenes stay isolated, crlf does not add phantom \r px,
+    // and explicit box_name = "default" bypasses dialogue category box.
+    let mut prof = InsertionProfile::from_preset("pc_utf8", "g", "G", "ja").unwrap();
+    prof.normalization.line_endings = "crlf".into();
+    prof.wrap.mode = "auto_px".into();
+    prof.font.default_glyph_px = 10;
+    prof.boxes.get_mut("dialogue").unwrap().max_px = Some(20);
+    let sc1 = make_scene("s1", SceneCategory::Dialogue, SceneState::Reviewed, vec![("L0001", "あ")]);
+    let sc2 = make_scene("s2", SceneCategory::Dialogue, SceneState::Reviewed, vec![("L0001", "い")]);
+    let mut tr = TranslationLookup::default();
+    tr.insert_scoped("s1".into(), "L0001".into(), "AB\nCD".into());
+    tr.insert_scoped("s2".into(), "L0001".into(), "LONG_DEFAULT_BOX".into());
+    let slots = vec![SlotOverride {
+        scene_id: Some("s2".into()),
+        line_id: "L0001".into(),
+        box_name: Some("default".into()),
+        ..Default::default()
+    }];
+    let (rep, entries) = prepare_insertion(
+        &prof,
+        tmp.path(),
+        TargetLang::En,
+        &[sc1, sc2],
+        &tr,
+        &slots,
+        None,
+        &GlobalGateContext::default(),
+    )
+    .unwrap();
+    assert!(rep.passed, "unexpected issues: {:?}", rep.issues);
+    assert_eq!(entries[0].max_line_px, 20); // no phantom \r width
+    assert_eq!(entries[0].hex_bytes, "41420D0A4344"); // crlf applied after wrap
+    assert_eq!(entries[1].box_name, "default");
+    assert_eq!(entries[1].raw_translation, "LONG_DEFAULT_BOX");
+
+    // #1: ambiguous line_id without scene_id rejected in PreparedIndex::resolve.
+    let pidx = PreparedIndex::build(&entries);
+    let ambig = SlotOverride { line_id: "L0001".into(), ..Default::default() };
+    assert!(pidx.resolve(&ambig, "t").is_err());
+
+    // #6: big-endian hex range for Shift-JIS slots 889F..88A1.
+    let range = expand_hex_slot_range("889F", "88A1", true, 16).unwrap();
+    assert_eq!(range, vec![vec![0x88, 0x9F], vec![0x88, 0xA0], vec![0x88, 0xA1]]);
+
+    // #7: quote_indent_px applies only to page 0 line 0; line.speaker_id triggers speaker_line_cost.
+    let mut prof7 = InsertionProfile::from_preset("pc_utf8", "g", "G", "ja").unwrap();
+    prof7.wrap.mode = "auto_px".into();
+    prof7.wrap.allow_page_split = false;
+    prof7.font.default_glyph_px = 10;
+    prof7.font.space_px = 10;
+    let db = prof7.boxes.get_mut("dialogue").unwrap();
+    db.max_px = Some(50);
+    db.max_lines = Some(2);
+    db.quote_indent_px = 10;
+    db.speaker_line_cost = 1;
+    let mut sc7 = make_scene("s7", SceneCategory::Dialogue, SceneState::Reviewed, vec![("L1", "あ")]);
+    sc7.lines[0].speaker_id = Some("hero".into());
+    let mut tr7 = TranslationLookup::default();
+    // Line 0 fits 40px ("AA B" = 40 + 10 indent = 50px); line 1 gets full 50px ("CCCCC" = 50px, would overflow if indent repeated!).
+    // With speaker_line_cost=1, 2 body lines + 1 speaker = 3 > max_lines(2) -> LINE_OVERFLOW.
+    tr7.insert_scoped("s7".into(), "L1".into(), "AA B CCCCC".into());
+    let slots7 = vec![SlotOverride { line_id: "L1".into(), has_quote: true, ..Default::default() }];
+    let (rep7, ent7) = prepare_insertion(&prof7, tmp.path(), TargetLang::En, &[sc7], &tr7, &slots7, None, &GlobalGateContext::default()).unwrap();
+    assert!(!rep7.counts_by_code.contains_key("WIDTH_OVERFLOW"), "{:?}", rep7.issues);
+    assert!(rep7.counts_by_code.contains_key("LINE_OVERFLOW"));
+    assert_eq!(ent7[0].line_count, 3);
 }

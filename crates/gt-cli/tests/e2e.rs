@@ -1081,10 +1081,13 @@ fn western_insertion_pipeline_and_disc_pack() {
     assert!(risk_ids.contains(&"UNVERIFIED_CRITICAL_QUIRKS"), "{risk_ids:?}");
     assert!(rules_v["guide_markdown"].as_str().unwrap().contains("Regras de Inserção"));
 
-    // 3. scene_context_pack exposes insertion_hints.
+    // 3. scene_context_pack and scene_next expose insertion_hints; unknown target_ids & xdelta overwrite rejected.
     let ctx = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_context_pack","arguments":{"project_dir":pdir,"scene_id":"s_intro"}}}));
     let ctx_v: Value = serde_json::from_str(ctx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(ctx_v["insertion_hints"]["encoding"], "shift_jis");
+    let nxt = rpc(json!({"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"scene_next","arguments":{"project_dir":pdir,"target_lang":"en"}}}));
+    let nxt_v: Value = serde_json::from_str(nxt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nxt_v["insertion_hints"]["encoding"], "shift_jis");
 
     // 4. insert_font_plan detects missing PT-BR chars and generates remap + 1bpp atlas + font_widths.json.
     let fp = rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"insert_font_plan","arguments":{"project_dir":pdir,"target_langs":["pt-BR"],"generate_remap":true,"start_hex":"E0","end_hex":"FF","render_atlas":true,"cell_w":12,"cell_h":12,"bpp":1}}}));
@@ -1191,7 +1194,11 @@ reserved_ranges = []
     assert_eq!(dv_v["passed"], true, "{dv_v}");
     assert_eq!(dv_v["sectors_checked_ecc"], 22);
 
-    // 9. tools/list reports all 44 tools.
+    // 9. tools/list reports all 44 tools; unknown target_ids & xdelta self-overwrite rejected.
+    let bad_t = rpc(json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"insert_apply","arguments":{"project_dir":pdir,"target_lang":"pt-BR","target_ids":"nope"}}}));
+    assert_eq!(bad_t["result"]["isError"], true);
+    let bad_xd = rpc(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"disc_pack","arguments":{"action":"xdelta","source_image":disc_p.to_str().unwrap(),"modified_image":disc_p.to_str().unwrap(),"patch_path":disc_p.to_str().unwrap()}}}));
+    assert_eq!(bad_xd["result"]["isError"], true);
     let tl = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}));
     assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 44);
 

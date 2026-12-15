@@ -214,19 +214,18 @@ pub fn normalize_text(text: &str, cfg: &NormalizationProfile) -> (String, Vec<St
         }
     }
 
-    match cfg.line_endings.as_str() {
-        "crlf" if s.contains('\n') => {
-            s = s.replace('\n', "\r\n");
-            mark("line_endings_crlf");
-        }
-        "strip" if s.contains('\n') => {
-            s = s.replace('\n', "");
-            mark("line_endings_strip");
-        }
-        _ => {}
-    }
-
+    // Note: keep `\n` during normalization so wrapping/measurement never see stray `\r`;
+    // callers invoke `apply_line_endings` after `wrap_and_measure`.
     (s, applied)
+}
+
+/// Apply final `line_endings` (`lf` | `crlf` | `strip`) after wrapping and measurement.
+pub fn apply_line_endings(text: &str, mode: &str) -> String {
+    match mode {
+        "crlf" => text.replace('\n', "\r\n"),
+        "strip" => text.replace('\n', ""),
+        _ => text.to_string(),
+    }
 }
 
 fn replace_outside_tags(text: &str, needle: &str, replacement: &str) -> String {
@@ -425,6 +424,27 @@ impl CharTable {
         self.decode_map.entry(bytes).or_insert(token);
     }
 
+    /// Explicitly override both encode and decode directions (used by `extra_entries` / `dte_table`).
+    pub fn upsert_override(&mut self, bytes: Vec<u8>, token: String) {
+        if token.is_empty() || bytes.is_empty() {
+            return;
+        }
+        self.max_token_len = self.max_token_len.max(token.len());
+        self.max_code_len = self.max_code_len.max(bytes.len());
+        if let Some(old_tok) = self.decode_map.insert(bytes.clone(), token.clone())
+            && old_tok != token
+            && self.encode_map.get(&old_tok).is_some_and(|b| b == &bytes)
+        {
+            self.encode_map.remove(&old_tok);
+        }
+        if let Some(old_bytes) = self.encode_map.insert(token.clone(), bytes.clone())
+            && old_bytes != bytes
+            && self.decode_map.get(&old_bytes).is_some_and(|t| t == &token)
+        {
+            self.decode_map.remove(&old_bytes);
+        }
+    }
+
     pub fn supported_chars(&self) -> BTreeSet<char> {
         self.encode_map
             .keys()
@@ -488,10 +508,10 @@ impl TextCodec {
             }
         }
         for (hex, tok) in &cfg.extra_entries {
-            table.insert_pair(parse_hex(hex)?, tok.clone());
+            table.upsert_override(parse_hex(hex)?, tok.clone());
         }
         for (hex, tok) in &cfg.dte_table {
-            table.insert_pair(parse_hex(hex)?, tok.clone());
+            table.upsert_override(parse_hex(hex)?, tok.clone());
         }
         let terminator = match &cfg.terminator_hex {
             Some(h) if !h.trim().is_empty() => parse_hex(h)?,
@@ -550,9 +570,14 @@ impl TextCodec {
             }
         }
 
+        let tag_spans = crate::scanner::extract_tag_spans(text);
+        let mut ti = 0usize;
         let mut pos = 0usize;
         let n = text.len();
         while pos < n {
+            while ti < tag_spans.len() && tag_spans[ti].1 <= pos {
+                ti += 1;
+            }
             let rem = &text[pos..];
             // 1. Explicit raw escapes `[RAW:XXXX]`, `{RAW:XXXX}`, `[U+XXXX]`.
             if self.cfg.allow_raw_escapes
@@ -579,13 +604,30 @@ impl TextCodec {
                 pos += self.cfg.newline_token.len();
                 continue;
             }
-            // 3. Longest-match from custom `.tbl` / DTE / `extra_entries`.
-            if self.table.max_token_len > 0
-                && let Some((consumed, code)) = longest_table_match(rem, &self.table)
-            {
-                payload.extend_from_slice(code);
-                pos += consumed;
-                continue;
+            // 3. Longest-match from `.tbl` / DTE / `extra_entries`, never slicing across control tags.
+            let in_tag = tag_spans.get(ti).copied().filter(|&(s, e)| s <= pos && pos < e);
+            if let Some((ts, te)) = in_tag {
+                if pos == ts
+                    && let Some(code) = self.table.encode_map.get(&text[ts..te])
+                {
+                    payload.extend_from_slice(code);
+                    pos = te;
+                    continue;
+                }
+                // Inside an unmapped tag: permit only single-char table hits (no partial DTE splits).
+                let ch_len = rem.chars().next().map_or(1, char::len_utf8);
+                if let Some(code) = self.table.encode_map.get(&rem[..ch_len]) {
+                    payload.extend_from_slice(code);
+                    pos += ch_len;
+                    continue;
+                }
+            } else if self.table.max_token_len > 0 {
+                let bound = tag_spans.get(ti).map_or(rem.len(), |&(s, _)| s - pos);
+                if let Some((consumed, code)) = longest_table_match(&rem[..bound], &self.table) {
+                    payload.extend_from_slice(code);
+                    pos += consumed;
+                    continue;
+                }
             }
             // 4. Single char via standard encoding (or unmapped in pure `tbl` mode).
             let ch = rem.chars().next().ok_or_else(|| anyhow!("EOF in encode"))?;
