@@ -34,7 +34,7 @@ fn textures_work_dir(project_dir: &Path) -> PathBuf {
 }
 
 /// Everything in the texture folder that cannot be rebuilt for free: paid images, translations and
-/// manifests. Folders that `tex_extract` recreates from the game itself stay out.
+/// manifests. Folders that `tex_extract` or `tex_upscale_plan` recreate (`atlas_inputs`) stay out.
 pub fn texture_backup_paths(project_dir: &Path) -> Result<Vec<PathBuf>> {
     let work_dir = textures_work_dir(project_dir);
     if !work_dir.is_dir() {
@@ -43,11 +43,40 @@ pub fn texture_backup_paths(project_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(work_dir)? {
         let entry = entry?;
-        if !["extracted_png", "extracted_native", "assembled_orig"].iter().any(|d| entry.file_name() == *d) {
-            paths.push(entry.path());
+        let name = entry.file_name();
+        if ["extracted_png", "extracted_native", "assembled_orig"]
+            .iter()
+            .any(|d| name == *d)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if name == "upscale" && path.is_dir() {
+            collect_upscale_backup_paths(&path, &mut paths)?;
+        } else {
+            paths.push(path);
         }
     }
     Ok(paths)
+}
+
+fn collect_upscale_backup_paths(upscale_dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    for lang_entry in fs::read_dir(upscale_dir)? {
+        let lang_entry = lang_entry?;
+        let lang_path = lang_entry.path();
+        if !lang_path.is_dir() {
+            paths.push(lang_path);
+            continue;
+        }
+        for sub_entry in fs::read_dir(lang_path)? {
+            let sub_entry = sub_entry?;
+            let sub_name = sub_entry.file_name();
+            if sub_name != "atlas_inputs" && sub_name != "inputs" {
+                paths.push(sub_entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Phase 2: Native pure-Rust texture extraction (ISO/BIN+CUE/game.toml/carver/dumps) or legacy ETE manifest import.
@@ -1444,4 +1473,41 @@ fn update_layout_translation(
         .insert(lang, LayoutReviewStatus::Pending);
     lyt.propagated_variants = propagated.clone();
     lyt.propagated_variants_by_lang.insert(lang, propagated);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn texture_backup_paths_excludes_regenerable_dirs_and_keeps_paid_outputs() {
+        let dir = tempdir().unwrap();
+        let tex = dir.path().join(".gametrans").join("textures");
+        for rel in [
+            "extracted_png",
+            "extracted_native",
+            "assembled_orig",
+            "translated/en",
+            "upscale/en/atlas_inputs",
+            "upscale/en/inputs",
+            "upscale/en/raw_nb3",
+        ] {
+            fs::create_dir_all(tex.join(rel)).unwrap();
+        }
+        fs::write(tex.join("upscale/en/plan.json"), "{}").unwrap();
+        fs::write(tex.join("upscale/en/raw_nb3/a.png"), "ok").unwrap();
+        fs::write(tex.join("upscale/en/atlas_inputs/in.png"), "skip").unwrap();
+
+        let kept: Vec<String> = texture_backup_paths(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.strip_prefix(&tex).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        assert!(kept.contains(&"translated".into()));
+        assert!(kept.contains(&"upscale/en/raw_nb3".into()));
+        assert!(kept.contains(&"upscale/en/plan.json".into()));
+        assert!(!kept.iter().any(|p| p.contains("atlas_inputs") || p.ends_with("/inputs") || p.starts_with("extracted_") || p == "assembled_orig"));
+    }
 }
