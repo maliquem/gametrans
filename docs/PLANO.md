@@ -68,7 +68,7 @@ Para preparar a bíblia, revisar diálogos e comparar versões, consulte o [guia
 - Exportação (decisão dela, 2026-12-15): `export_translation_pack` leva só cenas revisadas ou auditadas; `left_out` lista as outras; `include_drafts=true` (CLI: `--include-drafts`) inclui tudo.
 - Conferência de texturas: o TSV tem a coluna `imagem`; linha sem ela, de imagem que mudou ou de outro idioma vai para `ignored_rows`.
 - Backup `full`: pasta `.gametrans` inteira, documentos, `dist` e série.
-- Backup `textures`: banco e tudo o que foi pago ou traduzido em `.gametrans/textures`; fica fora só o que `tex_extract` recria.
+- Backup `textures`: banco e tudo o que foi pago ou traduzido em `.gametrans/textures`; fica fora só o que `tex_extract` e `tex_upscale_plan` recriam (`atlas_inputs`/`inputs`).
 - Backup: o zip é relido e comparado por BLAKE3 antes de valer.
 - `backup_restore`: confere o pacote e desempacota só em pasta nova ou vazia; o banco guarda caminhos absolutos, então o projeto precisa voltar à pasta de origem.
 - Opções ligadas por padrão na CLI aceitam `=false` (ex.: `--auto-backup=false`).
