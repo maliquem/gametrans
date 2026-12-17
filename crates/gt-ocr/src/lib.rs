@@ -595,6 +595,9 @@ mod tests {
         }
         let found = extract_boxes_from_dbnet_map(&probs, 64, 64, 128, 128, 0.3);
         assert_eq!(found.len(), 2);
+        // 24x6 kernel grows 3.6 map px per side (unclip 1.5), at 2x scale, clamped to the image
+        let b = &found[0];
+        assert_eq!((b.x, b.y, b.w, b.h), (4, 0, 64, 28));
         assert!(!found[0].vertical);
         assert!(found[1].vertical);
     }

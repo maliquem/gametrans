@@ -280,7 +280,10 @@ impl PaddleOnnxEngine {
     }
 }
 
-/// Extract padded bounding boxes from a DBNet `[ph, pw]` probability map (pure Rust, unit-testable!).
+/// DBNet predicts a shrunk text kernel; PaddleOCR grows it back by `area * ratio / perimeter`.
+const DBNET_UNCLIP_RATIO: f32 = 1.5;
+
+/// Extract unclipped bounding boxes from a DBNet `[ph, pw]` probability map (pure Rust, unit-testable!).
 pub fn extract_boxes_from_dbnet_map(
     probs: &[f32],
     pw: usize,
@@ -334,11 +337,14 @@ pub fn extract_boxes_from_dbnet_map(
             if cnt < 6 {
                 continue;
             }
-            let pad = 4u32;
-            let bx0 = ((min_x as f32 * sx).floor() as u32).saturating_sub(pad);
-            let by0 = ((min_y as f32 * sy).floor() as u32).saturating_sub(pad);
-            let bx1 = (((max_x + 1) as f32 * sx).ceil() as u32 + pad).min(orig_w);
-            let by1 = (((max_y + 1) as f32 * sy).ceil() as u32 + pad).min(orig_h);
+            let kw = (max_x - min_x + 1) as f32;
+            let kh = (max_y - min_y + 1) as f32;
+            let grow = kw * kh * DBNET_UNCLIP_RATIO / (2.0 * (kw + kh));
+            // Negative floats saturate to 0 in the `as u32` casts.
+            let bx0 = ((min_x as f32 - grow) * sx).floor() as u32;
+            let by0 = ((min_y as f32 - grow) * sy).floor() as u32;
+            let bx1 = ((((max_x + 1) as f32 + grow) * sx).ceil() as u32).min(orig_w);
+            let by1 = ((((max_y + 1) as f32 + grow) * sy).ceil() as u32).min(orig_h);
             let bw = bx1.saturating_sub(bx0);
             let bh = by1.saturating_sub(by0);
             if bw >= 8 && bh >= 8 {
@@ -347,7 +353,8 @@ pub fn extract_boxes_from_dbnet_map(
                     y: by0,
                     w: bw,
                     h: bh,
-                    vertical: bh > bw.saturating_mul(2) && bh >= 24,
+                    // Aspect of the kernel: growing evens out the sides and would hide 2-char columns.
+                    vertical: kh * sy > 2.0 * kw * sx && bh >= 24,
                     edge_density: sum_p / cnt as f32,
                 });
             }
