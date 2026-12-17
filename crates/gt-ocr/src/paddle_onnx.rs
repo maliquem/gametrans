@@ -73,7 +73,6 @@ fn find_ort_dylib(models_dir: &Path) -> Option<PathBuf> {
             .unwrap_or(models_dir)
             .join("ort")
             .join("onnxruntime.dll"),
-        PathBuf::from("onnxruntime.dll"),
     ];
     for c in candidates {
         if c.is_file() {
@@ -427,7 +426,9 @@ pub fn ctc_greedy_decode(
             let prob = if already_probs {
                 best_v.clamp(0.0, 1.0)
             } else {
-                let sum_exp: f32 = row.iter().map(|&v| (v - best_v).exp()).sum();
+                // Skip NaN/inf: a NaN sum would make `max(1.0)` report full confidence.
+                let sum_exp: f32 =
+                    row.iter().filter(|v| v.is_finite()).map(|&v| (v - best_v).exp()).sum();
                 1.0 / sum_exp.max(1.0)
             };
             if let Some(ch) = dict.get(best_i - 1) {
@@ -547,6 +548,13 @@ mod tests {
         assert_eq!(text, "あい");
         let expected = 1.0 / (1.0 + 2.0 * (-5.0f32).exp());
         assert!((conf - expected).abs() < 1e-4, "conf={conf}");
+    }
+
+    #[test]
+    fn ctc_nan_in_row_does_not_report_full_confidence() {
+        let logits = [0.0, 5.0, f32::NAN];
+        let (_, conf) = ctc_greedy_decode(&logits, 1, 3, &dict());
+        assert!(conf < 1.0, "conf={conf}");
     }
 
     #[test]
