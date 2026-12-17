@@ -419,11 +419,15 @@ pub fn ctc_greedy_decode(
             }
         }
         if best_i != 0 && best_i != prev_idx {
-            let mut sum_exp = 0.0f32;
-            for &v in row {
-                sum_exp += (v - best_v).exp();
-            }
-            let prob = 1.0 / sum_exp.max(1.0);
+            // PaddleOCR v4 rec already ends in softmax: a second softmax drives confidence to ~1/vocab.
+            let already_probs =
+                row.iter().all(|&v| v >= 0.0) && (row.iter().sum::<f32>() - 1.0).abs() < 0.05;
+            let prob = if already_probs {
+                best_v.clamp(0.0, 1.0)
+            } else {
+                let sum_exp: f32 = row.iter().map(|&v| (v - best_v).exp()).sum();
+                1.0 / sum_exp.max(1.0)
+            };
             if let Some(ch) = dict.get(best_i - 1) {
                 text.push_str(ch);
                 conf_sum += prob;
@@ -515,4 +519,31 @@ pub fn try_stage1_external_paddle(
         }
     }
     Ok(Some(boxes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict() -> Vec<String> {
+        vec!["あ".into(), "い".into()]
+    }
+
+    #[test]
+    fn ctc_keeps_confidence_when_rows_are_already_probabilities() {
+        // blank, あ, い — each row sums to 1 (PaddleOCR v4 softmax output).
+        let probs = [0.03, 0.95, 0.02, 0.02, 0.03, 0.95];
+        let (text, conf) = ctc_greedy_decode(&probs, 2, 3, &dict());
+        assert_eq!(text, "あい");
+        assert!((conf - 0.95).abs() < 1e-4, "conf={conf}");
+    }
+
+    #[test]
+    fn ctc_applies_softmax_to_raw_logits() {
+        let logits = [0.0, 5.0, 0.0, 0.0, 0.0, 5.0];
+        let (text, conf) = ctc_greedy_decode(&logits, 2, 3, &dict());
+        assert_eq!(text, "あい");
+        let expected = 1.0 / (1.0 + 2.0 * (-5.0f32).exp());
+        assert!((conf - expected).abs() < 1e-4, "conf={conf}");
+    }
 }
