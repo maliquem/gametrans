@@ -936,6 +936,8 @@ pub struct DiscPackArgs {
     pub expected_sectors: Option<u32>,
     pub max_ecc_sectors: Option<u32>,
     pub xdelta3_bin: Option<PathBuf>,
+    pub skip_vision_gate: bool,
+    pub agy_vision_bin: Option<PathBuf>,
 }
 
 pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
@@ -1032,6 +1034,36 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
                     patch.display()
                 );
             }
+            if !orig.is_file() {
+                bail!("source_image not found: {}", orig.display());
+            }
+            if !modified.is_file() {
+                bail!("modified_image not found: {}", modified.display());
+            }
+            let vision_gate = if args.skip_vision_gate {
+                json!({ "checked": false, "skipped": true })
+            } else if let Some(ref pdir) = args.project_dir {
+                let ledger_path = crate::vision_ops::default_vision_ledger_path(pdir);
+                let require_gate = disc_prof.as_ref().is_some_and(|d| d.require_vision_gate);
+                if require_gate && !ledger_path.is_file() {
+                    bail!(
+                        "disc_pack xdelta blocked by [disc].require_vision_gate: vision ledger not found at {}. Run insert_qa_vision (plan + run_scene/run_batch) before generating the final .xdelta (or pass skip_vision_gate=true / --skip-vision-gate only for intermediate test patches).",
+                        ledger_path.display()
+                    );
+                }
+                if ledger_path.is_file() {
+                    crate::vision_ops::verify_disc_vision_gate(
+                        pdir,
+                        modified,
+                        args.agy_vision_bin.as_deref(),
+                        disc_prof.as_ref(),
+                    )?
+                } else {
+                    json!({ "checked": false, "skipped": false, "reason": "no_vision_ledger" })
+                }
+            } else {
+                json!({ "checked": false, "skipped": false, "reason": "no_project_dir" })
+            };
             let exe = resolve_xdelta3(args.xdelta3_bin.as_deref(), disc_prof.as_ref())?;
             if let Some(parent) = patch.parent()
                 && !parent.as_os_str().is_empty()
@@ -1066,6 +1098,7 @@ pub fn op_disc_pack(args: DiscPackArgs) -> Result<Value> {
                 "source_blake3": h_orig,
                 "modified_blake3": h_mod,
                 "xdelta3_bin": exe.to_string_lossy(),
+                "vision_gate": vision_gate,
             }))
         }
         other => bail!("unknown disc_pack action '{other}'; expected inspect|rebuild|verify|xdelta"),

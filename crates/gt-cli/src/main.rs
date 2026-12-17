@@ -7,6 +7,7 @@ mod insert_ops;
 mod mcp;
 mod ops;
 mod tex_ops;
+mod vision_ops;
 
 use anyhow::{Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand};
@@ -604,7 +605,13 @@ enum Cmd {
         max_ecc_sectors: Option<u32>,
         #[arg(long)]
         xdelta3_bin: Option<PathBuf>,
+        #[arg(long)]
+        skip_vision_gate: bool,
+        #[arg(long)]
+        agy_vision_bin: Option<PathBuf>,
     },
+    /// Run agy-vision (av-l10n) localization visual/audio QA, anti-shortcut ledger, and gallery builder.
+    InsertQaVision(Box<vision_ops::InsertQaVisionCliArgs>),
 }
 
 fn main() -> Result<()> {
@@ -1223,6 +1230,8 @@ async fn run_main() -> Result<()> {
             expected_sectors,
             max_ecc_sectors,
             xdelta3_bin,
+            skip_vision_gate,
+            agy_vision_bin,
         } => {
             let parse_kv = |items: Vec<String>| -> Result<std::collections::BTreeMap<String, PathBuf>> {
                 let mut m = std::collections::BTreeMap::new();
@@ -1251,7 +1260,12 @@ async fn run_main() -> Result<()> {
                 expected_sectors,
                 max_ecc_sectors,
                 xdelta3_bin,
+                skip_vision_gate,
+                agy_vision_bin,
             })?
+        }
+        Cmd::InsertQaVision(cli_args) => {
+            vision_ops::op_insert_qa_vision((*cli_args).try_into()?)?
         }
     };
 
@@ -1265,22 +1279,32 @@ mod tests {
 
     #[test]
     fn flags_that_start_on_can_be_turned_off() {
-        for (cmd, flag) in [
-            ("export", "--auto-backup"),
-            ("tex-extract", "--carve"),
-            ("tex-ocr", "--stage2-vision"),
-            ("tex-ocr", "--ingest-scenes"),
-            ("tex-export", "--require-approved"),
-            ("tex-export", "--auto-backup"),
-            ("tex-upscale-run-wave", "--auto-ingest"),
-        ] {
-            let off = format!("{flag}=false");
-            let matches = <Cli as clap::CommandFactory>::command()
-                .try_get_matches_from(["gametrans", cmd, off.as_str()])
-                .unwrap_or_else(|e| panic!("{cmd} {off}: {e}"));
-            let id = flag.trim_start_matches('-').replace('-', "_");
-            assert!(!matches.subcommand().unwrap().1.get_one::<bool>(&id).unwrap());
-            Cli::try_parse_from(["gametrans", cmd, flag]).unwrap_or_else(|e| panic!("{cmd} {flag}: {e}"));
-        }
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for (cmd, flag) in [
+                    ("export", "--auto-backup"),
+                    ("tex-extract", "--carve"),
+                    ("tex-ocr", "--stage2-vision"),
+                    ("tex-ocr", "--ingest-scenes"),
+                    ("tex-export", "--require-approved"),
+                    ("tex-export", "--auto-backup"),
+                    ("tex-upscale-run-wave", "--auto-ingest"),
+                    ("insert-qa-vision", "--register-in-ledger"),
+                    ("insert-qa-vision", "--enable-paddle-ocr"),
+                ] {
+                    let off = format!("{flag}=false");
+                    let matches = <Cli as clap::CommandFactory>::command()
+                        .try_get_matches_from(["gametrans", cmd, off.as_str()])
+                        .unwrap_or_else(|e| panic!("{cmd} {off}: {e}"));
+                    let id = flag.trim_start_matches('-').replace('-', "_");
+                    assert!(!matches.subcommand().unwrap().1.get_one::<bool>(&id).unwrap());
+                    Cli::try_parse_from(["gametrans", cmd, flag])
+                        .unwrap_or_else(|e| panic!("{cmd} {flag}: {e}"));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -1,4 +1,4 @@
-use crate::{fmv_ops, insert_ops, ops, tex_ops};
+use crate::{fmv_ops, insert_ops, ops, tex_ops, vision_ops};
 use anyhow::{Result, anyhow};
 use gt_core::{
     BackupKind, BibleData, CallbackEntry, ColorLockMode, GlossaryEntry, GoldSample, RelationEdge,
@@ -81,6 +81,7 @@ impl McpProfile {
                     | "tex_review_import_tsv"
                     | "tex_colab_pack"
                     | "tex_export_pack"
+                    | "insert_qa_vision"
                     | "backup_sync"
             ),
             Self::Fmv => matches!(
@@ -107,6 +108,7 @@ impl McpProfile {
                     | "insert_font_plan"
                     | "insert_prepare"
                     | "insert_apply"
+                    | "insert_qa_vision"
                     | "disc_pack"
                     | "backup_sync"
             ),
@@ -1005,15 +1007,130 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 raw_unchanged_files: str_vec("raw_unchanged_files"),
                 preserve_sector_count: args.get("preserve_sector_count").and_then(|v| v.as_bool()),
                 generate_cue: args.get("generate_cue").and_then(|v| v.as_bool()),
-                expected_sectors: args.get("expected_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
-                max_ecc_sectors: args.get("max_ecc_sectors").and_then(|v| v.as_u64()).map(|n| n as u32),
+                expected_sectors: parse_optional_u32(&args, "expected_sectors")?,
+                max_ecc_sectors: parse_optional_u32(&args, "max_ecc_sectors")?,
                 xdelta3_bin: args.get("xdelta3_bin").and_then(|v| v.as_str()).map(PathBuf::from),
+                skip_vision_gate: args.get("skip_vision_gate").and_then(|v| v.as_bool()).unwrap_or(false),
+                agy_vision_bin: args.get("agy_vision_bin").and_then(|v| v.as_str()).map(PathBuf::from),
             };
             tokio::task::spawn_blocking(move || insert_ops::op_disc_pack(dp))
                 .await
                 .map_err(|e| anyhow!("disc_pack task join error: {e}"))?
         }
+        "insert_qa_vision" => {
+            let str_vec = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default()
+            };
+            let path_vec = |key: &str| -> Vec<PathBuf> {
+                str_vec(key).into_iter().map(PathBuf::from).collect()
+            };
+            let roi = parse_optional_roi(args.get("roi"))?;
+            let max_samples = match args.get("max_samples") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| anyhow!("max_samples must be a non-negative integer"))?;
+                    Some(usize::try_from(n).map_err(|_| anyhow!("max_samples out of range: {n}"))?)
+                }
+            };
+            let page_index = parse_optional_u32(&args, "page_index")?;
+            let border_inset_px = parse_optional_u32(&args, "border_inset_px")?;
+            let allow_eastern_chars = args.get("allow_eastern_chars").and_then(|v| {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else {
+                    v.as_array().map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                }
+            });
+            let qa = vision_ops::InsertQaVisionArgs {
+                action: req_str(&args, "action")?.to_string(),
+                project_dir: args.get("project_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                project_id: args.get("project_id").and_then(|v| v.as_str()).map(String::from),
+                target_lang: args.get("target_lang").and_then(|v| v.as_str()).map(String::from),
+                source_lang: args.get("source_lang").and_then(|v| v.as_str()).map(String::from),
+                prepared_json_path: args.get("prepared_json_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                binary_path: args.get("binary_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                binary_blake3: args.get("binary_blake3").and_then(|v| v.as_str()).map(String::from),
+                ledger_path: args.get("ledger_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                out_dir: args.get("out_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                gallery_path: args.get("gallery_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                max_samples,
+                register_in_ledger: args.get("register_in_ledger").and_then(|v| v.as_bool()).unwrap_or(true),
+                manifest_path: args.get("manifest_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                manifests: path_vec("manifests"),
+                image_path: args.get("image_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                qa_scene_id: args.get("qa_scene_id").and_then(|v| v.as_str()).map(String::from),
+                scene_id: args.get("scene_id").and_then(|v| v.as_str()).map(String::from),
+                line_id: args.get("line_id").and_then(|v| v.as_str()).map(String::from),
+                page_index,
+                expected_text: args.get("expected_text").and_then(|v| v.as_str()).map(String::from),
+                source_text: args.get("source_text").and_then(|v| v.as_str()).map(String::from),
+                roi,
+                border_inset_px,
+                role: args.get("role").and_then(|v| v.as_str()).map(String::from),
+                platform_alpha_mode: args.get("platform_alpha_mode").and_then(|v| v.as_str()).map(String::from),
+                reference_untranslated_path: args.get("reference_untranslated_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                font_atlas_path: args.get("font_atlas_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                font_widths_path: args.get("font_widths_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                source_glyph_sheets: path_vec("source_glyph_sheets"),
+                fmv_manifest_path: args.get("fmv_manifest_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                audio_wav_path: args.get("audio_wav_path").and_then(|v| v.as_str()).map(PathBuf::from),
+                audio_time_ms: args.get("audio_time_ms").and_then(|v| v.as_u64()),
+                allow_eastern_chars,
+                enable_paddle_ocr: args.get("enable_paddle_ocr").and_then(|v| v.as_bool()).unwrap_or(true),
+                ocr_models_dir: args.get("ocr_models_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                profile: args.get("profile").and_then(|v| v.as_str()).map(String::from),
+                exec_command: str_vec("exec_command"),
+                reason: args.get("reason").and_then(|v| v.as_str()).map(String::from),
+                waived_by: args.get("waived_by").and_then(|v| v.as_str()).map(String::from),
+                agy_vision_bin: args.get("agy_vision_bin").and_then(|v| v.as_str()).map(PathBuf::from),
+            };
+            tokio::task::spawn_blocking(move || vision_ops::op_insert_qa_vision(qa))
+                .await
+                .map_err(|e| anyhow!("insert_qa_vision task join error: {e}"))?
+        }
         other => Err(anyhow!("unknown MCP tool '{other}'")),
+    }
+}
+
+fn parse_optional_u32(args: &Value, key: &str) -> Result<Option<u32>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| anyhow!("{key} must be a non-negative integer"))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| anyhow!("{key} out of u32 range: {n}"))
+        }
+    }
+}
+
+fn parse_optional_roi(val: Option<&Value>) -> Result<Option<[u32; 4]>> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) if arr.len() == 4 => {
+            let mut out = [0u32; 4];
+            for (i, item) in arr.iter().enumerate() {
+                let n = item
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("roi must be a 4-integer array [x, y, w, h]"))?;
+                out[i] = u32::try_from(n)
+                    .map_err(|_| anyhow!("roi coordinate out of u32 range: {n}"))?;
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(anyhow!("roi must be a 4-integer array [x, y, w, h]")),
     }
 }
 
@@ -1742,10 +1859,89 @@ fn tool_definitions() -> Value {
                     "generate_cue": {"type":"boolean"},
                     "expected_sectors": {"type":"integer"},
                     "max_ecc_sectors": {"type":"integer"},
-                    "xdelta3_bin": {"type":"string"}
+                    "xdelta3_bin": {"type":"string"},
+                    "skip_vision_gate": {"type":"boolean"},
+                    "agy_vision_bin": {"type":"string"}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "insert_qa_vision",
+            "description": "Bridge to agy-vision (av-l10n) deterministic localization QA & anti-shortcut ledger (.gametrans/vision/qa_ledger.redb): plan (generate sampling checkpoints from prepared_<lang>.json with auto-discovered font_atlas/font_widths/allow_eastern_chars/alpha_mode/source_glyph_sheets/fmv_manifest), check (stateless PNG/manifest l10n audit), run_scene (link screenshot PNG via qa_scene_id + image_path and update ledger), run_batch, status (suite-status with binary BLAKE3 staleness check), waive, gallery (build gallery.html), and ocr_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type":"string", "enum":["plan","check","run_scene","run_batch","status","waive","gallery","ocr_status"]},
+                    "project_dir": {"type":"string"},
+                    "project_id": {"type":"string"},
+                    "target_lang": {"type":"string"},
+                    "source_lang": {"type":"string"},
+                    "prepared_json_path": {"type":"string"},
+                    "binary_path": {"type":"string"},
+                    "binary_blake3": {"type":"string"},
+                    "ledger_path": {"type":"string"},
+                    "out_dir": {"type":"string"},
+                    "gallery_path": {"type":"string"},
+                    "max_samples": {"type":"integer"},
+                    "register_in_ledger": {"type":"boolean"},
+                    "manifest_path": {"type":"string"},
+                    "manifests": {"type":"array", "items":{"type":"string"}},
+                    "image_path": {"type":"string"},
+                    "qa_scene_id": {"type":"string"},
+                    "scene_id": {"type":"string"},
+                    "line_id": {"type":"string"},
+                    "page_index": {"type":"integer"},
+                    "expected_text": {"type":"string"},
+                    "source_text": {"type":"string"},
+                    "roi": {"type":"array", "items":{"type":"integer"}, "minItems": 4, "maxItems": 4},
+                    "border_inset_px": {"type":"integer"},
+                    "role": {"type":"string"},
+                    "platform_alpha_mode": {"type":"string"},
+                    "reference_untranslated_path": {"type":"string"},
+                    "font_atlas_path": {"type":"string"},
+                    "font_widths_path": {"type":"string"},
+                    "source_glyph_sheets": {"type":"array", "items":{"type":"string"}},
+                    "fmv_manifest_path": {"type":"string"},
+                    "audio_wav_path": {"type":"string"},
+                    "audio_time_ms": {"type":"integer"},
+                    "allow_eastern_chars": {"type":"string"},
+                    "enable_paddle_ocr": {"type":"boolean"},
+                    "ocr_models_dir": {"type":"string"},
+                    "profile": {"type":"string", "enum":["full","visual","audio","l10n"]},
+                    "exec_command": {"type":"array", "items":{"type":"string"}},
+                    "reason": {"type":"string"},
+                    "waived_by": {"type":"string"},
+                    "agy_vision_bin": {"type":"string"}
                 },
                 "required": ["action"]
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_optional_roi_handles_null_and_rejects_u32_overflow() {
+        assert_eq!(parse_optional_roi(None).unwrap(), None);
+        assert_eq!(parse_optional_roi(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(
+            parse_optional_roi(Some(&json!([10, 20, 300, 40]))).unwrap(),
+            Some([10, 20, 300, 40])
+        );
+        assert!(parse_optional_roi(Some(&json!([1, 2, 3]))).is_err());
+        assert!(parse_optional_roi(Some(&json!([0, 0, 4_294_967_296u64, 10]))).is_err());
+    }
+
+    #[test]
+    fn parse_optional_u32_handles_null_and_rejects_overflow() {
+        let obj = json!({"ok": 7, "nil": null, "huge": 4_294_967_296u64});
+        assert_eq!(parse_optional_u32(&obj, "missing").unwrap(), None);
+        assert_eq!(parse_optional_u32(&obj, "nil").unwrap(), None);
+        assert_eq!(parse_optional_u32(&obj, "ok").unwrap(), Some(7));
+        assert!(parse_optional_u32(&obj, "huge").is_err());
+    }
 }

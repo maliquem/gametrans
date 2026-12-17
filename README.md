@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust Edition 2024" />
-  <img src="https://img.shields.io/badge/MCP-46%20Tools%20%7C%205%20Profiles-22d3ee" alt="MCP 46 Tools" />
+  <img src="https://img.shields.io/badge/MCP-47%20Tools%20%7C%205%20Profiles-22d3ee" alt="MCP 47 Tools" />
   <img src="https://img.shields.io/badge/Database-redb%20(ACID)-38bdf8" alt="redb ACID" />
   <img src="https://img.shields.io/badge/Targets-PS1%20%7C%20PS2%20%7C%20Retro%20%7C%20PC-64748b" alt="Supported Targets" />
 </p>
@@ -20,7 +20,7 @@
   <a href="#why-gametrans">Why GameTrans</a> &bull;
   <a href="#agent-integration-mcp--multi-provider">Agent Integration</a> &bull;
   <a href="#how-agents-translate-a-game-end-to-end-workflows">End-to-End Workflows</a> &bull;
-  <a href="#complete-function-reference-46-mcp-tools">46 MCP Tools</a> &bull;
+  <a href="#complete-function-reference-47-mcp-tools">47 MCP Tools</a> &bull;
   <a href="#cli-reference">CLI Reference</a> &bull;
   <a href="#workspace-architecture">Architecture</a> &bull;
   <a href="#building--runtime-requirements">Build</a>
@@ -70,7 +70,7 @@ Example `.mcp.json` / `mcpServers` entry:
 Or register directly in **Claude Code** / **Codex**:
 
 ```bash
-# Claude Code (full 46-tool surface)
+# Claude Code (full 47-tool surface)
 claude mcp add gametrans -- gametrans.exe mcp --profile full
 
 # Scoped subagent profile (saves context tokens on tool schemas)
@@ -86,15 +86,15 @@ args = ["mcp", "--profile", "full"]
 
 ### 2. Scoped MCP Profiles for Subagents
 
-Specialized agents do not need all 46 tool schemas loaded at once. Start `gametrans mcp --profile <name>` to expose only the relevant surface:
+Specialized agents do not need all 47 tool schemas loaded at once. Start `gametrans mcp --profile <name>` to expose only the relevant surface:
 
 | Profile | Exposed Tools | Best Used For |
 | :--- | :--- | :--- |
-| `full` *(default)* | All 46 tools | Main orchestrator agent |
+| `full` *(default)* | All 47 tools | Main orchestrator agent |
 | `editorial` | 22 tools (`series_*`, `project_*`, `bible_sync`, `glossary_*`, `scene_*`, `text_lint`, `vitality_report`, `batch_run`, `editorial`, `review_editorial_html`, `export_translation_pack`, `vwf_shorten_overflows`, `backup_sync`) | Script translators, continuity editors, and auditors |
-| `textures` | 17 tools (`project_status`, `cost_estimate`, `providers_config`, `tex_*`, `backup_sync`) | Texture extraction, OCR, recreation, upscaling, and visual QA |
+| `textures` | 18 tools (`project_status`, `cost_estimate`, `providers_config`, `tex_*`, `insert_qa_vision`, `backup_sync`) | Texture extraction, OCR, recreation, upscaling, and visual QA |
 | `fmv` | 9 tools (`project_status`, `project_scan`, `scene_next`, `scene_submit_step`, `text_lint`, `fmv_*`) | Undub / FMV vocal separation and forced subtitle alignment |
-| `insert` | 12 tools (`project_status`, `text_lint`, `vwf_shorten_overflows`, `export_translation_pack`, `tex_export_pack`, `insert_*`, `disc_pack`, `backup_sync`) | Font atlases, encoding/wrapping, binary patching, and disc rebuilding |
+| `insert` | 13 tools (`project_status`, `text_lint`, `vwf_shorten_overflows`, `export_translation_pack`, `tex_export_pack`, `insert_*`, `disc_pack`, `backup_sync`) | Font atlases, encoding/wrapping, binary patching, visual QA, and disc rebuilding |
 
 ### 3. Collision-Free Parallel Subagents
 
@@ -212,11 +212,12 @@ For full platform rules and quirks, see [docs/REGRAS_INSERCAO_OCIDENTAL.md](docs
 4. `insert_prepare` &mdash; Deterministic 0-token pass: normalizes typography/width/diacritics, validates tags/order/anchors/eastern leaks/custom regex rules, performs pixel/char/balanced/page wrapping, encodes (`UTF-8`, `UTF-16`, `Shift-JIS`, `EUC-JP`, `GBK`, `GB18030`, `Big5`, `EUC-KR`, `Win-1252`, `ASCII`, Thingy `.tbl` + DTE/MTE + raw escapes `[RAW:XXXX]`), verifies encode&rarr;decode round-trip and forbidden bytes, enforces global gates (`gate_passed=true`), and emits `prepared_<lang>.json`.
 5. `vwf_shorten_overflows` &mdash; Automatically sends *only* lines exceeding `max_px`/`max_lines` to `role.writer` until zero overflows remain.
 6. `insert_apply` &mdash; Patches `[[targets]]` declaratively (`fixed_slots`, `pointer_table` `u16/u24/u32/i32` LE/BE with `shift`/`bias`/`or_mask`/`deduplicate`/`reserved_ranges`/`size_field`, `length_prefixed`, `json_map`) with optional `zlib`/`lzss`/`rle` compression, untranslated-line preservation, clean-source read-only guard, and mandatory `verified_readback`.
-7. `disc_pack` &mdash;
+7. `insert_qa_vision` &mdash; Bridges to `agy-vision` (`av-l10n`) over `.gametrans/vision/qa_ledger.redb`: `plan` (generates anti-shortcut checkpoints from `prepared_<lang>.json` with auto-discovered `font_atlas`, `font_widths`, `allow_eastern_chars`, `platform_alpha_mode`, `source_glyph_sheets`, and `fmv/manifest.json`), `check`, `run_scene` (links captured PNGs directly to planned scaffolds), `run_batch`, `status`, `waive`, `gallery`, and `ocr_status`.
+8. `disc_pack` &mdash;
    - `inspect`: Lists `ISO_2048` / `MODE2/2352` geometry, LBAs, sectors, and Form 2 flags.
    - `rebuild`: Streaming ISO9660 / Mode 2/2352 rebuilder preserving Form 2 (`XA`/`STR`/`IKI`) sectors bit-for-bit, shifting interleaved subdirectories, updating Path Tables L/M, enforcing `fixed_lba_files`, regenerating ECMA-130 EDC/ECC P-Q and MSF BCD, and emitting `.cue`.
    - `verify`: Validates 100% of Mode 2 sectors (sync, MSF, mode, duplicated subheader, EDC, ECC P/Q), ISO bounds, fixed LBAs, and `raw_unchanged_files` bit parity.
-   - `xdelta`: Creates an `.xdelta` patch via `xdelta3` and performs mandatory decode round-trip BLAKE3 verification.
+   - `xdelta`: Enforces the `agy-vision` anti-shortcut gate (when `.gametrans/vision/qa_ledger.redb` exists or `[disc].require_vision_gate = true`, unless `skip_vision_gate=true`), then creates an `.xdelta` patch via `xdelta3` with mandatory decode round-trip BLAKE3 verification.
 
 ---
 
@@ -227,7 +228,7 @@ For full platform rules and quirks, see [docs/REGRAS_INSERCAO_OCIDENTAL.md](docs
 
 ---
 
-## Complete Function Reference (46 MCP Tools)
+## Complete Function Reference (47 MCP Tools)
 
 <details>
 <summary><strong>1. Project, Series &amp; Configuration (7 tools)</strong></summary>
@@ -304,7 +305,7 @@ For full platform rules and quirks, see [docs/REGRAS_INSERCAO_OCIDENTAL.md](docs
 </details>
 
 <details>
-<summary><strong>6. Western-into-Eastern Insertion &amp; Disc Packing (6 tools)</strong></summary>
+<summary><strong>6. Western-into-Eastern Insertion &amp; Disc Packing (7 tools)</strong></summary>
 
 | MCP Tool | CLI Subcommand | Purpose |
 | :--- | :--- | :--- |
@@ -313,7 +314,8 @@ For full platform rules and quirks, see [docs/REGRAS_INSERCAO_OCIDENTAL.md](docs
 | `insert_font_plan` | `insert-font-plan` | Audit corpus glyphs, rank DTE/MTE pairs, remap `.tbl` slots, and pack TrueType RGBA + `1/2/4/8bpp` atlas. |
 | `insert_prepare` | `insert-prepare` | Normalize, validate tags/order/leaks, wrap, encode + round-trip check, and emit gated `prepared_<lang>.json`. |
 | `insert_apply` | `insert-apply` | Patch `fixed_slots`, `pointer_table`, `length_prefixed`, or `json_map` targets with compression &amp; read-back verify. |
-| `disc_pack` | `disc-pack` | `inspect`, raw-aware `rebuild` (`ISO9660` / `MODE2/2352`), EDC/ECC `verify`, and BLAKE3-verified `xdelta`. |
+| `insert_qa_vision` | `insert-qa-vision` | Bridge to `agy-vision` (`plan`/`check`/`run_scene`/`run_batch`/`status`/`waive`/`gallery`/`ocr_status`) over `qa_ledger.redb`. |
+| `disc_pack` | `disc-pack` | `inspect`, raw-aware `rebuild` (`ISO9660` / `MODE2/2352`), EDC/ECC `verify`, and vision-gated BLAKE3-verified `xdelta`. |
 
 </details>
 
@@ -380,7 +382,7 @@ GameTrans is organized as a 7-crate Rust workspace (Edition 2024):
 | [`crates/gt-prisma`](crates/gt-prisma) | Deterministic BLAKE3-deduplicated zip packaging, Windows Named Pipe client (`\\.\pipe\prisma-link-{SID}`), and atomic fallback sync/restore. |
 | [`crates/gt-tex`](crates/gt-tex) | `TIM`/`TM2`/`DDS`/PC codecs, `ISO9660`/`UDF` &amp; `MODE2/2352` reader + streaming EDC/ECC `disc_write` rebuilder, `font_pack` (`1/2/4/8bpp` VWF atlas), `LZSS`/`RLE`/`Zlib`, binary carver, CLUT silhouette dedup, tile assembly/disassembly, `cosmic-text`+`tiny-skia` renderer, Nano Banana 3 planner/ingestor, HTML/TSV conference, Colab audit, and 3-track exporter. |
 | [`crates/gt-ocr`](crates/gt-ocr) | 0-token edge pre-filter, dynamic `onnxruntime.dll` (`libloading`) PaddleOCR CTC + vertical CJK engine, Stage 2 surgical crop escalation, and `redb` ingestion. |
-| [`crates/gt-cli`](crates/gt-cli) | Single binary (`gametrans.exe`) bundling the `clap` CLI, stdio JSON-RPC 2.0 MCP server (46 tools, 5 profiles), standalone HTML templates (`templates/`), and embedded insertion guide. |
+| [`crates/gt-cli`](crates/gt-cli) | Single binary (`gametrans.exe`) bundling the `clap` CLI, stdio JSON-RPC 2.0 MCP server (47 tools, 5 profiles), standalone HTML templates (`templates/`), embedded insertion guide, and `agy-vision` QA bridge (`vision_ops.rs`). |
 
 ---
 
@@ -404,6 +406,7 @@ The release binary is output to `target/release/gametrans.exe` (on Windows, [`.c
 | `ORT_DYLIB_PATH` / `GAMETRANS_STAGE1_OCR_CMD` | `gt-ocr` | Path to `onnxruntime.dll` (or external Stage 1 OCR CLI) for local 0-token PaddleOCR ONNX inference. |
 | `GAMETRANS_AUDIO_PYTHON` | `fmv_align` | Python environment with Demucs, Whisper, and Silero VAD (`setup_venv=true` or shared audio venv). |
 | `XDELTA3_BIN` | `disc_pack xdelta` | Path to `xdelta3` binary when generating and BLAKE3-verifying `.xdelta` patches. |
+| `AGY_VISION_BIN` | `insert_qa_vision` / `disc_pack xdelta` | Optional override path to `agy-vision` executable (defaults to newest build in sibling `agy-vision`, local installs, or `PATH`). |
 | `GAMETRANS_DISABLE_PRISMA_PIPE` | `gt-prisma` | Set to `1` to bypass the `prisma-link` Named Pipe probe (e.g., in CI/tests). |
 
 ---

@@ -1,14 +1,14 @@
 # Regras de Inserção de Texto Ocidental em Jogos Orientais (gametrans)
 
 Serve: guia e checklist técnico oficial do `gametrans` para inserir idiomas ocidentais (EN, PT-BR e variantes latinas) em jogos orientais (JA, ZH, KO) respeitando as particularidades de cada jogo.
-Estado: ativo e integrado às 6 ferramentas MCP/CLI (`insert_init`, `insert_rules`, `insert_font_plan`, `insert_prepare`, `insert_apply`, `disc_pack`), além de `text_lint` e `scene_context_pack`.
+Estado: ativo e integrado às 7 ferramentas MCP/CLI (`insert_init`, `insert_rules`, `insert_font_plan`, `insert_prepare`, `insert_apply`, `insert_qa_vision`, `disc_pack`), além de `text_lint` e `scene_context_pack`.
 Próximo passo: rodar `insert_init --preset <plataforma>` antes da tradução, preencher `[game].quirks`, `[boxes.*]` e `[encoding]` em `.gametrans/insertion_profile.toml`, e só gerar patch final com `insert_prepare` (`gate_passed=true`).
 
 ## 1. Regra-mãe e ordem do fluxo
 
 1. Nunca alterar a ROM, ISO, BIN+CUE ou arquivo limpo original; gravar sempre em saída separada (validado por `insert_apply` e `disc_pack`).
 2. Capturar particularidades antes de traduzir: rodar `insert_init --preset <nome>` e `insert_rules` para que `text_lint` e `scene_context_pack` já apliquem tags ignoradas, charset, largura e quirks durante a tradução.
-3. Ordem obrigatória: `insert_init` -> `insert_rules` -> (tradução P1..P3) -> `insert_font_plan` -> `insert_prepare` -> `vwf_shorten_overflows` (se houver estouro) -> `insert_apply` (ou adaptador fino do jogo consumindo `prepared_<lang>.json`) -> `disc_pack rebuild` -> `disc_pack verify` -> smoke test visual (e com áudio se houver Undub) -> `disc_pack xdelta`.
+3. Ordem obrigatória: `insert_init` -> `insert_rules` -> (tradução P1..P3) -> `insert_font_plan` -> `insert_prepare` -> `vwf_shorten_overflows` (se houver estouro) -> `insert_apply` (ou adaptador fino do jogo consumindo `prepared_<lang>.json`) -> `disc_pack rebuild` -> `disc_pack verify` -> `insert_qa_vision` (`plan` -> `check` / `run_scene` / `run_batch` -> `gallery`) -> `disc_pack xdelta`.
 4. Particularidades críticas ficam em `[[game.quirks]]` com `severity = "critical"`; enquanto `verified = false`, `insert_prepare` bloqueia o gate de entrega (`gate_passed = false`).
 5. Franquias herdam um perfil comum via `series_profile = "../_series/<serie>/insertion_profile.toml"`; o jogo sobrescreve apenas o que muda (quirks são unidos por `id`).
 
@@ -88,4 +88,5 @@ Próximo passo: rodar `insert_init --preset <plataforma>` antes da tradução, p
 - `disc_pack rebuild`: `--generate-cue=false` e `--preserve-sector-count=false` valem mais que o perfil.
 - `disc_pack verify`: confere 100% dos setores Mode 2 (sync, MSF, modo, subheader duplicado, EDC, ECC P/Q), limites ISO9660, `fixed_lba_files` e paridade bit-a-bit de `raw_unchanged_files` (suporta `*`, ex.: `XA/*`, ignorando apenas o cabeçalho MSF quando realocado).
 - **FMV / Undub:** se existir `.gametrans/fmv/manifest.json`, `insert_prepare` exige `approved = true` (`fmv_apply_edits --approve`). Nunca pular `line_id` renumerando; pular entradas `skip: true`.
-- `disc_pack xdelta`: gera `.xdelta` via `xdelta3` e executa decodificação obrigatória validando igualdade BLAKE3 exata com o arquivo modificado.
+- `disc_pack xdelta`: executa o gate anti-atalho via `agy-vision` (`suite-status` sobre `.gametrans/vision/qa_ledger.redb` e a imagem modificada; obrigatório se `[disc].require_vision_gate = true` ou se o ledger existir) exigindo todas as cenas aprovadas/dispensadas (`ready_for_gallery == true` e hash BLAKE3 atual, sem `Pending`/`Stale`/`Failed`, salvo `--skip-vision-gate` em testes intermediários); em seguida gera `.xdelta` via `xdelta3` e executa decodificação obrigatória validando igualdade BLAKE3 exata com o arquivo modificado.
+- `insert_qa_vision`: ponte para o `agy-vision` (`plan` -> `check` / `run_scene` / `run_batch` -> `status` -> `waive` -> `gallery` -> `ocr_status`), auto-conectando `prepared_<lang>.json`, `font_atlas.png`, `font_widths.json`, `allow_eastern_chars`, `platform_alpha_mode`, `extracted/jp_font_sheets/*.png` e `.gametrans/fmv/manifest.json` ao ledger `.gametrans/vision/qa_ledger.redb`.

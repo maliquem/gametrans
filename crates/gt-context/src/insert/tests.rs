@@ -92,6 +92,42 @@ width_mode = "to_fullwidth"
 }
 
 #[test]
+fn series_profile_inherits_disc_vision_gate_and_bin() {
+    let tmp = tempdir().unwrap();
+    let series_p = tmp.path().join("series_insert.toml");
+    fs::write(
+        &series_p,
+        r#"
+[disc]
+format = "iso_2048"
+xdelta3_bin = "C:/tools/xdelta3.exe"
+agy_vision_bin = "C:/tools/agy-vision.exe"
+require_vision_gate = true
+"#,
+    )
+    .unwrap();
+    let game_p = tmp.path().join("insertion_profile.toml");
+    fs::write(
+        &game_p,
+        r#"
+series_profile = "series_insert.toml"
+[game]
+slug = "g2"
+[disc]
+preserve_sector_count = true
+"#,
+    )
+    .unwrap();
+    let merged = load_profile_merged(&game_p).unwrap();
+    let disc = merged.disc.expect("disc profile inherited");
+    assert_eq!(disc.format, "iso_2048");
+    assert!(disc.preserve_sector_count);
+    assert_eq!(disc.xdelta3_bin.as_deref(), Some("C:/tools/xdelta3.exe"));
+    assert_eq!(disc.agy_vision_bin.as_deref(), Some("C:/tools/agy-vision.exe"));
+    assert!(disc.require_vision_gate);
+}
+
+#[test]
 fn normalize_handles_typography_cjk_fullwidth_and_diacritics_preserving_tags() {
     let mut cfg = NormalizationProfile::default();
     cfg.width_mode = "to_fullwidth".into();

@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
@@ -1293,8 +1294,9 @@ regions = [{{ start = 8, end = 80 }}]
     assert_eq!(bad_xd["result"]["isError"], true);
     let tl = rpc(json!({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}));
     let tools=tl["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(),46);
+    assert_eq!(tools.len(),47);
     assert!(tools.iter().any(|t|t["name"]=="editorial"));
+    assert!(tools.iter().any(|t|t["name"]=="insert_qa_vision"));
 
     drop(stdin);
     let _ = child.wait();
@@ -1445,6 +1447,210 @@ s_b	en	aprovado	deadbeef_stale_hash	Mudou
     // 7. Invalid target_lang in import_tsv_path must return an explicit error (not silently apply to all langs).
     let bad_lang = rpc(json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"review_editorial_html","arguments":{"project_dir":pdir,"import_tsv_path":tsv_reapprove.to_str().unwrap(),"target_lang":"ptbr"}}}));
     assert_eq!(bad_lang["result"]["isError"], true, "{bad_lang}");
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn insert_qa_vision_and_disc_pack_xdelta_gate_e2e() {
+    let tmp = tempdir().unwrap();
+    let pdir_p = tmp.path().join("proj");
+    let src_dir = tmp.path().join("scripts");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("dlg.json"),
+        serde_json::to_string_pretty(&json!({
+            "scenes": [{
+                "id": "s_relic",
+                "lines": [
+                    {"line_id": "L1", "source": "「ドラゴンの遺物だ！」"},
+                    {"line_id": "L2", "source": "○ボタンを押せ"}
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pdir = pdir_p.to_str().unwrap();
+    run_cli(&[
+        "init", "--project-dir", pdir, "--slug", "vproj", "--name", "Vision Proj",
+        "--source-lang", "ja", "--source-dir", src_dir.to_str().unwrap(),
+    ]);
+    run_cli(&["scan", "--project-dir", pdir]);
+
+    let mut child = Command::new(bin())
+        .env("GAMETRANS_DISABLE_PRISMA_PIPE", "1")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Approve scene in PT-BR with diacritics ("Relíquia do Dragão!") and configure pc_utf8 + [disc].require_vision_gate.
+    let s1 = rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step1","payload":{"scene_id":"s_relic","source_lang":"ja","summary":"ok","tone_profile":"t","beats":[],"invariants":[],"cjk_notes":[],"model_used":"t"}}}}));
+    assert_ne!(s1["result"]["isError"], true, "{s1}");
+    let s2 = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step2","payload":{"scene_id":"s_relic","target_lang":"pt-BR","lines":{"L1":"Relíquia do Dragão!","L2":"Pressione ○"},"model_used":"t"}}}}));
+    assert_ne!(s2["result"]["isError"], true, "{s2}");
+    let s3 = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene_submit_step","arguments":{"project_dir":pdir,"step":"step3","payload":{"scene_id":"s_relic","target_lang":"pt-BR","approved":true,"has_real_conflict":false,"issues":[],"summary":"ok","model_used":"t"}}}}));
+    assert_ne!(s3["result"]["isError"], true, "{s3}");
+
+    let init_r = rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"insert_init","arguments":{"project_dir":pdir,"preset":"pc_utf8"}}}));
+    assert_ne!(init_r["result"]["isError"], true, "{init_r}");
+    let prof_p = pdir_p.join(".gametrans").join("insertion_profile.toml");
+    let mut prof_txt = fs::read_to_string(&prof_p).unwrap();
+    if prof_txt.contains("[normalization]") {
+        prof_txt = prof_txt.replacen(
+            "[normalization]",
+            "[normalization]\nallow_eastern_chars = [\"○\"]",
+            1,
+        );
+    } else {
+        prof_txt.push_str("\n[normalization]\nallow_eastern_chars = [\"○\"]\n");
+    }
+    prof_txt.push_str("\n[disc]\nformat = \"iso_2048\"\nrequire_vision_gate = true\n");
+    fs::write(&prof_p, prof_txt).unwrap();
+
+    let fp = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"insert_font_plan","arguments":{"project_dir":pdir,"target_langs":["pt-BR"],"render_atlas":true,"cell_w":12,"cell_h":12,"bpp":4}}}));
+    assert_ne!(fp["result"]["isError"], true, "{fp}");
+    let fp_v: Value = serde_json::from_str(fp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let atlas_p = PathBuf::from(fp_v["atlas_png_path"].as_str().unwrap());
+    assert!(atlas_p.is_file());
+
+    let prep = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"insert_prepare","arguments":{"project_dir":pdir,"target_lang":"pt-BR"}}}));
+    assert_ne!(prep["result"]["isError"], true, "{prep}");
+    let prep_v: Value = serde_json::from_str(prep["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(prep_v["gate_passed"], true, "{prep_v}");
+
+    // 2. Synthetic clean.iso & modified.iso.
+    let clean_iso = tmp.path().join("clean.iso");
+    let mod_iso = tmp.path().join("modified.iso");
+    let patch_out = tmp.path().join("out.xdelta");
+    fs::write(&clean_iso, vec![0x11u8; 4096]).unwrap();
+    fs::write(&mod_iso, vec![0x22u8; 4096]).unwrap();
+
+    // 3. ocr_status + plan -> scaffolds inherit font_atlas_path, font_widths_path, allow_eastern_chars and ledger registers Pending.
+    let ocr_st = rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"ocr_status"}}}));
+    assert_ne!(ocr_st["result"]["isError"], true, "{ocr_st}");
+
+    let plan = rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"plan","project_dir":pdir,"target_lang":"pt-BR","binary_path":mod_iso.to_str().unwrap(),"max_samples":10,"enable_paddle_ocr":false}}}));
+    assert_ne!(plan["result"]["isError"], true, "{plan}");
+    let plan_v: Value = serde_json::from_str(plan["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let checkpoints = plan_v["checkpoints"].as_array().unwrap();
+    assert!(!checkpoints.is_empty());
+    let first_manifest_p = PathBuf::from(checkpoints[0]["manifest_path"].as_str().unwrap());
+    let first_manifest: Value = serde_json::from_str(&fs::read_to_string(&first_manifest_p).unwrap()).unwrap();
+    assert!(first_manifest["l10n"]["font_atlas_path"].as_str().is_some());
+    assert!(first_manifest["l10n"]["font_widths_path"].as_str().is_some());
+    assert_eq!(first_manifest["l10n"]["allow_eastern_chars"], json!(["○"]));
+
+    // 4. disc_pack xdelta must be blocked BEFORE calling xdelta3 while scenes are Pending!
+    let blk_xd = rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"disc_pack","arguments":{"action":"xdelta","project_dir":pdir,"source_image":clean_iso.to_str().unwrap(),"modified_image":mod_iso.to_str().unwrap(),"patch_path":patch_out.to_str().unwrap()}}}));
+    assert_eq!(blk_xd["result"]["isError"], true, "{blk_xd}");
+    assert!(blk_xd["result"]["content"][0]["text"].as_str().unwrap().contains("Pending"));
+
+    // 5. check on an empty defective PNG fails (passed == false).
+    let blank_png = tmp.path().join("blank.png");
+    image::RgbaImage::from_pixel(320, 80, image::Rgba([16, 18, 28, 255]))
+        .save(&blank_png)
+        .unwrap();
+    let chk_bad = rpc(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"check","project_dir":pdir,"target_lang":"pt-BR","image_path":blank_png.to_str().unwrap(),"expected_text":"Relíquia do Dragão!","roi":[16,16,240,28],"enable_paddle_ocr":false}}}));
+    assert_ne!(chk_bad["result"]["isError"], true, "{chk_bad}");
+    let chk_bad_v: Value = serde_json::from_str(chk_bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(chk_bad_v["passed"], false, "{chk_bad_v}");
+
+    // 6. Render a valid screenshot PNG copying visible glyph cells from font_atlas.png and pass every checkpoint via run_scene.
+    let atlas_img = image::open(&atlas_p).unwrap().to_rgba8();
+    let mut non_empty_cells: Vec<(u32, u32)> = Vec::new();
+    let cols = atlas_img.width() / 12;
+    let rows = atlas_img.height() / 12;
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = c * 12;
+            let y0 = r * 12;
+            let has_ink = (0..12).any(|dy| (0..12).any(|dx| atlas_img.get_pixel(x0 + dx, y0 + dy)[3] >= 96));
+            if has_ink {
+                non_empty_cells.push((x0, y0));
+            }
+        }
+    }
+    assert!(!non_empty_cells.is_empty());
+    let prep_json: Value = serde_json::from_str(
+        &fs::read_to_string(pdir_p.join(".gametrans").join("insert").join("prepared_pt-BR.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let prep_entries = prep_json["entries"].as_array().unwrap();
+
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        let qa_id = cp["qa_scene_id"].as_str().unwrap();
+        let line_id = cp["manifest"]["l10n"]["expected_boxes"][0]["line_id"]
+            .as_str()
+            .unwrap();
+        let box_w_px = prep_entries
+            .iter()
+            .find(|e| e["line_id"].as_str() == Some(line_id))
+            .and_then(|e| e["box_w_px"].as_f64())
+            .unwrap_or(80.0);
+        let max_end_x = 12 + (box_w_px.floor() as u32).saturating_sub(4).max(28);
+        let mut shot = image::RgbaImage::from_pixel(320, 80, image::Rgba([16, 18, 28, 255]));
+        let mut cursor_x = 18u32;
+        let mut cell_i = 0usize;
+        while cursor_x + 12 <= max_end_x {
+            let (sx, sy) = non_empty_cells[cell_i % non_empty_cells.len()];
+            for dy in 0..12 {
+                for dx in 0..12 {
+                    let px = *atlas_img.get_pixel(sx + dx, sy + dy);
+                    if px[3] > 32 && cursor_x + dx < max_end_x {
+                        shot.put_pixel(cursor_x + dx, 22 + dy, image::Rgba([240, 240, 245, 255]));
+                    }
+                }
+            }
+            cursor_x += 7;
+            cell_i += 1;
+        }
+        let valid_png = tmp.path().join(format!("valid_capture_{idx}.png"));
+        shot.save(&valid_png).unwrap();
+
+        let rs = rpc(json!({"jsonrpc":"2.0","id":100 + idx,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"run_scene","project_dir":pdir,"target_lang":"pt-BR","qa_scene_id":qa_id,"image_path":valid_png.to_str().unwrap(),"roi":[12,14,240,32],"enable_paddle_ocr":false}}}));
+        assert_ne!(rs["result"]["isError"], true, "{rs}");
+        let rs_v: Value = serde_json::from_str(rs["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rs_v["passed"], true, "{rs_v}");
+    }
+
+    let st_ok = rpc(json!({"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"status","project_dir":pdir,"binary_path":mod_iso.to_str().unwrap()}}}));
+    assert_ne!(st_ok["result"]["isError"], true, "{st_ok}");
+    let st_ok_v: Value = serde_json::from_str(st_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(st_ok_v["ready_for_gallery"], true, "{st_ok_v}");
+
+    let gal = rpc(json!({"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"gallery","project_dir":pdir,"binary_path":mod_iso.to_str().unwrap()}}}));
+    assert_ne!(gal["result"]["isError"], true, "{gal}");
+    assert!(pdir_p.join(".gametrans").join("vision").join("gallery.html").is_file());
+
+    // 7. Mutate 1 byte of modified.iso -> status transitions automatically to Stale and disc_pack xdelta blocks again!
+    let mut mutated = fs::read(&mod_iso).unwrap();
+    mutated[0] ^= 0xFF;
+    fs::write(&mod_iso, mutated).unwrap();
+
+    let st_stale = rpc(json!({"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"insert_qa_vision","arguments":{"action":"status","project_dir":pdir,"binary_path":mod_iso.to_str().unwrap()}}}));
+    assert_ne!(st_stale["result"]["isError"], true, "{st_stale}");
+    let st_stale_v: Value = serde_json::from_str(st_stale["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(st_stale_v["ready_for_gallery"], false, "{st_stale_v}");
+    assert!(st_stale_v["blocking_scenes"][0].as_str().unwrap().contains("Stale"));
+
+    let blk_stale = rpc(json!({"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"disc_pack","arguments":{"action":"xdelta","project_dir":pdir,"source_image":clean_iso.to_str().unwrap(),"modified_image":mod_iso.to_str().unwrap(),"patch_path":patch_out.to_str().unwrap()}}}));
+    assert_eq!(blk_stale["result"]["isError"], true, "{blk_stale}");
+    assert!(blk_stale["result"]["content"][0]["text"].as_str().unwrap().contains("Stale"));
 
     drop(stdin);
     let _ = child.wait();

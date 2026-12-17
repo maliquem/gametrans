@@ -694,6 +694,10 @@ pub struct DiscProfile {
     pub xdelta3_bin: Option<String>,
     #[serde(default = "default_true")]
     pub generate_cue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_vision_bin: Option<String>,
+    #[serde(default)]
+    pub require_vision_gate: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
