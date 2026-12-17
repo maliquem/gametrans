@@ -80,7 +80,9 @@ fn find_ort_dylib(models_dir: &Path) -> Option<PathBuf> {
             return Some(c);
         }
     }
-    None
+    // Bare name: Windows resolves it via the standard DLL search (e.g. System32's onnxruntime.dll).
+    let bare = PathBuf::from("onnxruntime.dll");
+    unsafe { libloading::Library::new(&bare) }.ok().map(|_| bare)
 }
 
 /// Probe whether dynamic `onnxruntime.dll` (loaded via C ABI `OrtGetApiBase` with zero MSVC link bloat)
@@ -545,5 +547,15 @@ mod tests {
         assert_eq!(text, "あい");
         let expected = 1.0 / (1.0 + 2.0 * (-5.0f32).exp());
         assert!((conf - expected).abs() < 1e-4, "conf={conf}");
+    }
+
+    #[test]
+    fn ort_dylib_found_through_windows_dll_search() {
+        let system = Path::new(r"C:\Windows\System32\onnxruntime.dll");
+        if std::env::var_os("ORT_DYLIB_PATH").is_some() || !system.is_file() {
+            return; // only meaningful on a machine whose sole runtime is System32's
+        }
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(find_ort_dylib(empty.path()), Some(PathBuf::from("onnxruntime.dll")));
     }
 }
