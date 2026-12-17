@@ -115,9 +115,7 @@ fn open_prisma_pipe(pipe_name: &str) -> std::io::Result<File> {
     std::fs::OpenOptions::new().read(true).write(true).open(pipe_name)
 }
 
-#[cfg(windows)]
-fn write_prisma_frame(pipe: &mut File, value: &serde_json::Value) -> Result<()> {
-    use std::io::Write;
+fn write_prisma_frame(pipe: &mut impl std::io::Write, value: &serde_json::Value) -> Result<()> {
     let payload = serde_json::to_vec(value)?;
     let len = (payload.len() as u32).to_le_bytes();
     pipe.write_all(&len)?;
@@ -126,8 +124,7 @@ fn write_prisma_frame(pipe: &mut File, value: &serde_json::Value) -> Result<()> 
     Ok(())
 }
 
-#[cfg(windows)]
-fn read_prisma_frame(pipe: &mut File) -> Result<serde_json::Value> {
+fn read_prisma_frame(pipe: &mut impl Read) -> Result<serde_json::Value> {
     let mut hdr = [0u8; 4];
     pipe.read_exact(&mut hdr)?;
     let rlen = u32::from_le_bytes(hdr) as usize;
@@ -140,7 +137,7 @@ fn read_prisma_frame(pipe: &mut File) -> Result<serde_json::Value> {
 }
 
 #[cfg(windows)]
-fn prisma_handshake(pipe: &mut File) -> Result<serde_json::Value> {
+fn prisma_handshake(pipe: &mut (impl Read + std::io::Write)) -> Result<serde_json::Value> {
     let hello = serde_json::json!({
         "type": "hello",
         "protocol": 1,
@@ -207,34 +204,65 @@ fn is_ephemeral_temp_dir(path: &Path) -> bool {
     false
 }
 
-/// Strictly validate a `prisma-link` reply JSON before claiming pipe delivery succeeded.
-pub fn validate_save_job_reply(reply: &serde_json::Value) -> Result<(Option<u64>, String), String> {
+/// Strictly validate a `prisma-link` job reply JSON (`save_job` or `backup_job`/`done`).
+fn validate_job_reply(
+    reply: &serde_json::Value,
+    expected_types: &[&str],
+) -> Result<(Option<u64>, String), String> {
     let rtype = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if rtype != "save_job" {
+    if !expected_types.contains(&rtype) {
         return Err(format!("unexpected prisma-link reply type '{rtype}': {reply}"));
+    }
+    if rtype == "done" {
+        return Ok((reply.get("job").and_then(|v| v.as_u64()), "done".to_string()));
     }
     let state = reply
         .get("state")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("missing 'state' in save_job reply: {reply}"))?;
+        .ok_or_else(|| format!("missing 'state' in {rtype} reply: {reply}"))?;
     match state {
         "done" | "busy" => Ok((reply.get("job").and_then(|v| v.as_u64()), state.to_string())),
-        other => Err(format!("prisma save_job failed/rejected (state='{other}'): {reply}")),
+        other => Err(format!("prisma {rtype} failed/rejected (state='{other}'): {reply}")),
     }
+}
+
+/// Strictly validate a `save_job` reply JSON before claiming pipe delivery succeeded.
+pub fn validate_save_job_reply(reply: &serde_json::Value) -> Result<(Option<u64>, String), String> {
+    validate_job_reply(reply, &["save_job"])
 }
 
 /// Strictly validate a `backup.pack` reply JSON.
 pub fn validate_backup_pack_reply(reply: &serde_json::Value) -> Result<Option<u64>, String> {
-    let rtype = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match rtype {
-        "done" | "backup_job" => {
-            if reply.get("state").and_then(|v| v.as_str()) == Some("failed") {
-                return Err(format!("prisma backup_job failed: {reply}"));
-            }
-            Ok(reply.get("job").and_then(|v| v.as_u64()))
+    validate_job_reply(reply, &["done", "backup_job", "save_job"]).map(|(job, _)| job)
+}
+
+fn poll_prisma_job<S: Read + std::io::Write>(
+    pipe: &mut S,
+    job_id: Option<u64>,
+    mut st: String,
+    expected_types: &[&str],
+) -> Option<String> {
+    let Some(jid) = job_id else {
+        return Some(st);
+    };
+    for _ in 0..20 {
+        if st != "busy" {
+            break;
         }
-        other => Err(format!("unexpected backup.pack reply type '{other}': {reply}")),
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let poll = serde_json::json!({ "type": "save_status", "job": jid });
+        if write_prisma_frame(pipe, &poll).is_err() {
+            break;
+        }
+        match read_prisma_frame(pipe) {
+            Ok(next) => match validate_job_reply(&next, expected_types) {
+                Ok((_, next_st)) => st = next_st,
+                Err(_) => return None,
+            },
+            Err(_) => break,
+        }
     }
+    Some(st)
 }
 
 struct PipeDelivery {
@@ -261,7 +289,18 @@ fn upload_via_prisma_pipe(
     let pipe_name = probe.pipe_name.as_deref()?;
     let mut pipe = open_prisma_pipe(pipe_name).ok()?;
     let _caps = prisma_handshake(&mut pipe).ok()?;
+    deliver_over_pipe(probe, &mut pipe, slug, kind_str, target_dir, final_zip, digest)
+}
 
+fn deliver_over_pipe<S: Read + std::io::Write>(
+    probe: &PrismaPipeProbe,
+    pipe: &mut S,
+    slug: &str,
+    kind_str: &str,
+    target_dir: &Path,
+    final_zip: &Path,
+    digest: &str,
+) -> Option<PipeDelivery> {
     if probe.has_backup_pack_cap {
         let req = serde_json::json!({
             "type": "backup_upload_pack",
@@ -270,16 +309,19 @@ fn upload_via_prisma_pipe(
             "pack_path": final_zip.to_string_lossy(),
             "digest_blake3": digest,
         });
-        if write_prisma_frame(&mut pipe, &req).is_ok()
-            && let Ok(reply) = read_prisma_frame(&mut pipe)
-            && let Ok(job) = validate_backup_pack_reply(&reply)
+        if write_prisma_frame(pipe, &req).is_ok()
+            && let Ok(reply) = read_prisma_frame(pipe)
+            && let Ok((job_id, init_st)) = validate_job_reply(&reply, &["done", "backup_job", "save_job"])
+            && let Some(st) = poll_prisma_job(pipe, job_id, init_st, &["done", "backup_job", "save_job"])
         {
             return Some(PipeDelivery {
-                job,
-                finished: reply.get("state").and_then(|v| v.as_str()) != Some("busy"),
-                note: format!("Enviado via pipe prisma-link (cap backup.pack) -> Google Drive: {reply}"),
+                job: job_id,
+                finished: st == "done",
+                note: format!("Enviado via pipe prisma-link (cap backup.pack, job={job_id:?}, estado={st}) -> Google Drive."),
             });
         }
+        // Do not fall back to SaveBackup (re-zip with 4 GB limit) when Prisma already advertises backup.pack.
+        return None;
     }
 
     if probe.has_saves_cap {
@@ -294,44 +336,18 @@ fn upload_via_prisma_pipe(
                 "steam_appid": 0
             }
         });
-        if write_prisma_frame(&mut pipe, &req).is_ok()
-            && let Ok(mut reply) = read_prisma_frame(&mut pipe)
+        if write_prisma_frame(pipe, &req).is_ok()
+            && let Ok(reply) = read_prisma_frame(pipe)
+            && let Ok((job_id, init_st)) = validate_save_job_reply(&reply)
+            && let Some(st) = poll_prisma_job(pipe, job_id, init_st, &["save_job"])
         {
-            let Ok((job_id, mut st)) = validate_save_job_reply(&reply) else {
-                return None;
-            };
-            // Poll briefly up to 10s so fast uploads confirm immediately without blocking forever.
-            if let Some(jid) = job_id {
-                for _ in 0..20 {
-                    if st != "busy" {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    let poll = serde_json::json!({ "type": "save_status", "job": jid });
-                    if write_prisma_frame(&mut pipe, &poll).is_err() {
-                        break;
-                    }
-                    match read_prisma_frame(&mut pipe) {
-                        Ok(next) => {
-                            reply = next;
-                            match validate_save_job_reply(&reply) {
-                                Ok((_, next_st)) => st = next_st,
-                                Err(_) => return None,
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            if st == "done" || st == "busy" {
-                return Some(PipeDelivery {
-                    job: job_id,
-                    finished: st == "done",
-                    note: format!(
-                        "Upload disparado no Prisma via prisma-link (cap saves, job={job_id:?}, estado={st}) -> Google Drive."
-                    ),
-                });
-            }
+            return Some(PipeDelivery {
+                job: job_id,
+                finished: st == "done",
+                note: format!(
+                    "Upload disparado no Prisma via prisma-link (cap saves, job={job_id:?}, estado={st}) -> Google Drive."
+                ),
+            });
         }
     }
     None
@@ -406,6 +422,46 @@ fn archive_name(src: &Path, project_dir: &Path) -> String {
     }
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned());
     format!("_externo/{}", name.unwrap_or_else(|| "dir".into()))
+}
+
+/// Remove prior snapshots for the same `(slug, kind)` so neither local disk nor Prisma `SaveBackup`
+/// re-zips accumulated multi-GB archives.
+fn prune_older_packs(
+    target_dir: &Path,
+    slug: &str,
+    kind_str: &str,
+    keep_zip: &Path,
+    keep_meta: &Path,
+    skip_recent: bool,
+) {
+    let prefix = format!("{slug}_{kind_str}_");
+    let tmp_prefix = format!(".{prefix}");
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p == keep_zip || p == keep_meta || !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if skip_recent
+            && fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() < 600)
+        {
+            continue;
+        }
+        if (name.starts_with(&prefix) && (name.ends_with(".zip") || name.ends_with(".meta.json")))
+            || (name.starts_with(&tmp_prefix) && name.ends_with(".zip.tmp"))
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 /// Package files deterministically into a `.zip` and deliver to Prisma (safe when DB handles are closed).
@@ -521,6 +577,11 @@ pub fn create_and_deliver_backup_pack(
     #[cfg(not(windows))]
     let pipe_delivery: Option<PipeDelivery> = None;
 
+    // Only delete prior packs once pipe upload finished (or wasn't queued), or if older than 10 min,
+    // so an in-flight queued job never loses its file.
+    let skip_recent = pipe_delivery.as_ref().is_some_and(|p| !p.finished);
+    prune_older_packs(&target_dir, slug, kind_str, &final_zip, &meta_path, skip_recent);
+
     let (channel, status, prisma_job_id, note) = if let Some(sent) = pipe_delivery {
         (
             BackupChannel::PrismaPipe,
@@ -609,6 +670,26 @@ mod tests {
         let r2 = sync(Some(r1.receipt.clone()));
         assert!(r2.skipped_unchanged);
         assert_eq!(r1.receipt.digest_blake3, r2.receipt.digest_blake3);
+
+        // Forced re-sync prunes older snapshots in the watched folder and keeps only the newest pair.
+        let stale_zip = dir.path().join("prisma_bk/jh1/traducao/jh1_traducao_2020-01-01_00-00-00.zip");
+        let stale_meta = stale_zip.with_extension("meta.json");
+        fs::write(&stale_zip, b"stale").unwrap();
+        fs::write(&stale_meta, b"{}").unwrap();
+        fs::write(&src_doc, "# Biblia teste v2\n").unwrap();
+        let r3 = create_and_deliver_backup_pack(
+            "jh1",
+            BackupKind::Translation,
+            dir.path(),
+            std::slice::from_ref(&src_doc),
+            &dir.path().join("prisma_bk"),
+            Some(r1.receipt.clone()),
+            true,
+        )
+        .unwrap();
+        assert!(!stale_zip.exists());
+        assert!(!stale_meta.exists());
+        assert!(Path::new(&r3.receipt.pack_path).exists());
     }
 
     #[test]
@@ -621,9 +702,81 @@ mod tests {
         assert_eq!(ok, (Some(7), "done".to_string()));
 
         assert!(validate_backup_pack_reply(&serde_json::json!({"type": "failed", "code": "invalid"})).is_err());
+        assert!(validate_backup_pack_reply(&serde_json::json!({"type": "backup_job", "job": 9})).is_err());
+        assert!(validate_backup_pack_reply(&serde_json::json!({"type": "backup_job", "job": 9, "state": "unknown"})).is_err());
         assert_eq!(
             validate_backup_pack_reply(&serde_json::json!({"type": "backup_job", "job": 9, "state": "busy"})).unwrap(),
             Some(9)
         );
+        assert_eq!(
+            validate_backup_pack_reply(&serde_json::json!({"type": "save_job", "job": 10, "state": "done"})).unwrap(),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn backup_pack_pipe_polls_save_status_and_never_falls_back_to_rezip_on_error() {
+        use std::collections::VecDeque;
+        use std::io::Cursor;
+
+        struct MockPipe {
+            sent: Vec<serde_json::Value>,
+            wbuf: Vec<u8>,
+            replies: VecDeque<serde_json::Value>,
+            rbuf: Cursor<Vec<u8>>,
+        }
+        impl MockPipe {
+            fn new(replies: Vec<serde_json::Value>) -> Self {
+                Self { sent: Vec::new(), wbuf: Vec::new(), replies: replies.into(), rbuf: Cursor::new(Vec::new()) }
+            }
+        }
+        impl std::io::Write for MockPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.wbuf.extend_from_slice(buf);
+                while self.wbuf.len() >= 4 {
+                    let len = u32::from_le_bytes(self.wbuf[..4].try_into().unwrap()) as usize;
+                    if self.wbuf.len() < 4 + len {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_slice(&self.wbuf[4..4 + len]).unwrap();
+                    self.wbuf.drain(..4 + len);
+                    self.sent.push(msg);
+                    if let Some(rep) = self.replies.pop_front() {
+                        let p = serde_json::to_vec(&rep).unwrap();
+                        let mut framed = (p.len() as u32).to_le_bytes().to_vec();
+                        framed.extend_from_slice(&p);
+                        self.rbuf = Cursor::new(framed);
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        impl Read for MockPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.rbuf.read(buf) }
+        }
+
+        let probe = PrismaPipeProbe {
+            connected: true,
+            pipe_name: Some("mock".into()),
+            has_saves_cap: true,
+            has_backup_pack_cap: true,
+            prisma_version: Some("3.1.1".into()),
+        };
+        let mut pipe_ok = MockPipe::new(vec![
+            serde_json::json!({"type": "backup_job", "job": 5, "state": "busy"}),
+            serde_json::json!({"type": "save_job", "job": 5, "state": "done"}),
+        ]);
+        let res = deliver_over_pipe(&probe, &mut pipe_ok, "vp", "texturas", Path::new("dir"), Path::new("dir/p.zip"), "d1").unwrap();
+        assert!(res.finished);
+        assert_eq!(res.job, Some(5));
+        assert_eq!(pipe_ok.sent[0]["type"], "backup_upload_pack");
+        assert_eq!(pipe_ok.sent[1]["type"], "save_status");
+
+        let mut pipe_err = MockPipe::new(vec![
+            serde_json::json!({"type": "failed", "code": "no_login", "reason": "off"}),
+        ]);
+        assert!(deliver_over_pipe(&probe, &mut pipe_err, "vp", "texturas", Path::new("dir"), Path::new("dir/p.zip"), "d1").is_none());
+        assert_eq!(pipe_err.sent.len(), 1, "error on backup.pack must not fall back to SaveBackup re-zip");
     }
 }
