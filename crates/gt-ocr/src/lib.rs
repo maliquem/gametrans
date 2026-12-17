@@ -588,7 +588,8 @@ mod tests {
                 probs[y * 64 + x] = 0.9;
             }
         }
-        for y in 16..56 {
+        // Short 6x16 column: vertical by its kernel, though its grown box (26x46) is not 2:1.
+        for y in 16..32 {
             for x in 48..54 {
                 probs[y * 64 + x] = 0.85;
             }
@@ -600,6 +601,7 @@ mod tests {
         assert_eq!((b.x, b.y, b.w, b.h), (4, 0, 64, 28));
         assert!(!found[0].vertical);
         assert!(found[1].vertical);
+        assert_eq!((found[1].w, found[1].h), (26, 46));
     }
 
     #[test]
