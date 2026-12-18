@@ -17,10 +17,11 @@ use gt_tex::{
     classify_and_separate_textures, cluster_textures_to_layouts, detect_and_assemble_tiles,
     disassemble_single_layout, enforce_atst_cutoff, export_colab_upload_zip,
     export_dual_track_with_opts, extract_textures, generate_texture_conference_html,
-    import_legacy_ete_manifest, import_review_tsv, load_font_preset, load_tiles_config,
-    measure_uv_qa, probe_uniform_grid, propagate_clut_variant, recover_rgba_from_reference,
-    render_truetype_font_grid, render_typography_tier1, unpack_and_qa_atlas_with_opts,
-    upscale_bitmap_font_sdf, validate_rgba_hygiene, write_assembly_grid_preview, write_qa_report,
+    import_legacy_ete_manifest, import_review_tsv, ingest_direct_layouts, load_font_preset,
+    load_tiles_config, measure_uv_qa, probe_uniform_grid, propagate_clut_variant,
+    recover_rgba_from_reference, render_truetype_font_grid, render_typography_tier1,
+    unpack_and_qa_atlas_with_opts, upscale_bitmap_font_sdf, validate_rgba_hygiene,
+    write_assembly_grid_preview, write_qa_report,
 };
 
 use serde_json::{Value, json};
@@ -1305,6 +1306,101 @@ pub fn op_tex_upscale_ingest(
     }))
 }
 
+/// Deterministic 0-token ingestion of whole-layout upscaled PNGs (`<layout_key>.png` directory
+/// and/or explicit `layout_key=path` pairs) without atlas chroma packing.
+#[allow(clippy::too_many_arguments)]
+pub fn op_tex_ingest_layouts(
+    project_dir: &Path,
+    layout_results: &[(String, String)],
+    layout_dir: Option<&Path>,
+    lang: TargetLang,
+    scale: u32,
+    force_reingest: bool,
+    color_lock_override: Option<ColorLockMode>,
+    model_used: Option<&str>,
+) -> Result<Value> {
+    if !(1..=8).contains(&scale) {
+        return Err(anyhow!("invalid scale {scale}: expected 1..=8"));
+    }
+    let db = ProjectDb::open(project_db_path(project_dir))?;
+    let work_dir = textures_work_dir(project_dir);
+    let mut layouts = db.list_layouts()?;
+    let known_keys: std::collections::HashSet<String> =
+        layouts.iter().map(|l| l.key.clone()).collect();
+    let model_label = model_used.unwrap_or("Direct Upscale");
+
+    let mut matched: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Some(dir) = layout_dir {
+        if !dir.is_dir() {
+            return Err(anyhow!("layout_dir does not exist or is not a directory: {}", dir.display()));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !is_png {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && known_keys.contains(stem)
+            {
+                matched.insert(stem.to_string(), path);
+            }
+        }
+    }
+    for (lk, raw_path) in layout_results {
+        matched.insert(lk.clone(), PathBuf::from(raw_path));
+    }
+
+    if matched.is_empty() {
+        return Err(anyhow!(
+            "no matching layout PNGs found to ingest (pass `--layout-dir` or `--layout-result`)"
+        ));
+    }
+
+    let items: Vec<(String, PathBuf)> = matched.into_iter().collect();
+    let upscale_dir = work_dir.join("upscale").join(lang.as_str());
+    let trans_dir = work_dir.join("translated").join(lang.as_str());
+    let prop_dir = work_dir.join("propagated").join(lang.as_str());
+    let uv_diff_dir = work_dir.join("uv_diff").join(lang.as_str());
+
+    let report = ingest_direct_layouts(
+        &mut layouts,
+        &items,
+        lang,
+        scale,
+        force_reingest,
+        color_lock_override,
+        model_label,
+        &trans_dir,
+        &prop_dir,
+        &uv_diff_dir,
+    )?;
+
+    db.upsert_layouts(&layouts)?;
+    let qa_path = write_qa_report(&layouts, lang, &upscale_dir.join("qa_report.json"))?;
+    let qa_ok = report.cells.iter().filter(|c| c.qa.status == "ok").count();
+    let qa_inspect = report.cells.iter().filter(|c| c.qa.status == "inspect").count();
+    let qa_alert = report.cells.len() - qa_ok - qa_inspect;
+
+    Ok(json!({
+        "layouts_matched": items.len(),
+        "layouts_updated": report.cells.len(),
+        "skipped_approved_count": report.skipped_approved.len(),
+        "qa_ok": qa_ok,
+        "qa_inspect": qa_inspect,
+        "qa_alert": qa_alert,
+        "qa_report": qa_path.to_string_lossy(),
+        "next_step": "Generate deduplicated HTML review forms and call `mostrar_atalhos` so the user approves or rejects each layout."
+    }))
+}
+
 // ---- Helpers ----
 
 /// Decode an image the API already charged for; bytes that do not decode are kept beside `raw_path`.
@@ -1509,5 +1605,120 @@ mod tests {
         assert!(kept.contains(&"upscale/en/raw_nb3".into()));
         assert!(kept.contains(&"upscale/en/plan.json".into()));
         assert!(!kept.iter().any(|p| p.contains("atlas_inputs") || p.ends_with("/inputs") || p.starts_with("extracted_") || p == "assembled_orig"));
+    }
+
+    #[test]
+    fn op_tex_ingest_layouts_scans_dir_applies_override_and_writes_qa_report() {
+        let dir = tempdir().unwrap();
+        let db = ProjectDb::open(project_db_path(dir.path())).unwrap();
+        let orig1 = dir.path().join("orig1.png");
+        let orig2 = dir.path().join("orig2.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([80, 90, 100, 255]))
+            .save(&orig1)
+            .unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([120, 60, 40, 255]))
+            .save(&orig2)
+            .unwrap();
+
+        let make_db_lyt = |id: u32, key: &str, p: &Path| TextureLayout {
+            id,
+            key: key.into(),
+            description: String::new(),
+            rep_texture_id: key.into(),
+            arquivo_rep: p.to_string_lossy().into_owned(),
+            variantes: Vec::new(),
+            width: 8,
+            height: 8,
+            has_alpha: false,
+            ps2_alpha: false,
+            font_used: String::new(),
+            tile_assembly: None,
+            extra_tile_assemblies: Vec::new(),
+            classification_locked: false,
+            source_text: String::new(),
+            translated_en: None,
+            translated_pt_br: None,
+            translated_path: None,
+            translated_paths: BTreeMap::new(),
+            recreation_tier: RecreationTier::default(),
+            review_status: LayoutReviewStatus::Pending,
+            review_status_by_lang: BTreeMap::new(),
+            round: 1,
+            round_by_lang: BTreeMap::new(),
+            previous_feedback: None,
+            previous_feedback_by_lang: BTreeMap::new(),
+            latest_feedback: None,
+            propagated_variants: Vec::new(),
+            propagated_variants_by_lang: BTreeMap::new(),
+            texture_type: TextureTypeId::T1Art,
+            upscale_engine: UpscaleEngine::Nb3,
+            is_169_outpaint: false,
+            anchor_x: 0,
+            wide_w: 0,
+            uv_qa_by_lang: BTreeMap::new(),
+            series_id: None,
+            display_aspect: None,
+        };
+        db.upsert_layouts(&[
+            make_db_lyt(1, "lyt_one", &orig1),
+            make_db_lyt(2, "lyt_two", &orig2),
+        ])
+        .unwrap();
+        drop(db);
+
+        let out_dir = dir.path().join("colab_out");
+        fs::create_dir_all(&out_dir).unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([80, 90, 100, 255]))
+            .save(out_dir.join("lyt_one.png"))
+            .unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 255]))
+            .save(out_dir.join("unknown_key.png"))
+            .unwrap();
+        let override_p = dir.path().join("override_two.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([120, 60, 40, 255]))
+            .save(&override_p)
+            .unwrap();
+
+        assert!(
+            op_tex_ingest_layouts(
+                dir.path(),
+                &[],
+                Some(&dir.path().join("missing")),
+                TargetLang::En,
+                4,
+                false,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            op_tex_ingest_layouts(
+                dir.path(),
+                &[],
+                Some(&out_dir),
+                TargetLang::En,
+                0,
+                false,
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        let rep = op_tex_ingest_layouts(
+            dir.path(),
+            &[("lyt_two".into(), override_p.to_string_lossy().into_owned())],
+            Some(&out_dir),
+            TargetLang::En,
+            4,
+            false,
+            None,
+            Some("Riven + SeedVR2"),
+        )
+        .unwrap();
+        assert_eq!(rep["layouts_matched"], 2);
+        assert_eq!(rep["layouts_updated"], 2);
+        assert!(Path::new(rep["qa_report"].as_str().unwrap()).exists());
     }
 }

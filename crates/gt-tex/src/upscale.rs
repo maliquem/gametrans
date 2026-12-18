@@ -12,8 +12,9 @@ use gt_core::{
     UvQaMetrics,
 };
 use image::{Rgba, RgbaImage, imageops};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -2431,6 +2432,320 @@ fn classify_combined_qa_status(qa: &UvQaMetrics, relaxed_text: bool) -> String {
     }
 }
 
+/// Summary returned by direct whole-layout upscaled PNG ingestion.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectLayoutIngestReport {
+    pub cells: Vec<IngestedCellResult>,
+    pub skipped_approved: Vec<String>,
+}
+
+/// Apply OKLab color lock, ATST/bleed hygiene (when transparent), and UV/color QA metrics.
+#[allow(clippy::too_many_arguments)]
+fn apply_color_lock_and_qa(
+    lyt: &TextureLayout,
+    orig_1x: &RgbaImage,
+    upscaled: &RgbaImage,
+    scale: u32,
+    chroma_mode: ChromaMode,
+    lock_mode: ColorLockMode,
+    is_translated: bool,
+    aligned_dx: i32,
+    aligned_dy: i32,
+    seam_jump: Option<f32>,
+    uv_diff_dir: &Path,
+) -> Result<(RgbaImage, UvQaMetrics)> {
+    let (mut locked, cqa) = apply_color_lock(
+        orig_1x,
+        upscaled,
+        lock_mode,
+        is_translated,
+        scale,
+        false,
+        0,
+        0,
+        DEFAULT_ATST_CUTOFF,
+    );
+    let has_alpha = lyt.has_alpha || chroma_mode != ChromaMode::Opaque;
+    if has_alpha {
+        enforce_atst_cutoff(&mut locked, DEFAULT_ATST_CUTOFF);
+        bleed_alpha_rgb(&mut locked, 4);
+    }
+    let diff_path = uv_diff_dir.join(format!("{}_uv_diff.png", lyt.key));
+    let mut qa = measure_uv_qa(
+        orig_1x,
+        &locked,
+        chroma_mode,
+        if chroma_mode != ChromaMode::Opaque {
+            Some(diff_path.as_path())
+        } else {
+            None
+        },
+    )?;
+    qa.color_delta_e = Some(cqa.delta_e);
+    qa.color_delta_e_raw = Some(cqa.delta_e_raw);
+    qa.luma_bias = Some(cqa.luma_bias);
+    qa.chroma_ratio = Some(cqa.chroma_ratio);
+    qa.seam_jump = seam_jump;
+    qa.aligned_dx = aligned_dx;
+    qa.aligned_dy = aligned_dy;
+    qa.color_locked = cqa.applied;
+    qa.status = classify_combined_qa_status(&qa, is_translated);
+    Ok((locked, qa))
+}
+
+/// Save finalized texture, propagate CLUT variants preserving HD luminance, and update `TextureLayout`.
+#[allow(clippy::too_many_arguments)]
+fn save_and_record_upscaled_layout(
+    lyt: &mut TextureLayout,
+    orig_1x: &RgbaImage,
+    final_img: &RgbaImage,
+    qa: UvQaMetrics,
+    target_lang: TargetLang,
+    chroma_mode: ChromaMode,
+    font_label: &str,
+    out_dir: &Path,
+    prop_dir: &Path,
+) -> Result<IngestedCellResult> {
+    let round = lyt.round_for(target_lang);
+    let out_png = out_dir.join(format!("{}_r{}.png", lyt.key, round));
+    final_img.save(&out_png)?;
+
+    // Propagate CLUT color variants preserving HD luminance (skip for tiled assemblies!)
+    let mut prop_paths = Vec::new();
+    if lyt.tile_assembly.is_none() {
+        for (v_idx, var_path) in lyt.variantes.iter().enumerate() {
+            if var_path == &lyt.arquivo_rep {
+                continue;
+            }
+            if let Ok(ov) = image::open(var_path) {
+                let ov_rgba = ov.to_rgba8();
+                if ov_rgba.dimensions() != orig_1x.dimensions() {
+                    continue;
+                }
+                let mut p_img = propagate_clut_variant(orig_1x, &ov_rgba, final_img);
+                if lyt.has_alpha || chroma_mode != ChromaMode::Opaque {
+                    enforce_atst_cutoff(&mut p_img, DEFAULT_ATST_CUTOFF);
+                    bleed_alpha_rgb(&mut p_img, 4);
+                }
+                let p = prop_dir.join(format!("{}_var{v_idx}.png", lyt.key));
+                p_img.save(&p)?;
+                prop_paths.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let path_str = out_png.to_string_lossy().into_owned();
+    lyt.translated_path = Some(path_str.clone());
+    lyt.translated_paths.insert(target_lang, path_str.clone());
+    if let Some(ref mut ts) = lyt.tile_assembly {
+        ts.assembled_trans_path = Some(path_str.clone());
+    }
+    lyt.font_used = font_label.to_string();
+    lyt.review_status = LayoutReviewStatus::Pending;
+    lyt.review_status_by_lang
+        .insert(target_lang, LayoutReviewStatus::Pending);
+    lyt.propagated_variants = prop_paths.clone();
+    lyt.propagated_variants_by_lang
+        .insert(target_lang, prop_paths.clone());
+    lyt.uv_qa_by_lang.insert(target_lang, qa.clone());
+
+    Ok(IngestedCellResult {
+        layout_key: lyt.key.clone(),
+        output_png: path_str,
+        width: final_img.width(),
+        height: final_img.height(),
+        propagated_variants: prop_paths.len(),
+        qa,
+    })
+}
+
+/// Deterministic 0-token ingestion of whole-layout upscaled PNGs (e.g. from local GPU or Colab),
+/// bypassing atlas chroma packing while running identical color-lock, ATST, UV QA, and CLUT propagation.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_direct_layouts(
+    layouts: &mut [TextureLayout],
+    items: &[(String, PathBuf)],
+    target_lang: TargetLang,
+    scale: u32,
+    force_reingest: bool,
+    color_lock_override: Option<ColorLockMode>,
+    model_label: &str,
+    out_dir: &Path,
+    prop_dir: &Path,
+    uv_diff_dir: &Path,
+) -> Result<DirectLayoutIngestReport> {
+    if !(1..=8).contains(&scale) {
+        return Err(anyhow!("invalid scale {scale}: expected 1..=8"));
+    }
+    fs::create_dir_all(out_dir)?;
+    fs::create_dir_all(prop_dir)?;
+    fs::create_dir_all(uv_diff_dir)?;
+
+    let lock_mode = color_lock_override.unwrap_or(ColorLockMode::Auto);
+    let deduped: BTreeMap<&str, &PathBuf> = items
+        .iter()
+        .map(|(k, p)| (k.as_str(), p))
+        .collect();
+    let key_to_idx: HashMap<&str, usize> = layouts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.key.as_str(), i))
+        .collect();
+
+    let mut skipped_approved = Vec::new();
+    let mut work: Vec<(usize, TextureLayout, PathBuf)> = Vec::new();
+    for (k, p) in deduped {
+        let Some(&idx) = key_to_idx.get(k) else {
+            return Err(anyhow!("layout '{k}' not found in project.redb"));
+        };
+        if !force_reingest && layouts[idx].review_status_for(target_lang) == LayoutReviewStatus::Approved {
+            skipped_approved.push(k.to_string());
+            continue;
+        }
+        work.push((idx, layouts[idx].clone(), p.clone()));
+    }
+
+    let processed: Vec<(usize, TextureLayout, IngestedCellResult)> = work
+        .into_par_iter()
+        .map(|(idx, mut lyt, src_path)| {
+            let orig_path = layout_source_path(&lyt).to_string();
+            let orig_1x = image::open(&orig_path)
+                .with_context(|| format!("opening original 1x {orig_path}"))?
+                .to_rgba8();
+            let raw_up = image::open(&src_path)
+                .with_context(|| format!("opening upscaled layout {}", src_path.display()))?
+                .to_rgba8();
+            let ow = orig_1x.width();
+            let oh = orig_1x.height();
+            let aspect_up = raw_up.width() as f32 / raw_up.height().max(1) as f32;
+            let aspect_orig = ow as f32 / oh.max(1) as f32;
+            let ratio = aspect_up / aspect_orig.max(1e-6);
+            let wide_ratio = lyt.wide_w as f32 / ow.max(1) as f32;
+            let is_wide_169 = lyt.is_169_outpaint
+                && lyt.wide_w > ow
+                && (ratio - wide_ratio).abs() < (ratio - 1.0).abs();
+
+            let (tw, th) = if is_wide_169 {
+                (
+                    lyt.wide_w
+                        .checked_mul(scale)
+                        .ok_or_else(|| anyhow!("width overflow scaling layout '{}'", lyt.key))?
+                        .max(1),
+                    oh.checked_mul(scale)
+                        .ok_or_else(|| anyhow!("height overflow scaling layout '{}'", lyt.key))?
+                        .max(1),
+                )
+            } else {
+                // Prevent native-aspect Colab/local upscales from being stretched to 16:9 on Recomp export.
+                lyt.is_169_outpaint = false;
+                lyt.wide_w = 0;
+                lyt.anchor_x = 0;
+                if lyt.texture_type == TextureTypeId::T1Wide169 {
+                    lyt.texture_type = TextureTypeId::T1Art;
+                }
+                (
+                    ow.checked_mul(scale)
+                        .ok_or_else(|| anyhow!("width overflow scaling layout '{}'", lyt.key))?
+                        .max(1),
+                    oh.checked_mul(scale)
+                        .ok_or_else(|| anyhow!("height overflow scaling layout '{}'", lyt.key))?
+                        .max(1),
+                )
+            };
+            let upscaled = if raw_up.width() != tw || raw_up.height() != th {
+                imageops::resize(&raw_up, tw, th, imageops::FilterType::Lanczos3)
+            } else {
+                raw_up
+            };
+            let has_trans = lyt.has_alpha || orig_1x.pixels().any(|p| p[3] < 250);
+            let chroma_mode = if has_trans {
+                ChromaMode::Luma
+            } else {
+                ChromaMode::Opaque
+            };
+            let (final_img, qa) = if is_wide_169 {
+                let cw_px = ow * scale;
+                let ax_px = (lyt.anchor_x * scale).min(tw.saturating_sub(cw_px));
+                let (mut locked, cqa) = apply_color_lock(
+                    &orig_1x,
+                    &upscaled,
+                    lock_mode,
+                    false,
+                    scale,
+                    true,
+                    ax_px,
+                    cw_px,
+                    DEFAULT_ATST_CUTOFF,
+                );
+                if has_trans {
+                    enforce_atst_cutoff(&mut locked, DEFAULT_ATST_CUTOFF);
+                    bleed_alpha_rgb(&mut locked, 4);
+                }
+                let seam_jump = measure_seam_jump_vertical(&locked, ax_px)
+                    .max(measure_seam_jump_vertical(&locked, ax_px + cw_px));
+                let mut qa = UvQaMetrics {
+                    uv_iou: 1.0,
+                    bbox_shift_pct: 0.0,
+                    atst_noise_pixels: 0,
+                    chroma_residue_pixels: 0,
+                    status: String::new(),
+                    uv_diff_path: None,
+                    center_mad_169: None,
+                    color_delta_e: Some(cqa.delta_e),
+                    color_delta_e_raw: Some(cqa.delta_e_raw),
+                    luma_bias: Some(cqa.luma_bias),
+                    chroma_ratio: Some(cqa.chroma_ratio),
+                    mask_residue_px: 0,
+                    seam_jump: Some(seam_jump),
+                    aligned_dx: 0,
+                    aligned_dy: 0,
+                    color_locked: cqa.applied,
+                };
+                qa.status = classify_combined_qa_status(&qa, false);
+                (locked, qa)
+            } else {
+                apply_color_lock_and_qa(
+                    &lyt,
+                    &orig_1x,
+                    &upscaled,
+                    scale,
+                    chroma_mode,
+                    lock_mode,
+                    false,
+                    0,
+                    0,
+                    None,
+                    uv_diff_dir,
+                )?
+            };
+            let font_label = format!("{model_label} ({})", lyt.texture_type.as_code());
+            let cell_res = save_and_record_upscaled_layout(
+                &mut lyt,
+                &orig_1x,
+                &final_img,
+                qa,
+                target_lang,
+                chroma_mode,
+                &font_label,
+                out_dir,
+                prop_dir,
+            )?;
+            Ok((idx, lyt, cell_res))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut cells = Vec::with_capacity(processed.len());
+    for (idx, updated_lyt, cell_res) in processed {
+        layouts[idx] = updated_lyt;
+        cells.push(cell_res);
+    }
+
+    Ok(DirectLayoutIngestReport {
+        cells,
+        skipped_approved,
+    })
+}
+
 /// Deterministic 0-token post-processing of a completed NB3 atlas output:
 /// 1. Edge-only chroma despill + strict ATST cutoff (`extract_rgba_clean`)
 /// 2. Optional SAD shift alignment within gutter (`detect_shift_and_crop`)
@@ -2653,145 +2968,64 @@ pub fn unpack_and_qa_atlas_with_opts(
                     continue;
                 }
                 let stitched = stitch_macro_tiles(cell.orig_w, cell.orig_h, job.scale, &parts);
-                let (mut locked, cqa) = apply_color_lock(
-                    &orig_1x,
-                    &stitched,
-                    lock_mode,
-                    is_translated,
-                    job.scale,
-                    false,
-                    0,
-                    0,
-                    DEFAULT_ATST_CUTOFF,
-                );
-                if lyt.has_alpha || job.chroma_mode != ChromaMode::Opaque {
-                    enforce_atst_cutoff(&mut locked, DEFAULT_ATST_CUTOFF);
-                    bleed_alpha_rgb(&mut locked, 4);
-                }
                 let mut max_seam = 1.0f32;
                 for (r, _) in &parts {
                     if r.ov_l > 0 {
                         max_seam = max_seam.max(measure_seam_jump_vertical(
-                            &locked,
+                            &stitched,
                             (r.x + r.ov_l / 2) * job.scale,
                         ));
                     }
                     if r.ov_t > 0 {
                         max_seam = max_seam.max(measure_seam_jump_horizontal(
-                            &locked,
+                            &stitched,
                             (r.y + r.ov_t / 2) * job.scale,
                         ));
                     }
                 }
-                let diff_path = uv_diff_dir.join(format!("{}_uv_diff.png", lyt.key));
-                let mut qa = measure_uv_qa(
+                apply_color_lock_and_qa(
+                    lyt,
                     &orig_1x,
-                    &locked,
+                    &stitched,
+                    job.scale,
                     job.chroma_mode,
-                    if job.chroma_mode != ChromaMode::Opaque {
-                        Some(diff_path.as_path())
-                    } else {
-                        None
-                    },
-                )?;
-                qa.color_delta_e = Some(cqa.delta_e);
-                qa.color_delta_e_raw = Some(cqa.delta_e_raw);
-                qa.luma_bias = Some(cqa.luma_bias);
-                qa.chroma_ratio = Some(cqa.chroma_ratio);
-                qa.seam_jump = Some(max_seam);
-                qa.color_locked = cqa.applied;
-                qa.status = classify_combined_qa_status(&qa, is_translated);
-                (locked, qa)
-            } else {
-                let (mut locked, cqa) = apply_color_lock(
-                    &orig_1x,
-                    &resized,
                     lock_mode,
                     is_translated,
-                    job.scale,
-                    false,
                     0,
                     0,
-                    DEFAULT_ATST_CUTOFF,
-                );
-                if job.chroma_mode != ChromaMode::Opaque {
-                    enforce_atst_cutoff(&mut locked, DEFAULT_ATST_CUTOFF);
-                    bleed_alpha_rgb(&mut locked, 4);
-                }
-                let diff_path = uv_diff_dir.join(format!("{}_uv_diff.png", lyt.key));
-                let mut qa = measure_uv_qa(
+                    Some(max_seam),
+                    uv_diff_dir,
+                )?
+            } else {
+                apply_color_lock_and_qa(
+                    lyt,
                     &orig_1x,
-                    &locked,
+                    &resized,
+                    job.scale,
                     job.chroma_mode,
-                    if job.chroma_mode != ChromaMode::Opaque {
-                        Some(diff_path.as_path())
-                    } else {
-                        None
-                    },
-                )?;
-                qa.color_delta_e = Some(cqa.delta_e);
-                qa.color_delta_e_raw = Some(cqa.delta_e_raw);
-                qa.luma_bias = Some(cqa.luma_bias);
-                qa.chroma_ratio = Some(cqa.chroma_ratio);
-                qa.aligned_dx = dx;
-                qa.aligned_dy = dy;
-                qa.color_locked = cqa.applied;
-                qa.status = classify_combined_qa_status(&qa, is_translated);
-                (locked, qa)
+                    lock_mode,
+                    is_translated,
+                    dx,
+                    dy,
+                    None,
+                    uv_diff_dir,
+                )?
             }
         };
 
-        let round = lyt.round_for(job.target_lang);
-        let out_png = out_dir.join(format!("{}_r{}.png", lyt.key, round));
-        final_img.save(&out_png)?;
-
-        // Propagate CLUT color variants preserving HD luminance (skip for tiled assemblies!)
-        let mut prop_paths = Vec::new();
-        if lyt.tile_assembly.is_none() {
-            for (v_idx, var_path) in lyt.variantes.iter().enumerate() {
-                if var_path == &lyt.arquivo_rep {
-                    continue;
-                }
-                if let Ok(ov) = image::open(var_path) {
-                    let ov_rgba = ov.to_rgba8();
-                    if ov_rgba.dimensions() != orig_1x.dimensions() {
-                        continue;
-                    }
-                    let mut p_img = propagate_clut_variant(&orig_1x, &ov_rgba, &final_img);
-                    if job.chroma_mode != ChromaMode::Opaque {
-                        enforce_atst_cutoff(&mut p_img, DEFAULT_ATST_CUTOFF);
-                        bleed_alpha_rgb(&mut p_img, 4);
-                    }
-                    let p = prop_dir.join(format!("{}_var{v_idx}.png", lyt.key));
-                    p_img.save(&p)?;
-                    prop_paths.push(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-
-        let path_str = out_png.to_string_lossy().into_owned();
-        lyt.translated_path = Some(path_str.clone());
-        lyt.translated_paths.insert(job.target_lang, path_str.clone());
-        if let Some(ref mut ts) = lyt.tile_assembly {
-            ts.assembled_trans_path = Some(path_str.clone());
-        }
-        lyt.font_used = format!("NanoBanana 3 ({})", job.texture_type.as_code());
-        lyt.review_status = LayoutReviewStatus::Pending;
-        lyt.review_status_by_lang
-            .insert(job.target_lang, LayoutReviewStatus::Pending);
-        lyt.propagated_variants = prop_paths.clone();
-        lyt.propagated_variants_by_lang
-            .insert(job.target_lang, prop_paths.clone());
-        lyt.uv_qa_by_lang.insert(job.target_lang, qa.clone());
-
-        results.push(IngestedCellResult {
-            layout_key: lyt.key.clone(),
-            output_png: path_str,
-            width: final_img.width(),
-            height: final_img.height(),
-            propagated_variants: prop_paths.len(),
+        let font_label = format!("NanoBanana 3 ({})", job.texture_type.as_code());
+        let cell_res = save_and_record_upscaled_layout(
+            lyt,
+            &orig_1x,
+            &final_img,
             qa,
-        });
+            job.target_lang,
+            job.chroma_mode,
+            &font_label,
+            out_dir,
+            prop_dir,
+        )?;
+        results.push(cell_res);
     }
 
     Ok(results)

@@ -826,6 +826,26 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                     }
                 }
             }
+            let mut layout_pairs = Vec::new();
+            if let Some(arr) = args.get("layout_results").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let lk = item
+                        .get("layout_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let outp = item
+                        .get("output_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if lk.is_empty() || outp.is_empty() {
+                        anyhow::bail!("layout_results items require non-empty layout_key and output_path");
+                    }
+                    layout_pairs.push((lk.to_string(), outp.to_string()));
+                }
+            }
+            let layout_dir = args.get("layout_dir").and_then(|v| v.as_str()).map(Path::new);
             let ingest_cached = args
                 .get("ingest_cached")
                 .and_then(|v| v.as_bool())
@@ -839,7 +859,27 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .and_then(ColorLockMode::parse);
             let model_used = args.get("model_used").and_then(|v| v.as_str());
-            tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, force_reingest, color_lock, model_used)
+            if !layout_pairs.is_empty() || layout_dir.is_some() {
+                if !pairs.is_empty() || ingest_cached {
+                    anyhow::bail!("cannot combine `layout_dir`/`layout_results` with `results`/`ingest_cached`");
+                }
+                let lang_str = args.get("lang").and_then(|v| v.as_str()).unwrap_or("en");
+                let lang = TargetLang::parse(lang_str)
+                    .ok_or_else(|| anyhow!("invalid lang '{lang_str}'"))?;
+                let scale = parse_optional_u32(&args, "scale")?.unwrap_or(4);
+                tex_ops::op_tex_ingest_layouts(
+                    pdir,
+                    &layout_pairs,
+                    layout_dir,
+                    lang,
+                    scale,
+                    force_reingest,
+                    color_lock,
+                    model_used,
+                )
+            } else {
+                tex_ops::op_tex_upscale_ingest(pdir, &pairs, ingest_cached, force_reingest, color_lock, model_used)
+            }
         }
         "fmv_init" => {
             let pdir = Path::new(req_str(&args, "project_dir")?);
@@ -1676,6 +1716,20 @@ fn tool_definitions() -> Value {
                             "required": ["atlas_id","output_path"]
                         }
                     },
+                    "layout_results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "layout_key": {"type":"string"},
+                                "output_path": {"type":"string"}
+                            },
+                            "required": ["layout_key","output_path"]
+                        }
+                    },
+                    "layout_dir": {"type":"string"},
+                    "lang": {"type":"string"},
+                    "scale": {"type":"integer"},
                     "ingest_cached": {"type":"boolean"},
                     "force_reingest": {"type":"boolean"},
                     "color_lock": {"type":"string", "enum":["auto","off","global","wavelet","strict"]},

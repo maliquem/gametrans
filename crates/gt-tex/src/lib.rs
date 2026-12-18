@@ -45,11 +45,12 @@ pub use render::{
 };
 pub use review_html::{TsvImportSummary, generate_texture_conference_html, import_review_tsv, shown_image_hash};
 pub use upscale::{
-    ATLAS_CANVAS_SIZE, ClassifyReport, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE, IngestedCellResult,
-    PlanClassificationItem, UpscalePlanOptions, UpscalePlanReport, WaveScriptInfo,
-    build_upscale_plan, build_upscale_prompt, choose_chroma_mode, classify_and_separate_textures,
-    classify_layout_auto, composite_on_chroma, count_atst_noise, count_chroma_residue,
-    enforce_atst_cutoff, extract_rgba_clean, measure_uv_qa, render_run_workflow_wave_script,
+    ATLAS_CANVAS_SIZE, ClassifyReport, DEFAULT_ATST_CUTOFF, DEFAULT_WAVE_SIZE,
+    DirectLayoutIngestReport, IngestedCellResult, PlanClassificationItem, UpscalePlanOptions,
+    UpscalePlanReport, WaveScriptInfo, build_upscale_plan, build_upscale_prompt,
+    choose_chroma_mode, classify_and_separate_textures, classify_layout_auto,
+    composite_on_chroma, count_atst_noise, count_chroma_residue, enforce_atst_cutoff,
+    extract_rgba_clean, ingest_direct_layouts, measure_uv_qa, render_run_workflow_wave_script,
     render_run_workflow_wave_script_chunked, score_clut_representative, unpack_and_qa_atlas,
     unpack_and_qa_atlas_with_opts, write_qa_report,
 };
@@ -1568,6 +1569,198 @@ mod tests {
         generate_texture_conference_html("T", "t", TargetLang::En, 1, &[ap_lyt], false, &ap_html_p).unwrap();
         let ap_html = fs::read_to_string(&ap_html_p).unwrap();
         assert!(ap_html.contains("king\\'s_field.png"), "apostrophe must be JS-escaped in onclick");
+    }
+
+    #[test]
+    fn ingest_direct_layouts_applies_color_lock_atst_qa_and_skips_approved() {
+        let dir = tempdir().unwrap();
+        let orig_a = dir.path().join("orig_a.png");
+        let orig_b = dir.path().join("orig_b.png");
+        let up_a = dir.path().join("up_a.png");
+        let up_b = dir.path().join("up_b.png");
+
+        let mut im_a = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        for y in 4..12 {
+            for x in 4..12 {
+                im_a.put_pixel(x, y, Rgba([180, 90, 40, 255]));
+            }
+        }
+        im_a.save(&orig_a).unwrap();
+
+        let mut im_ua = RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 8]));
+        for y in 16..48 {
+            for x in 16..48 {
+                im_ua.put_pixel(x, y, Rgba([180, 90, 40, 255]));
+            }
+        }
+        im_ua.save(&up_a).unwrap();
+
+        let im_b = RgbaImage::from_pixel(8, 8, Rgba([50, 120, 200, 255]));
+        im_b.save(&orig_b).unwrap();
+        RgbaImage::from_pixel(32, 32, Rgba([50, 120, 200, 255]))
+            .save(&up_b)
+            .unwrap();
+
+        let make_lyt = |key: &str, p: &std::path::Path, has_alpha: bool, approved: bool| {
+            let mut lyt = gt_core::TextureLayout {
+                id: 1,
+                key: key.to_string(),
+                description: String::new(),
+                rep_texture_id: key.to_string(),
+                arquivo_rep: p.to_string_lossy().into_owned(),
+                variantes: Vec::new(),
+                width: 16,
+                height: 16,
+                has_alpha,
+                ps2_alpha: false,
+                font_used: String::new(),
+                tile_assembly: None,
+                extra_tile_assemblies: Vec::new(),
+                classification_locked: false,
+                source_text: String::new(),
+                translated_en: None,
+                translated_pt_br: None,
+                translated_path: None,
+                translated_paths: std::collections::BTreeMap::new(),
+                recreation_tier: gt_core::RecreationTier::default(),
+                review_status: if approved {
+                    LayoutReviewStatus::Approved
+                } else {
+                    LayoutReviewStatus::Pending
+                },
+                review_status_by_lang: std::collections::BTreeMap::new(),
+                round: 1,
+                round_by_lang: std::collections::BTreeMap::new(),
+                previous_feedback: None,
+                previous_feedback_by_lang: std::collections::BTreeMap::new(),
+                latest_feedback: None,
+                propagated_variants: Vec::new(),
+                propagated_variants_by_lang: std::collections::BTreeMap::new(),
+                texture_type: gt_core::TextureTypeId::T1Art,
+                upscale_engine: gt_core::UpscaleEngine::Nb3,
+                is_169_outpaint: false,
+                anchor_x: 0,
+                wide_w: 0,
+                uv_qa_by_lang: std::collections::BTreeMap::new(),
+                series_id: None,
+                display_aspect: None,
+            };
+            if approved {
+                lyt.review_status_by_lang
+                    .insert(TargetLang::En, LayoutReviewStatus::Approved);
+            }
+            lyt
+        };
+
+        let mut layouts = vec![
+            make_lyt("lyt_alpha", &orig_a, true, false),
+            make_lyt("lyt_done", &orig_b, false, true),
+        ];
+        // Configure CLUT variant + stale 16:9 flag (must clear on 4:3 input) on lyt_alpha,
+        // and verify invalid scale=0 errors cleanly.
+        let orig_var = dir.path().join("orig_a_var.png");
+        let mut im_var = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        for y in 4..12 {
+            for x in 4..12 {
+                im_var.put_pixel(x, y, Rgba([40, 120, 200, 255]));
+            }
+        }
+        im_var.save(&orig_var).unwrap();
+        layouts[0].variantes.push(orig_var.to_string_lossy().into_owned());
+        layouts[0].texture_type = gt_core::TextureTypeId::T1Wide169;
+        layouts[0].is_169_outpaint = true;
+        layouts[0].wide_w = 24;
+        layouts[0].anchor_x = 4;
+
+        let bad_scale = ingest_direct_layouts(
+            &mut layouts,
+            &[("lyt_alpha".to_string(), up_a.clone())],
+            TargetLang::En,
+            0,
+            false,
+            None,
+            "Riven + SeedVR2",
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv"),
+        );
+        assert!(bad_scale.is_err(), "scale=0 must fail explicitly");
+
+        let items = vec![
+            ("lyt_alpha".to_string(), up_a),
+            ("lyt_done".to_string(), up_b.clone()),
+        ];
+
+        let rep = ingest_direct_layouts(
+            &mut layouts,
+            &items,
+            TargetLang::En,
+            4,
+            false,
+            None,
+            "Riven + SeedVR2",
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv"),
+        )
+        .unwrap();
+
+        assert_eq!(rep.cells.len(), 1);
+        assert_eq!(rep.skipped_approved, vec!["lyt_done"]);
+        assert_eq!(rep.cells[0].qa.atst_noise_pixels, 0);
+        assert!(rep.cells[0].qa.uv_iou > 0.99);
+        assert_eq!(rep.cells[0].qa.status, "ok");
+        assert_eq!(rep.cells[0].propagated_variants, 1);
+        assert!(!layouts[0].is_169_outpaint, "stale 16:9 flag must clear on 4:3 input");
+        assert_eq!(layouts[0].wide_w, 0);
+        assert_eq!(layouts[0].texture_type, gt_core::TextureTypeId::T1Art);
+        assert!(layouts[0].translated_path.is_some());
+        assert!(layouts[0].font_used.starts_with("Riven + SeedVR2"));
+
+        // Verify wide 16:9 input preserves outpaint dimensions & flag.
+        let mut wide_lyt = make_lyt("lyt_wide", &orig_b, false, false);
+        wide_lyt.width = 8;
+        wide_lyt.height = 8;
+        wide_lyt.is_169_outpaint = true;
+        wide_lyt.wide_w = 12;
+        wide_lyt.anchor_x = 2;
+        wide_lyt.texture_type = gt_core::TextureTypeId::T1Wide169;
+        let up_wide = dir.path().join("up_wide.png");
+        RgbaImage::from_pixel(48, 32, Rgba([50, 120, 200, 255]))
+            .save(&up_wide)
+            .unwrap();
+        let mut wide_vec = vec![wide_lyt];
+        let wrep = ingest_direct_layouts(
+            &mut wide_vec,
+            &[("lyt_wide".to_string(), up_wide)],
+            TargetLang::En,
+            4,
+            false,
+            None,
+            "NB3",
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv"),
+        )
+        .unwrap();
+        assert!(wide_vec[0].is_169_outpaint);
+        assert_eq!(wrep.cells[0].width, 48);
+
+        let forced = ingest_direct_layouts(
+            &mut layouts,
+            &[("lyt_done".to_string(), up_b)],
+            TargetLang::En,
+            4,
+            true,
+            None,
+            "Riven + SeedVR2",
+            &dir.path().join("trans"),
+            &dir.path().join("prop"),
+            &dir.path().join("uv"),
+        )
+        .unwrap();
+        assert_eq!(forced.cells.len(), 1);
+        assert!(forced.skipped_approved.is_empty());
     }
 
     #[test]

@@ -401,13 +401,23 @@ enum Cmd {
         #[arg(long, default_value_t = 800)]
         delay_ms: u64,
     },
-    /// Ingest raw NB3 atlas outputs: despill/ATST, grid unpacking, CLUT propagation, UV IoU & qa_report.json.
+    /// Ingest raw NB3 atlas outputs (or direct whole-layout upscaled PNGs): despill/ATST, CLUT propagation, UV IoU & qa_report.json.
     TexUpscaleIngest {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
         /// Repeatable `atlas_id=path/to/raw.png` pairs
         #[arg(long = "result")]
         results: Vec<String>,
+        /// Repeatable `layout_key=path/to/upscaled.png` pairs (direct whole-layout ingestion)
+        #[arg(long = "layout-result")]
+        layout_results: Vec<String>,
+        /// Directory of `<layout_key>.png` whole-layout upscaled outputs
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = 4)]
+        scale: u32,
         #[arg(long)]
         ingest_cached: bool,
         #[arg(long)]
@@ -627,6 +637,70 @@ fn main() -> Result<()> {
         })?
         .join()
         .map_err(|_| anyhow!("gametrans main thread panicked"))?
+}
+
+fn parse_kv_pairs(raw: Vec<String>, flag: &str) -> Result<Vec<(String, String)>> {
+    raw.into_iter()
+        .map(|item| {
+            let (k, v) = item
+                .split_once('=')
+                .ok_or_else(|| anyhow!("{flag} expects `KEY=PATH`, got `{item}`"))?;
+            let (k, v) = (k.trim(), v.trim());
+            if k.is_empty() || v.is_empty() {
+                anyhow::bail!("{flag} requires non-empty `KEY=PATH`, got `{item}`");
+            }
+            Ok((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+fn dispatch_tex_upscale_ingest(
+    project_dir: PathBuf,
+    results: Vec<String>,
+    layout_results: Vec<String>,
+    layout_dir: Option<PathBuf>,
+    lang: String,
+    scale: u32,
+    ingest_cached: bool,
+    force_reingest: bool,
+    color_lock: Option<String>,
+    model_used: Option<String>,
+) -> Result<serde_json::Value> {
+    let pairs = parse_kv_pairs(results, "--result")?;
+    let layout_pairs = parse_kv_pairs(layout_results, "--layout-result")?;
+    let cl = color_lock
+        .as_deref()
+        .map(|s| {
+            gt_core::ColorLockMode::parse(s)
+                .ok_or_else(|| anyhow!("invalid color_lock (use auto|off|global|wavelet|strict)"))
+        })
+        .transpose()?;
+    if !layout_pairs.is_empty() || layout_dir.is_some() {
+        if !pairs.is_empty() || ingest_cached {
+            anyhow::bail!("cannot combine `--layout-dir`/`--layout-result` with `--result`/`--ingest-cached` in one call");
+        }
+        let tgt_lang = gt_core::TargetLang::parse(&lang)
+            .ok_or_else(|| anyhow!("invalid lang '{lang}'"))?;
+        tex_ops::op_tex_ingest_layouts(
+            &project_dir,
+            &layout_pairs,
+            layout_dir.as_deref(),
+            tgt_lang,
+            scale,
+            force_reingest,
+            cl,
+            model_used.as_deref(),
+        )
+    } else {
+        tex_ops::op_tex_upscale_ingest(
+            &project_dir,
+            &pairs,
+            ingest_cached,
+            force_reingest,
+            cl,
+            model_used.as_deref(),
+        )
+    }
 }
 
 async fn run_main() -> Result<()> {
@@ -1025,33 +1099,26 @@ async fn run_main() -> Result<()> {
         Cmd::TexUpscaleIngest {
             project_dir,
             results,
+            layout_results,
+            layout_dir,
+            lang,
+            scale,
             ingest_cached,
             force_reingest,
             color_lock,
             model_used,
-        } => {
-            let mut pairs = Vec::new();
-            for item in results {
-                if let Some((aid, path)) = item.split_once('=') {
-                    pairs.push((aid.trim().to_string(), path.trim().to_string()));
-                }
-            }
-            let cl = color_lock
-                .as_deref()
-                .map(|s| {
-                    gt_core::ColorLockMode::parse(s)
-                        .ok_or_else(|| anyhow!("invalid color_lock (use auto|off|global|wavelet|strict)"))
-                })
-                .transpose()?;
-            tex_ops::op_tex_upscale_ingest(
-                &project_dir,
-                &pairs,
-                ingest_cached,
-                force_reingest,
-                cl,
-                model_used.as_deref(),
-            )?
-        }
+        } => dispatch_tex_upscale_ingest(
+            project_dir,
+            results,
+            layout_results,
+            layout_dir,
+            lang,
+            scale,
+            ingest_cached,
+            force_reingest,
+            color_lock,
+            model_used,
+        )?,
         Cmd::FmvInit {
             project_dir,
             input,
@@ -1306,5 +1373,29 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn parse_kv_pairs_rejects_malformed_and_dispatch_checks_mutual_exclusion() {
+        assert!(parse_kv_pairs(vec!["missing_eq".into()], "--layout-result").is_err());
+        assert!(parse_kv_pairs(vec!["=empty_key.png".into()], "--result").is_err());
+        assert!(parse_kv_pairs(vec!["key=".into()], "--result").is_err());
+        assert_eq!(
+            parse_kv_pairs(vec![" lyt_1 = a.png ".into()], "--layout-result").unwrap(),
+            vec![("lyt_1".to_string(), "a.png".to_string())]
+        );
+        let conflict = dispatch_tex_upscale_ingest(
+            PathBuf::from("."),
+            vec!["atlas_1=a.png".into()],
+            vec![],
+            Some(PathBuf::from("outs")),
+            "en".into(),
+            4,
+            false,
+            false,
+            None,
+            None,
+        );
+        assert!(conflict.is_err());
     }
 }
