@@ -1281,7 +1281,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "providers_config",
-            "description": "Read or update multi-provider role routing (API credit: Gemini/Anthropic/OpenAI/OpenAI-compat OR direct CLI: claude/codex/gemini/agy/custom).",
+            "description": "Read or update multi-provider role routing (fast=gemini-helium-medium, writer=gemini-helium-high, key_writer=gemini-4-neon-high, master=gemini-4-carbon-high, vision_ocr, image_edit; supports API credit or direct CLI).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project_dir": {"type":"string"}, "patch": {"type":"object"} },

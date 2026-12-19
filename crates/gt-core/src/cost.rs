@@ -28,6 +28,8 @@ pub struct PricingTable {
     pub usd_to_brl: f64,
     pub fast: ModelPrice,
     pub writer: ModelPrice,
+    #[serde(default = "default_key_writer_price")]
+    pub key_writer: ModelPrice,
     pub master: ModelPrice,
     /// Estimated fraction of Step 3 scenes that trigger Step 4 blind conflict tie-break (default 3%).
     pub conflict_rate: f64,
@@ -37,33 +39,45 @@ pub struct PricingTable {
     pub cached_core_tokens: u64,
 }
 
+fn default_key_writer_price() -> ModelPrice {
+    ModelPrice {
+        model_name: "gemini-4-neon-high".into(),
+        mode: RoleExecutionMode::ApiCredit,
+        input_per_1m_usd: 3.00,
+        output_per_1m_usd: 15.00,
+        batch_multiplier: 0.50,
+        cache_multiplier: 0.10,
+    }
+}
+
 impl Default for PricingTable {
     fn default() -> Self {
         Self {
             usd_to_brl: 5.50,
             fast: ModelPrice {
-                model_name: "gemini-4-hydrogen".into(),
+                model_name: "gemini-helium-medium".into(),
                 mode: RoleExecutionMode::ApiCredit,
-                input_per_1m_usd: 0.15,
-                output_per_1m_usd: 0.60,
+                input_per_1m_usd: 1.50,
+                output_per_1m_usd: 7.50,
                 batch_multiplier: 0.50,
-                cache_multiplier: 0.25,
+                cache_multiplier: 0.10,
             },
             writer: ModelPrice {
-                model_name: "gemini-4-neon".into(),
+                model_name: "gemini-helium-high".into(),
                 mode: RoleExecutionMode::ApiCredit,
-                input_per_1m_usd: 1.25,
-                output_per_1m_usd: 5.00,
+                input_per_1m_usd: 1.50,
+                output_per_1m_usd: 7.50,
                 batch_multiplier: 0.50,
-                cache_multiplier: 0.25,
+                cache_multiplier: 0.10,
             },
+            key_writer: default_key_writer_price(),
             master: ModelPrice {
-                model_name: "gemini-4-carbon".into(),
+                model_name: "gemini-4-carbon-high".into(),
                 mode: RoleExecutionMode::ApiCredit,
-                input_per_1m_usd: 3.50,
-                output_per_1m_usd: 14.00,
+                input_per_1m_usd: 4.00,
+                output_per_1m_usd: 20.00,
                 batch_multiplier: 0.50,
-                cache_multiplier: 0.25,
+                cache_multiplier: 0.10,
             },
             conflict_rate: 0.03,
             surgical_context_tokens: 450,
@@ -204,17 +218,17 @@ pub fn estimate_project_cost(
         batch_usd: s2g_batch,
     });
 
-    // Step 2b — Key scenes (master) per target language
+    // Step 2b — Key scenes, poetry & wordplay (key_writer) per target language
     let s2k_calls = key_scenes * (num_langs as usize);
     let s2k_in = (key_src_tok * 2) * num_langs + (s2k_calls as u64) * pricing.surgical_context_tokens;
     let s2k_cached = (s2k_calls as u64) * pricing.cached_core_tokens;
     let s2k_out = ((key_src_tok as f64 * 1.45) * num_langs as f64).ceil() as u64;
-    let (s2k_std, s2k_batch) = calc_cost(&pricing.master, s2k_in, s2k_cached, s2k_out);
+    let (s2k_std, s2k_batch) = calc_cost(&pricing.key_writer, s2k_in, s2k_cached, s2k_out);
     stages.push(StageCostLine {
-        stage: "Passo 2 — Localizador Literário (cenas-chave)".into(),
-        role: "master".into(),
-        model: pricing.master.model_name.clone(),
-        mode: pricing.master.mode,
+        stage: "Passo 2 — Localizador Literário (cenas-chave, poemas e trocadilhos)".into(),
+        role: "key_writer".into(),
+        model: pricing.key_writer.model_name.clone(),
+        mode: pricing.key_writer.mode,
         calls: s2k_calls,
         input_tokens: s2k_in,
         cached_tokens: s2k_cached,
@@ -224,7 +238,7 @@ pub fn estimate_project_cost(
     });
 
     // Step 3 — Technical & Fidelity Auditor per target language (after 0-token Rust lint)
-    // General scenes use `fast`; key scenes escalate to `writer` for EN/PT-BR parity auditing.
+    // General scenes use `fast`; key scenes escalate to `key_writer` for EN/PT-BR parity auditing.
     let s3_calls = pending_scenes * (num_langs as usize);
     let s3g_calls = general_scenes * (num_langs as usize);
     let s3g_in = (gen_src_tok * 3) * num_langs + (s3g_calls as u64) * 300;
@@ -248,12 +262,12 @@ pub fn estimate_project_cost(
         let s3k_in = (key_src_tok * 3) * num_langs + (s3k_calls as u64) * 300;
         let s3k_cached = (s3k_calls as u64) * 400;
         let s3k_out = (s3k_calls as u64) * 220;
-        let (s3k_std, s3k_batch) = calc_cost(&pricing.writer, s3k_in, s3k_cached, s3k_out);
+        let (s3k_std, s3k_batch) = calc_cost(&pricing.key_writer, s3k_in, s3k_cached, s3k_out);
         stages.push(StageCostLine {
             stage: "Passo 3 — Auditor Técnico & Fidelidade (cenas-chave, paridade EN/PT-BR)".into(),
-            role: "writer".into(),
-            model: pricing.writer.model_name.clone(),
-            mode: pricing.writer.mode,
+            role: "key_writer".into(),
+            model: pricing.key_writer.model_name.clone(),
+            mode: pricing.key_writer.mode,
             calls: s3k_calls,
             input_tokens: s3k_in,
             cached_tokens: s3k_cached,
@@ -274,12 +288,12 @@ pub fn estimate_project_cost(
     };
     let s4_w_in = (s4_w_calls as u64) * (avg_scene_tok * 3 + 350);
     let s4_w_out = (s4_w_calls as u64) * (avg_scene_tok + 200);
-    let (s4w_std, s4w_batch) = calc_cost(&pricing.writer, s4_w_in, 0, s4_w_out);
+    let (s4w_std, s4w_batch) = calc_cost(&pricing.key_writer, s4_w_in, 0, s4_w_out);
     stages.push(StageCostLine {
-        stage: "Passo 4 — Desempate Cego (2x writer, estimado sob conflito)".into(),
-        role: "writer".into(),
-        model: pricing.writer.model_name.clone(),
-        mode: pricing.writer.mode,
+        stage: "Passo 4 — Desempate Cego (2x key_writer, estimado sob conflito)".into(),
+        role: "key_writer".into(),
+        model: pricing.key_writer.model_name.clone(),
+        mode: pricing.key_writer.mode,
         calls: s4_w_calls,
         input_tokens: s4_w_in,
         cached_tokens: 0,
@@ -307,12 +321,12 @@ pub fn estimate_project_cost(
     let g_calls = (num_langs as usize) * 2;
     let g_in = ((total_src_tok as f64) * 0.18 * num_langs as f64).ceil() as u64;
     let g_out = (g_calls as u64) * 1200;
-    let (g_std, g_batch) = calc_cost(&pricing.writer, g_in, 0, g_out);
+    let (g_std, g_batch) = calc_cost(&pricing.key_writer, g_in, 0, g_out);
     stages.push(StageCostLine {
         stage: "Passada Global — Coerência Cross-Scene & Vozes (amostra condensada)".into(),
-        role: "writer".into(),
-        model: pricing.writer.model_name.clone(),
-        mode: pricing.writer.mode,
+        role: "key_writer".into(),
+        model: pricing.key_writer.model_name.clone(),
+        mode: pricing.key_writer.mode,
         calls: g_calls,
         input_tokens: g_in,
         cached_tokens: 0,

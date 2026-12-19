@@ -85,11 +85,14 @@ impl RoleTarget {
 /// Multi-provider configuration (`gametrans.toml`) mapping logical roles to APIs or CLIs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProvidersConfig {
-    /// Mechanical / high-volume / Step 3 Auditor / global checks (default: gemini-4-hydrogen).
+    /// Mechanical / high-volume / Step 3 General Auditor / global sweeps (default: gemini-helium-medium).
     pub fast: RoleTarget,
-    /// Step 1 Fidelity CJK + Step 2 General Literary + cross-scene voices (default: gemini-4-neon).
+    /// Step 1 Fidelity CJK + Step 2 General Literary (~88% volume) + VWF shorten (default: gemini-helium-high).
     pub writer: RoleTarget,
-    /// Bible/Glossary + Step 2 Key Scenes + Step 4 master vote (default: gemini-4-carbon).
+    /// Step 2/3 Key Scenes, poetry, homophonic wordplay, cross-scene voice pass & 2x Step 4 votes (default: gemini-4-neon-high).
+    #[serde(default = "default_key_writer")]
+    pub key_writer: RoleTarget,
+    /// Bible/Glossary bootstrap + 1x Step 4 master tie-break vote (default: gemini-4-carbon-high).
     pub master: RoleTarget,
     /// Stage 2 difficult OCR (default: Qwen VL local or Gemini Vision).
     pub vision_ocr: RoleTarget,
@@ -109,12 +112,25 @@ fn default_concurrency() -> usize {
     4
 }
 
+fn default_key_writer() -> RoleTarget {
+    RoleTarget::Api {
+        provider: ApiProvider::Gemini,
+        model: "gemini-4-neon-high".into(),
+        api_key_env: "GEMINI_API_KEY".into(),
+        base_url: None,
+        use_batch: true,
+        use_context_cache: true,
+        temperature: Some(0.70),
+        is_local: false,
+    }
+}
+
 impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
             fast: RoleTarget::Api {
                 provider: ApiProvider::Gemini,
-                model: "gemini-4-hydrogen".into(),
+                model: "gemini-helium-medium".into(),
                 api_key_env: "GEMINI_API_KEY".into(),
                 base_url: None,
                 use_batch: true,
@@ -124,7 +140,7 @@ impl Default for ProvidersConfig {
             },
             writer: RoleTarget::Api {
                 provider: ApiProvider::Gemini,
-                model: "gemini-4-neon".into(),
+                model: "gemini-helium-high".into(),
                 api_key_env: "GEMINI_API_KEY".into(),
                 base_url: None,
                 use_batch: true,
@@ -132,9 +148,10 @@ impl Default for ProvidersConfig {
                 temperature: Some(0.65),
                 is_local: false,
             },
+            key_writer: default_key_writer(),
             master: RoleTarget::Api {
                 provider: ApiProvider::Gemini,
-                model: "gemini-4-carbon".into(),
+                model: "gemini-4-carbon-high".into(),
                 api_key_env: "GEMINI_API_KEY".into(),
                 base_url: None,
                 use_batch: false,
@@ -194,6 +211,7 @@ impl ProvidersConfig {
         p.usd_to_brl = self.usd_to_brl;
         p.fast = price_for_target(&self.fast, p.fast);
         p.writer = price_for_target(&self.writer, p.writer);
+        p.key_writer = price_for_target(&self.key_writer, p.key_writer);
         p.master = price_for_target(&self.master, p.master);
         p
     }
@@ -208,6 +226,22 @@ fn price_for_target(target: &RoleTarget, mut base: ModelPrice) -> ModelPrice {
     {
         let low = model.to_ascii_lowercase();
         match provider {
+            ApiProvider::Gemini => {
+                if low.contains("carbon") {
+                    base.input_per_1m_usd = 4.00;
+                    base.output_per_1m_usd = 20.00;
+                } else if low.contains("neon") || low.contains("pro") {
+                    base.input_per_1m_usd = 3.00;
+                    base.output_per_1m_usd = 15.00;
+                } else if low.contains("lite") {
+                    base.input_per_1m_usd = 0.10;
+                    base.output_per_1m_usd = 0.40;
+                } else if low.contains("helium") || low.contains("hydrogen") || low.contains("flash") {
+                    base.input_per_1m_usd = 1.50;
+                    base.output_per_1m_usd = 7.50;
+                }
+                base.cache_multiplier = 0.10;
+            }
             ApiProvider::Anthropic => {
                 if low.contains("opus") {
                     base.input_per_1m_usd = 15.0;

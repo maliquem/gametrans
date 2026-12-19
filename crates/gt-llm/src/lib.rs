@@ -22,6 +22,10 @@ mod tests {
     #[test]
     fn cli_roles_price_as_zero_extra_api_credit() {
         let mut cfg = ProvidersConfig::default();
+        assert_eq!(cfg.fast.display_model(), "gemini-helium-medium");
+        assert_eq!(cfg.writer.display_model(), "gemini-helium-high");
+        assert_eq!(cfg.key_writer.display_model(), "gemini-4-neon-high");
+        assert_eq!(cfg.master.display_model(), "gemini-4-carbon-high");
         cfg.master = RoleTarget::Cli {
             tool: CliTool::Claude,
             model: Some("claude-opus-4-6".into()),
@@ -32,6 +36,55 @@ mod tests {
         let table = cfg.to_pricing_table();
         assert_eq!(table.master.mode, gt_core::RoleExecutionMode::CliSubscription);
         assert_eq!(table.writer.mode, gt_core::RoleExecutionMode::ApiCredit);
+        assert_eq!(table.key_writer.mode, gt_core::RoleExecutionMode::ApiCredit);
+        assert_eq!(table.writer.input_per_1m_usd, 1.50);
+        assert_eq!(table.key_writer.input_per_1m_usd, 3.00);
+    }
+
+    #[test]
+    fn scene_needs_key_writer_escalates_key_scenes_and_cjk_poetry_or_wordplay() {
+        use chrono::Utc;
+        use gt_core::{CjkLineNote, Scene, SceneCategory, SourceLang, Step1Fidelity};
+        use std::collections::BTreeMap;
+
+        let mut sc = Scene {
+            id: "s_gen".into(),
+            file_path: "a.json".into(),
+            order_index: 0,
+            arc_id: None,
+            category: SceneCategory::Dialogue,
+            is_key_scene: false,
+            lines: vec![],
+            source_blake3: "h".into(),
+            state_by_lang: BTreeMap::new(),
+        };
+        let mut s1 = Step1Fidelity {
+            scene_id: "s_gen".into(),
+            source_lang: SourceLang::Ja,
+            summary: "Routine shop conversation".into(),
+            tone_profile: "casual".into(),
+            beats: vec![],
+            invariants: vec!["Preserve item price".into()],
+            cjk_notes: vec![],
+            model_used: "gemini-helium-high".into(),
+            created_at: Utc::now(),
+        };
+        assert!(!scene_needs_key_writer(&sc, Some(&s1)));
+
+        s1.cjk_notes.push(CjkLineNote {
+            line_id: "L1".into(),
+            resolved_subject: None,
+            addressee: None,
+            register_level: None,
+            register_shift: None,
+            idiom_or_pun: Some("kakekotoba: homophonic pivot between pine and waiting in tanka.".into()),
+            subtext: None,
+        });
+        assert!(scene_needs_key_writer(&sc, Some(&s1)));
+
+        s1.cjk_notes.clear();
+        sc.is_key_scene = true;
+        assert!(scene_needs_key_writer(&sc, Some(&s1)));
     }
 
     #[tokio::test]

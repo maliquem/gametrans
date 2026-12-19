@@ -105,13 +105,14 @@ Multiple writer or auditor subagents can work concurrently against the same `pro
 
 ### 4. Role-Based Multi-Provider Routing (`.gametrans/gametrans.toml`)
 
-GameTrans maps five logical roles (`fast`, `writer`, `master`, `vision_ocr`, `image_edit`) independently to either HTTP APIs or local CLI subscriptions via `providers_config`:
+GameTrans maps six logical roles (`fast`, `writer`, `key_writer`, `master`, `vision_ocr`, `image_edit`) aligned with `agy-toolkit`'s empirically benchmarked `model-router` Pareto ladder independently to either HTTP APIs or local CLI subscriptions via `providers_config`:
 
 | Role | Responsibilities | Default Target | Supported Backends |
 | :--- | :--- | :--- | :--- |
-| `fast` | Step 3 Auditor, blind reading checks, global sweeps | Gemini (`gemini-4-hydrogen`, batch + cache) | **APIs:** Gemini (Batch + Context Cache), Anthropic (Cache), OpenAI, OpenAI-Compat (Qwen/Ollama) |
-| `writer` | Step 1 CJK fidelity, Step 2 general scenes, `vwf_shorten_overflows` | Gemini (`gemini-4-neon`, batch + cache) | **CLIs (`$0` API cost):** `claude`, `codex`, `gemini`, `agy`, `custom` |
-| `master` | Bible/Glossary bootstrap, Step 2 key scenes, Step 4 tiebreak vote | Gemini (`gemini-4-carbon`) | Any API or CLI backend |
+| `fast` | Step 3 General Auditor, blind reading checks, global sweeps | Gemini (`gemini-helium-medium`, batch + cache) | **APIs:** Gemini (Batch + Context Cache), Anthropic (Cache), OpenAI, OpenAI-Compat (Qwen/Ollama) |
+| `writer` | Step 1 CJK fidelity, Step 2 general scenes (~88% volume), `vwf_shorten_overflows` | Gemini (`gemini-helium-high`, batch + cache) | **CLIs (`$0` API cost):** `claude`, `codex`, `gemini`, `agy`, `custom` |
+| `key_writer` | Step 2/3 key scenes, poetry/wordplay (`kakekotoba`/`shuangguan`/`duilian`), cross-scene voice pass, 2× Step 4 votes | Gemini (`gemini-4-neon-high`, batch + cache) | Any API or CLI backend |
+| `master` | Bible/Glossary bootstrap + 1× Step 4 master tiebreak vote | Gemini (`gemini-4-carbon-high`) | Any API or CLI backend |
 | `vision_ocr` | Stage 2 OCR escalation on stylized/kanji crops | Local OpenAI-Compat (`qwen2.5-vl:7b` @ `127.0.0.1:11434/v1`) | Ollama / Qwen VL / Gemini Vision |
 | `image_edit` | Artistic texture recreation &amp; upscaling | Gemini Image (`gemini-2.5-flash-image-preview`) | AI Studio API or Antigravity `image-generator` waves |
 

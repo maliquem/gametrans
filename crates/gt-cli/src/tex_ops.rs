@@ -790,7 +790,19 @@ pub async fn op_vwf_shorten(
 ) -> Result<Value> {
     let db = ProjectDb::open(project_db_path(project_dir))?;
     let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-    ensure_cost_approved(&db, &[&cfg.writer])?;
+    let mut needs_key = false;
+    for sc in &db.list_scenes()? {
+        let s1 = db.get_step1(&sc.id)?;
+        if gt_llm::scene_needs_key_writer(sc, s1.as_ref()) {
+            needs_key = true;
+            break;
+        }
+    }
+    if needs_key {
+        ensure_cost_approved(&db, &[&cfg.writer, &cfg.key_writer])?;
+    } else {
+        ensure_cost_approved(&db, &[&cfg.writer])?;
+    }
     let lint_cfg = load_lint_config(project_dir, false);
     let rep = shorten_vwf_overflows(&db, &cfg, &lint_cfg, target_lang, max_rounds).await?;
     Ok(serde_json::to_value(rep)?)

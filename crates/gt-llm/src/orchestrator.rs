@@ -27,6 +27,54 @@ pub struct SceneRunSummary {
     pub step4_triggered: bool,
 }
 
+/// Returns true when a scene requires `role.key_writer` (`gemini-4-neon-high`):
+/// either `scene.is_key_scene` is true OR Step 1 detected poetry / homophonic wordplay
+/// (`kakekotoba`, `shuangguan`, `duilian`, `tanka`, `haiku`, `pansori`, `gikun`, puns, verse).
+pub fn scene_needs_key_writer(scene: &gt_core::Scene, step1: Option<&Step1Fidelity>) -> bool {
+    if scene.is_key_scene {
+        return true;
+    }
+    let Some(s1) = step1 else {
+        return false;
+    };
+    const MARKERS: &[&str] = &[
+        "kakekotoba",
+        "shuangguan",
+        "duilian",
+        "tanka",
+        "haiku",
+        "waka",
+        "kanshi",
+        "pansori",
+        "sijo",
+        "gikun",
+        "homophon",
+        "homofon",
+        "homófon",
+        "wordplay",
+        "trocadilho",
+        "double entendre",
+        "poema",
+        "poesia",
+        "poetry",
+        "couplet",
+    ];
+    let has_marker = |text: &str| {
+        let low = text.to_lowercase();
+        MARKERS.iter().any(|m| low.contains(m))
+    };
+    if has_marker(&s1.tone_profile) || has_marker(&s1.summary) {
+        return true;
+    }
+    if s1.invariants.iter().any(|inv| has_marker(inv)) {
+        return true;
+    }
+    s1.cjk_notes.iter().any(|n| {
+        n.idiom_or_pun.as_deref().is_some_and(has_marker)
+            || n.subtext.as_deref().is_some_and(has_marker)
+    })
+}
+
 /// Execute the strictly locked pipeline (P1 -> P2 -> Lint + Delta -> P3 -> P4 on conflict) for 1 scene.
 pub async fn run_scene_locked(
     db: &ProjectDb,
@@ -91,9 +139,10 @@ pub async fn run_scene_locked(
             continue;
         }
 
-        // ---- STEP 2: Literary Localizer (role.master on key_scene, role.writer on general) ----
-        let s2_target = if scene.is_key_scene {
-            &cfg.master
+        // ---- STEP 2: Literary Localizer (role.key_writer on key/poetic/wordplay scenes, role.writer on general) ----
+        let use_key_writer = scene_needs_key_writer(&scene, Some(&step1));
+        let s2_target = if use_key_writer {
+            &cfg.key_writer
         } else {
             &cfg.writer
         };
@@ -206,7 +255,7 @@ pub async fn run_scene_locked(
             if let Some(notes) = feedback {
                 p3.user_prompt.push_str(&format!("\nBlind reader observations to verify against source: {notes:?}"));
             }
-            if scene.is_key_scene {
+            if use_key_writer {
                 let other_lang = match lang {
                     TargetLang::En => TargetLang::PtBr,
                     TargetLang::PtBr => TargetLang::En,
@@ -215,8 +264,8 @@ pub async fn run_scene_locked(
                     p3 = p3.with_sibling_parity_reference(&scene, other_lang, &sib_s2);
                 }
             }
-            let s3_target = if scene.is_key_scene {
-                &cfg.writer
+            let s3_target = if use_key_writer {
+                &cfg.key_writer
             } else {
                 &cfg.fast
             };
@@ -236,18 +285,18 @@ pub async fn run_scene_locked(
             audit
         };
 
-        // ---- STEP 4: Demand-only Blind 3-Vote Tie-Breaker (2x writer + 1x master) ----
+        // ---- STEP 4: Demand-only Blind 3-Vote Tie-Breaker (2x key_writer + 1x master) ----
         if audit.has_real_conflict {
             step4_triggered = true;
             let p4 = build_step4_vote_prompt(&scene, &ctx, &step1, &s2_saved, &audit, lang);
             let (v_w1, v_w2, v_m) = tokio::try_join!(
-                invoke_role(&client, &cfg.writer, &p4, 4096),
-                invoke_role(&client, &cfg.writer, &p4, 4096),
+                invoke_role(&client, &cfg.key_writer, &p4, 4096),
+                invoke_role(&client, &cfg.key_writer, &p4, 4096),
                 invoke_role(&client, &cfg.master, &p4, 4096),
             )?;
 
             let mut votes = Vec::new();
-            for (role_lbl, resp) in [("writer_1", v_w1), ("writer_2", v_w2), ("master", v_m)] {
+            for (role_lbl, resp) in [("key_writer_1", v_w1), ("key_writer_2", v_w2), ("master", v_m)] {
                 let v = extract_json_payload(&resp.text)?;
                 let chosen: BTreeMap<String, String> =
                     serde_json::from_value(v["chosen_lines"].clone())?;
@@ -358,10 +407,14 @@ pub fn export_stage_batch_jsonl(
     let role = match stage {
         "step1" => &cfg.writer,
         "step2_general" => &cfg.writer,
-        "step2_key" => &cfg.master,
+        "step2_key" => &cfg.key_writer,
         "step3" | "step3_general" => &cfg.fast,
-        "step3_key" => &cfg.writer,
-        other => return Err(anyhow!("unknown batch stage '{other}'; use step1|step2_general|step2_key|step3|step3_general|step3_key")),
+        "step3_key" => &cfg.key_writer,
+        other => {
+            return Err(anyhow!(
+                "unknown batch stage '{other}'; use step1|step2_general|step2_key|step3|step3_general|step3_key"
+            ));
+        }
     };
     let (provider, model) = match role {
         RoleTarget::Api {
@@ -387,13 +440,13 @@ pub fn export_stage_batch_jsonl(
                 count += 1;
             }
             "step2_general" | "step2_key" => {
-                let want_key = stage == "step2_key";
-                if sc.is_key_scene != want_key {
-                    continue;
-                }
                 let Some(s1) = db.get_step1(&sc.id)? else {
                     continue; // Anti-shortcut: never batch Step 2 without persisted Step 1!
                 };
+                let want_key = stage == "step2_key";
+                if scene_needs_key_writer(sc, Some(&s1)) != want_key {
+                    continue;
+                }
                 let ctx = route_context(db, &scenes, sc, &knowledge, Some(&s1))?;
                 for &lang in &meta.target_langs {
                     let prompt = match db.get_step2(&sc.id, lang)? {
@@ -414,15 +467,16 @@ pub fn export_stage_batch_jsonl(
                 }
             }
             "step3" | "step3_general" | "step3_key" => {
-                if stage == "step3_general" && sc.is_key_scene {
-                    continue;
-                }
-                if stage == "step3_key" && !sc.is_key_scene {
-                    continue;
-                }
                 let Some(s1) = db.get_step1(&sc.id)? else {
                     continue;
                 };
+                let is_key = scene_needs_key_writer(sc, Some(&s1));
+                if stage == "step3_general" && is_key {
+                    continue;
+                }
+                if stage == "step3_key" && !is_key {
+                    continue;
+                }
                 let ctx = route_context(db, &scenes, sc, &knowledge, Some(&s1))?;
                 for &lang in &meta.target_langs {
                     let Some(s2) = db.get_step2(&sc.id, lang)? else {
@@ -437,7 +491,7 @@ pub fn export_stage_batch_jsonl(
                     }
                     let mut prompt = build_step3_prompt(sc, &ctx, &s1, &s2, lang)
                         .with_style_warnings(&lint);
-                    if sc.is_key_scene {
+                    if is_key {
                         let other_lang = match lang {
                             TargetLang::En => TargetLang::PtBr,
                             TargetLang::PtBr => TargetLang::En,
@@ -828,7 +882,12 @@ Never alter tags verbatim. Output strict JSON: {{\"lines\": {{\"<line_id>\": \"<
                 ),
             };
 
-            let resp = invoke_role(&client, &cfg.writer, &prompt, 2048).await?;
+            let target_role = if scene_needs_key_writer(sc, s1.as_ref()) {
+                &cfg.key_writer
+            } else {
+                &cfg.writer
+            };
+            let resp = invoke_role(&client, target_role, &prompt, 2048).await?;
             // An unreadable reply changes nothing: the scene keeps its draft and its verdict.
             let patched: BTreeMap<String, String> = extract_json_payload(&resp.text)
                 .and_then(|val| Ok(serde_json::from_value(val["lines"].clone())?))

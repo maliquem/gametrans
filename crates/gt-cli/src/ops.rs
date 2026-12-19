@@ -239,7 +239,14 @@ pub fn op_cost_estimate(project_dir: &Path, approve: bool) -> Result<Value> {
     let mut meta = db.get_meta()?;
     let scenes = db.list_scenes()?;
     let cfg = ProvidersConfig::load_or_default(&providers_cfg_path(project_dir))?;
-    let roles = [&cfg.fast, &cfg.writer, &cfg.master, &cfg.vision_ocr, &cfg.image_edit];
+    let roles = [
+        &cfg.fast,
+        &cfg.writer,
+        &cfg.key_writer,
+        &cfg.master,
+        &cfg.vision_ocr,
+        &cfg.image_edit,
+    ];
     if approve {
         db.save_editorial(COST_APPROVED_MODELS, &paid_models(&roles))?;
         meta.cost_approved = true;
@@ -263,6 +270,9 @@ pub fn op_providers_config(project_dir: &Path, patch: Option<Value>) -> Result<V
         }
         if let Some(v) = p.get("writer") {
             cfg.writer = serde_json::from_value::<RoleTarget>(v.clone())?;
+        }
+        if let Some(v) = p.get("key_writer") {
+            cfg.key_writer = serde_json::from_value::<RoleTarget>(v.clone())?;
         }
         if let Some(v) = p.get("master") {
             cfg.master = serde_json::from_value::<RoleTarget>(v.clone())?;
@@ -549,6 +559,7 @@ pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Resu
                     let rejection = db
                         .get_step3(&sc.id, lang)?
                         .filter(|a| !a.approved && !a.has_real_conflict);
+                    let use_key = gt_llm::scene_needs_key_writer(sc, Some(&s1));
                     let item = with_insertion_hints(
                         project_dir,
                         sc,
@@ -558,7 +569,7 @@ pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Resu
                             "previous_step2": previous.or(archived),
                             "previous_audit": rejection,
                             "target_lang": lang,
-                            "recommended_role": if sc.is_key_scene { "master" } else { "writer" },
+                            "recommended_role": if use_key { "key_writer" } else { "writer" },
                             "scene": sc,
                             "step1": s1,
                             "previous_lint": lint,
@@ -592,7 +603,8 @@ pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Resu
                         continue;
                     }
                     let tkey = format!("{}|step3|{}", sc.id, lang.as_str());
-                    let sibling_draft = if sc.is_key_scene {
+                    let use_key = gt_llm::scene_needs_key_writer(sc, Some(&s1));
+                    let sibling_draft = if use_key {
                         let other = match lang {
                             TargetLang::En => TargetLang::PtBr,
                             TargetLang::PtBr => TargetLang::En,
@@ -610,7 +622,7 @@ pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Resu
                             "editorial_direction": gt_llm::editorial_direction(lang),
                             "lint": db.get_lint(&sc.id, lang)?,
                             "target_lang": lang,
-                            "recommended_role": if sc.is_key_scene { "writer" } else { "fast" },
+                            "recommended_role": if use_key { "key_writer" } else { "fast" },
                             "sibling_parity_draft": sibling_draft,
                             "scene": sc,
                             "step1": s1,
@@ -639,7 +651,7 @@ pub fn op_scene_next_ext(project_dir: &Path, opts: SceneNextOptions<'_>) -> Resu
                             "next_step": "step4",
                             "editorial_direction": gt_llm::editorial_direction(lang),
                             "target_lang": lang,
-                            "recommended_role": "2x_writer_1x_master",
+                            "recommended_role": "2x_key_writer_1x_master",
                             "scene": sc,
                             "step1": s1,
                             "step2": s2,
@@ -856,7 +868,7 @@ pub async fn op_batch_run_ext(
         return Ok(serde_json::to_value(summary)?);
     }
 
-    ensure_cost_approved(&db, &[&cfg.fast, &cfg.writer, &cfg.master])?;
+    ensure_cost_approved(&db, &[&cfg.fast, &cfg.writer, &cfg.key_writer, &cfg.master])?;
 
     let lint_cfg = load_lint_config(project_dir, false);
     let mut queue = Vec::new();
@@ -1390,6 +1402,7 @@ mod tests {
         let mut cfg = ProvidersConfig::default();
         cfg.fast = role.clone();
         cfg.writer = role.clone();
+        cfg.key_writer = role.clone();
         cfg.master = role.clone();
         cfg.vision_ocr = role;
         cfg.save(&providers_cfg_path(p)).unwrap();
