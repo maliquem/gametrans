@@ -836,11 +836,25 @@ pub fn build_upscale_plan(
             0
         };
 
-        lyt.texture_type = tex_type;
-        lyt.upscale_engine = engine;
-        lyt.is_169_outpaint = is_wide;
-        lyt.wide_w = wide_w;
-        lyt.anchor_x = anchor_x;
+        // Preserve existing classification & 16:9 geometry on layouts skipped from planning unless
+        // the caller explicitly passed a type/engine override.
+        let review_st = lyt.review_status_for(opts.target_lang);
+        let skip_planning = (opts.only_rejected && review_st != LayoutReviewStatus::Rejected)
+            || (!opts.pilot_only && review_st == LayoutReviewStatus::Approved);
+        if !(skip_planning && !has_type_ov && !has_engine_ov) {
+            lyt.texture_type = tex_type;
+            lyt.upscale_engine = engine;
+            lyt.is_169_outpaint = is_wide;
+            lyt.wide_w = wide_w;
+            lyt.anchor_x = anchor_x;
+        }
+        let (rep_type, rep_engine, rep_wide, rep_wide_w, rep_anchor_x) = (
+            lyt.texture_type,
+            lyt.upscale_engine,
+            lyt.is_169_outpaint,
+            lyt.wide_w,
+            lyt.anchor_x,
+        );
 
         let variants = lyt.variantes.len().max(1);
         clut_variants_saved += variants.saturating_sub(1);
@@ -853,16 +867,16 @@ pub fn build_upscale_plan(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             lyt.key,
             rel_path.replace('\t', " "),
-            tex_type.as_code(),
+            rep_type.as_code(),
             lyt.width,
             lyt.height,
             base_hash,
             variants,
-            is_wide,
-            anchor_x,
-            wide_w,
-            tex_type.as_code(),
-            engine.as_str(),
+            rep_wide,
+            rep_anchor_x,
+            rep_wide_w,
+            rep_type.as_code(),
+            rep_engine.as_str(),
             lyt.series_id.as_deref().unwrap_or("")
         ));
 
@@ -872,13 +886,13 @@ pub fn build_upscale_plan(
             width: lyt.width,
             height: lyt.height,
             variants_collapsed: variants,
-            texture_type: tex_type,
-            type_code: tex_type.as_code().into(),
-            engine,
+            texture_type: rep_type,
+            type_code: rep_type.as_code().into(),
+            engine: rep_engine,
             reason: auto_reason,
         });
 
-        match engine {
+        match rep_engine {
             UpscaleEngine::TrueType => {
                 truetype_layouts += 1;
                 continue;

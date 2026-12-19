@@ -2039,4 +2039,173 @@ mod tests {
         assert_eq!(b4.len(), 64);
         assert_eq!(b4[0], 0xF0);
     }
+
+    #[test]
+    fn only_rejected_plan_keeps_approved_widescreen_and_export_recovers_wide_png() {
+        let dir = tempdir().unwrap();
+        let orig_p = dir.path().join("room.png");
+        let wide_p = dir.path().join("room_wide_4x.png");
+        let rej_p = dir.path().join("wire.png");
+        RgbaImage::from_pixel(16, 12, Rgba([40, 80, 120, 255]))
+            .save(&orig_p)
+            .unwrap();
+        let mut wide_im = RgbaImage::from_pixel(88, 48, Rgba([10, 200, 10, 255]));
+        for y in 0..48 {
+            for x in 12..76 {
+                wide_im.put_pixel(x, y, Rgba([200, 60, 40, 255]));
+            }
+        }
+        wide_im.save(&wide_p).unwrap();
+        RgbaImage::from_pixel(16, 12, Rgba([220, 40, 20, 255]))
+            .save(&rej_p)
+            .unwrap();
+
+        let mk_tex = |id: &str, lkey: &str, p: &std::path::Path| gt_core::TextureRecord {
+            id: id.into(),
+            source_path: format!("backgrounds/field_scenes/{id}.png"),
+            extracted_png: p.to_string_lossy().into_owned(),
+            format: TextureFormat::Png,
+            width: 16,
+            height: 12,
+            bpp: 8,
+            has_alpha: false,
+            ps2_alpha: false,
+            clut_index: 0,
+            vram_x: None,
+            vram_y: None,
+            container_group: None,
+            container_path: None,
+            container_offset: None,
+            container_len: None,
+            blake3: id.into(),
+            silhouette_hash: id.into(),
+            layout_key: lkey.into(),
+            tile_group_id: None,
+            is_169_candidate: true,
+            ocr_has_text: None,
+            ocr_stage: gt_core::OcrStage::default(),
+            ocr_confidence: 0.0,
+            ocr_boxes: Vec::new(),
+            ocr_full_text: String::new(),
+            scene_id: None,
+        };
+        let textures = vec![
+            mk_tex("t_wide", "lyt_wide_ok", &orig_p),
+            mk_tex("t_rej", "lyt_rej", &rej_p),
+        ];
+
+        let wide_lyt = gt_core::TextureLayout {
+            id: 1,
+            key: "lyt_wide_ok".into(),
+            description: "room".into(),
+            rep_texture_id: "t_wide".into(),
+            arquivo_rep: orig_p.to_string_lossy().into_owned(),
+            variantes: vec![orig_p.to_string_lossy().into_owned()],
+            width: 16,
+            height: 12,
+            has_alpha: false,
+            ps2_alpha: false,
+            font_used: "NB3".into(),
+            tile_assembly: None,
+            extra_tile_assemblies: Vec::new(),
+            classification_locked: false,
+            source_text: String::new(),
+            translated_en: None,
+            translated_pt_br: None,
+            translated_path: Some(wide_p.to_string_lossy().into_owned()),
+            translated_paths: [(TargetLang::En, wide_p.to_string_lossy().into_owned())].into_iter().collect(),
+            recreation_tier: gt_core::RecreationTier::default(),
+            review_status: LayoutReviewStatus::Approved,
+            review_status_by_lang: [(TargetLang::En, LayoutReviewStatus::Approved)].into_iter().collect(),
+            round: 1,
+            round_by_lang: std::collections::BTreeMap::new(),
+            previous_feedback: None,
+            previous_feedback_by_lang: std::collections::BTreeMap::new(),
+            latest_feedback: None,
+            propagated_variants: Vec::new(),
+            propagated_variants_by_lang: std::collections::BTreeMap::new(),
+            texture_type: gt_core::TextureTypeId::T1Wide169,
+            upscale_engine: gt_core::UpscaleEngine::Nb3,
+            is_169_outpaint: true,
+            anchor_x: 3,
+            wide_w: 22,
+            uv_qa_by_lang: std::collections::BTreeMap::new(),
+            series_id: None,
+            display_aspect: Some("4:3".into()),
+        };
+        let mut rej_lyt = wide_lyt.clone();
+        rej_lyt.id = 2;
+        rej_lyt.key = "lyt_rej".into();
+        rej_lyt.rep_texture_id = "t_rej".into();
+        rej_lyt.arquivo_rep = rej_p.to_string_lossy().into_owned();
+        rej_lyt.variantes = vec![rej_p.to_string_lossy().into_owned()];
+        rej_lyt.review_status = LayoutReviewStatus::Rejected;
+        rej_lyt.review_status_by_lang = [(TargetLang::En, LayoutReviewStatus::Rejected)].into_iter().collect();
+
+        let mut layouts = vec![wide_lyt, rej_lyt];
+        for only_rej in [true, false] {
+            let plan_opts = UpscalePlanOptions {
+                only_rejected: only_rej,
+                target_runtime: gt_core::TargetRuntime::Emulator,
+                ..Default::default()
+            };
+            let plan = build_upscale_plan(
+                "Test",
+                "test",
+                &[],
+                &textures,
+                &mut layouts,
+                &std::collections::BTreeMap::new(),
+                &dir.path().join("upscale"),
+                &plan_opts,
+            )
+            .unwrap();
+            assert!(layouts[0].is_169_outpaint, "approved wide layout must not lose 16:9 flag (only_rej={only_rej})");
+            assert_eq!(layouts[0].wide_w, 22);
+            assert_eq!(layouts[0].texture_type, gt_core::TextureTypeId::T1Wide169);
+            assert_eq!(plan.classifications[0].texture_type, gt_core::TextureTypeId::T1Wide169);
+        }
+
+        // Also confirm export_dual_track_with_opts recovers wide dimensions, crops (not squashes) center in Emulator/Trilha A, and emits Trilha C in Recomp.
+        layouts[0].is_169_outpaint = false;
+        layouts[0].wide_w = 0;
+        let emu_rep = export_dual_track_with_opts(
+            &layouts[..1],
+            &textures,
+            TargetLang::En,
+            &dir.path().join("dist_emu"),
+            true,
+            ExportOptions {
+                target_runtime: gt_core::TargetRuntime::Emulator,
+                scale: 4,
+                reuse_policy: gt_core::TileReusePolicy::WarnFirst,
+                preserve_tree: false,
+            },
+        )
+        .unwrap();
+        assert!(emu_rep.trilha_c_dir.is_none());
+        let a_im = image::open(&emu_rep.track_a_files[0]).unwrap().to_rgba8();
+        let b_im = image::open(&emu_rep.track_b_files[0]).unwrap().to_rgba8();
+        assert_eq!(a_im.dimensions(), (16, 12));
+        assert_eq!(b_im.dimensions(), (64, 48));
+        assert_eq!(a_im.get_pixel(0, 0), &Rgba([200, 60, 40, 255]), "edge of Trilha A must come from center crop, not green wing");
+        assert_eq!(b_im.get_pixel(0, 0), &Rgba([200, 60, 40, 255]), "edge of Trilha B in Emulator must come from center crop, not green wing");
+
+        let rep = export_dual_track_with_opts(
+            &layouts[..1],
+            &textures,
+            TargetLang::En,
+            &dir.path().join("dist"),
+            true,
+            ExportOptions {
+                target_runtime: gt_core::TargetRuntime::Recomp,
+                scale: 4,
+                reuse_policy: gt_core::TileReusePolicy::WarnFirst,
+                preserve_tree: false,
+            },
+        )
+        .unwrap();
+        assert!(rep.trilha_c_dir.is_some());
+        assert_eq!(rep.track_c_files.len(), 3, "expected 16:9 + wing_l + wing_r");
+    }
 }

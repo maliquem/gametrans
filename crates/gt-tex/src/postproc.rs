@@ -431,14 +431,33 @@ pub struct DualTrackExportReport {
     pub native_missing: Vec<String>,
 }
 
-fn crop_center_4_3(img: &RgbaImage, lyt: &TextureLayout) -> RgbaImage {
-    if lyt.is_169_outpaint
-        && lyt.wide_w > lyt.width
+fn effective_wide_geom(lyt: &TextureLayout, img: &RgbaImage, scale: u32) -> Option<(u32, u32)> {
+    if lyt.is_169_outpaint && lyt.wide_w > lyt.width {
+        return Some((lyt.wide_w, lyt.anchor_x));
+    }
+    let scale = scale.max(1);
+    let min_w = lyt.width.checked_add(2).and_then(|w| w.checked_mul(scale));
+    let expected_h = lyt.height.checked_mul(scale);
+    if lyt.height > 0
+        && lyt.width > 0
+        && expected_h == Some(img.height())
+        && min_w.is_some_and(|mw| img.width() >= mw)
+        && img.width() % scale == 0
+    {
+        let wide_w = img.width() / scale;
+        return Some((wide_w, wide_w.saturating_sub(lyt.width) / 2));
+    }
+    None
+}
+
+fn crop_center_4_3(img: &RgbaImage, lyt: &TextureLayout, wide_geom: Option<(u32, u32)>) -> RgbaImage {
+    if let Some((wide_w, anchor_x)) = wide_geom
+        && wide_w > lyt.width
         && (img.width() as u64) * (lyt.height.max(1) as u64) * 100
             > (img.height().max(1) as u64) * (lyt.width.max(1) as u64) * 104
     {
-        let scale_w = img.width() as f32 / lyt.wide_w.max(1) as f32;
-        let crop_x = ((lyt.anchor_x as f32) * scale_w).round() as u32;
+        let scale_w = img.width() as f32 / wide_w.max(1) as f32;
+        let crop_x = ((anchor_x as f32) * scale_w).round() as u32;
         let crop_w = (((lyt.width as f32) * scale_w).round() as u32)
             .min(img.width().saturating_sub(crop_x));
         return imageops::crop_imm(img, crop_x, 0, crop_w.max(1), img.height()).to_image();
@@ -587,13 +606,15 @@ pub fn export_dual_track_with_opts(
             let inferred = (trans_img.height() as f32 / lyt.height.max(1) as f32).round() as u32;
             inferred.clamp(1, 8)
         };
-        let is_wide_active = lyt.is_169_outpaint && lyt.wide_w > lyt.width;
+        let wide_geom = effective_wide_geom(lyt, &trans_img, scale);
+        let is_wide_active = wide_geom.is_some();
+        let (eff_wide_w, eff_anchor_x) = wide_geom.unwrap_or((lyt.wide_w, lyt.anchor_x));
         let hd_suffix = if scale == 4 { "_4x".to_string() } else { format!("_{scale}x") };
 
         // Emit Trilha C (full un-sliced 16:9 HD + wings) whenever runtime is Recomp and layout is outpainted.
         if is_wide_active && opts.target_runtime == TargetRuntime::Recomp {
             fs::create_dir_all(&track_c)?;
-            let tw = lyt.wide_w * scale;
+            let tw = eff_wide_w * scale;
             let th = lyt.height * scale;
             let wide_img = if trans_img.width() == tw && trans_img.height() == th {
                 trans_img.clone()
@@ -604,7 +625,7 @@ pub fn export_dual_track_with_opts(
             wide_img.save(&wide_path)?;
             c_files.push(wide_path.to_string_lossy().into_owned());
 
-            let ax_px = (lyt.anchor_x * scale).min(tw);
+            let ax_px = (eff_anchor_x * scale).min(tw);
             let cw_px = (lyt.width * scale).min(tw.saturating_sub(ax_px));
             let rw_px = tw.saturating_sub(ax_px + cw_px);
             let mut wing_l_str = None;
@@ -633,8 +654,8 @@ pub fn export_dual_track_with_opts(
                 "group_id": lyt.tile_assembly.as_ref().map(|t| t.group_id.as_str()),
                 "orig_w": lyt.width,
                 "orig_h": lyt.height,
-                "wide_w": lyt.wide_w,
-                "anchor_x": lyt.anchor_x,
+                "wide_w": eff_wide_w,
+                "anchor_x": eff_anchor_x,
                 "scale": scale,
                 "display_aspect": lyt.display_aspect,
                 "left_wing_px": ax_px,
@@ -659,7 +680,7 @@ pub fn export_dual_track_with_opts(
             for extra in &lyt.extra_tile_assemblies {
                 all_specs.push(extra);
             }
-            let center_trans = crop_center_4_3(&trans_img, lyt);
+            let center_trans = crop_center_4_3(&trans_img, lyt, wide_geom);
             let is_subrect_mode = |s: &TileAssemblySpec| -> bool {
                 s.slices
                     .iter()
@@ -752,7 +773,7 @@ pub fn export_dual_track_with_opts(
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| format!("{}_var", lyt.key));
 
-            let src_for_1x = crop_center_4_3(&var_img, lyt);
+            let src_for_1x = crop_center_4_3(&var_img, lyt, wide_geom);
             let img_1x = if src_for_1x.width() != lyt.width || src_for_1x.height() != lyt.height {
                 let mut resized =
                     imageops::resize(&src_for_1x, lyt.width, lyt.height, imageops::FilterType::Lanczos3);
@@ -774,7 +795,7 @@ pub fn export_dual_track_with_opts(
             // Trilha B: emulators & ISOs MUST receive exact 4:3 cropped HD; Recomp keeps full 16:9.
             let keep_wide_b = is_wide_active && opts.target_runtime == TargetRuntime::Recomp;
             let src_for_b = if is_wide_active && !keep_wide_b { &src_for_1x } else { &var_img };
-            let target_bw = if keep_wide_b { lyt.wide_w * scale } else { lyt.width * scale };
+            let target_bw = if keep_wide_b { eff_wide_w * scale } else { lyt.width * scale };
             let target_bh = lyt.height * scale;
             let img_hd = if src_for_b.width() == target_bw && src_for_b.height() == target_bh {
                 src_for_b.clone()
@@ -859,17 +880,17 @@ pub fn disassemble_single_layout(
     fs::create_dir_all(out_dir)?;
     let tex_by_id: BTreeMap<&str, &TextureRecord> =
         textures.iter().map(|t| (t.id.as_str(), t)).collect();
-    let cropped;
-    let src = if let Some(l) = lyt {
-        cropped = crop_center_4_3(assembled_img, l);
-        &cropped
-    } else {
-        assembled_img
-    };
     let sc = if scale > 0 {
         scale.clamp(1, 8)
     } else {
-        (src.height() as f32 / spec.height.max(1) as f32).round().clamp(1.0, 8.0) as u32
+        (assembled_img.height() as f32 / spec.height.max(1) as f32).round().clamp(1.0, 8.0) as u32
+    };
+    let cropped;
+    let src = if let Some(l) = lyt {
+        cropped = crop_center_4_3(assembled_img, l, effective_wide_geom(l, assembled_img, sc));
+        &cropped
+    } else {
+        assembled_img
     };
     let owners = preserve_tree.then(|| tree_owners(textures));
     let rep = reslice_tiles_checked(src, spec, sc, reuse_policy)?;
